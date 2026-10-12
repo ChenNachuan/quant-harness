@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Mention generation and gate checking. Thin trampoline: see mention.py.
+#
+# `python3 -I` keeps a planted json.py in the caller's working directory from
+# shadowing the stdlib while we parse the multica roster.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/mention.py" "$@"

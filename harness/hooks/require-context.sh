@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Stop — the workflow-completeness gate.
+#
+# A run that worked leaves a trace. Without a gate, "done" is whatever the model
+# asserts, and an agent can end a turn having posted nothing, written nothing,
+# and left the next agent with no idea what happened. This hook refuses to end
+# a Multica issue run unless bin/ctx has a log entry for that run's task id.
+#
+# Scope: only runs Multica started on an issue. A chat session has no issue_id
+# in the task-context marker, so Mika's conversations are untouched.
+set -euo pipefail
+
+# A Stop hook that crashes must not wedge the turn: allow and say so. The
+# PreToolUse gate is the opposite trade-off (onFailure:"block" — fail closed on
+# writes); here the cost of a false block is an agent that cannot finish.
+_on_error() {
+  echo "require-context: internal error — allowing the turn to end" >&2
+  exit 0
+}
+trap _on_error ERR
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CTX="$(cd "$HERE/../bin" 2>/dev/null && pwd)/ctx"
+[ -x "$CTX" ] || CTX="$HERE/../bin/ctx"
+
+# Safety valve. Blocking forever with no way out is worse than a run that ends
+# without a log entry, so after MAX_BLOCKS rejections for the same task we let
+# the turn end and say so loudly. This is a circuit breaker, not a bypass: the
+# model is told exactly what to write and simply failed to.
+MAX_BLOCKS=5
+
+INPUT="$(cat 2>/dev/null || true)"
+
+# ── find the issue this run belongs to ──────────────────────────────────────
+# Multica plants .multica/daemon_task_context.json in the task workdir and
+# again at the workspaces root. The CLI finds it by walking up from cwd; we do
+# the same, and take the first marker owned by the daemon.
+find_marker() {
+  local dir="$PWD" root
+  while :; do
+    if [ -f "$dir/.multica/daemon_task_context.json" ]; then
+      printf '%s\n' "$dir/.multica/daemon_task_context.json"
+      return 0
+    fi
+    [ "$dir" = "/" ] && break
+    dir="$(dirname "$dir")"
+  done
+  root="${MULTICA_WORKSPACES_ROOT:-}"
+  if [ -n "$root" ] && [ -f "$root/.multica/daemon_task_context.json" ]; then
+    printf '%s\n' "$root/.multica/daemon_task_context.json"
+    return 0
+  fi
+  return 1
+}
+
+MARKER="$(find_marker || true)"
+
+ISSUE_ID=""
+AGENT_ID=""
+if [ -n "$MARKER" ]; then
+  eval "$(python3 -I -c '
+import json, shlex, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+if d.get("managed_by") != "multica-daemon-task":
+    raise SystemExit(0)
+print("ISSUE_ID=" + shlex.quote(str(d.get("issue_id") or "")))
+print("AGENT_ID=" + shlex.quote(str(d.get("agent_id") or "")))
+' "$MARKER" 2>/dev/null || true)"
+fi
+
+# Not a Multica issue run (chat, local shell, no marker). Nothing to gate.
+[ -n "$ISSUE_ID" ] || exit 0
+
+TASK_ID="${MULTICA_TASK_ID:-}"
+if [ -z "$TASK_ID" ]; then
+  # No task id means we cannot tell one run from another; don't wedge the turn.
+  exit 0
+fi
+
+# ── circuit breaker state ───────────────────────────────────────────────────
+CTX_DIR="${QUANT_CONTEXT_DIR:-}"
+if [ -z "$CTX_DIR" ] && [ -x "$CTX" ]; then
+  CTX_DIR="$("$CTX" dir 2>/dev/null || true)"
+fi
+CTX_DIR="${CTX_DIR:-$HOME/multica-issue-context}"
+BLOCKS_DIR="$CTX_DIR/.stop-blocks"
+BLOCK_FILE="$BLOCKS_DIR/$TASK_ID"
+mkdir -p "$BLOCKS_DIR" 2>/dev/null || true
+
+already_blocked() {
+  [ -f "$BLOCK_FILE" ] && [ "$(cat "$BLOCK_FILE" 2>/dev/null || echo 0)" -ge "$MAX_BLOCKS" ]
+}
+
+record_block() {
+  local n
+  n="$(cat "$BLOCK_FILE" 2>/dev/null || echo 0)"
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$BLOCK_FILE" 2>/dev/null || true
+}
+
+# ── is there a log entry for this run? ──────────────────────────────────────
+if [ -x "$CTX" ] && "$CTX" has-log "$ISSUE_ID" --task "$TASK_ID" >/dev/null 2>&1; then
+  rm -f "$BLOCK_FILE" 2>/dev/null || true
+  exit 0
+fi
+
+if already_blocked; then
+  rm -f "$BLOCK_FILE" 2>/dev/null || true
+  echo "require-context: giving up after $MAX_BLOCKS attempts — run $TASK_ID ended without a ctx log entry." >&2
+  echo "The next agent will not see what this run did. Record work with:" >&2
+  echo "  bin/ctx log <issue-key> --agent ${MULTICA_AGENT_NAME:-you} --action updated --summary \"...\"" >&2
+  exit 0
+fi
+
+record_block
+
+AGENT="${MULTICA_AGENT_NAME:-${AGENT_ID:-unknown}}"
+cat >&2 <<EOF
+This run has not left a trace. Multica started you on issue $ISSUE_ID
+(task $TASK_ID) and the issue context has no log entry from this run.
+
+Write one before stopping — it is what the next agent reads:
+
+  bin/ctx log <issue-key> --agent $AGENT --action <one of> \\
+      created|routed|delegated|started|updated|completed|blocked|escalated \\
+      --summary "<what you actually did>"
+
+If you posted a comment through bin/post-comment, that already logged for you
+and you can finish by saying so here. Otherwise, log now.
+EOF
+exit 2

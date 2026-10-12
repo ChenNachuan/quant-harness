@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# PreToolUse / Bash — the mention gate.
+#
+# A Multica mention is a side effect: [@Name](mention://agent/<uuid>) enqueues
+# work and costs money, while a bare @Name is inert text that looks like a
+# delegation and wakes nobody. CLAUDE.md cannot stop a model from writing one
+# — instructions are context, not enforcement — so this hook is the enforcement.
+#
+# Two rules:
+#
+#   1. Direct `multica issue comment add|update` is denied. There is exactly one
+#      path to a comment, bin/post-comment, so there is exactly one place the
+#      mention check has to be right.
+#   2. bin/post-comment is allowed, but its body is re-checked here first
+#      (defense in depth; post-comment checks again before posting).
+#
+# Anything else passes through untouched — a hook that fails closed on unrelated
+# Bash would wedge every agent run.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MENTION="$(cd "$HERE/../bin" 2>/dev/null && pwd)/mention"
+[ -x "$MENTION" ] || MENTION="$HERE/../bin/mention"
+
+# ── allow: emit nothing and exit 0 ───────────────────────────────────────────
+allow() { exit 0; }
+
+# ── deny: the PreToolUse JSON form, so the reason reaches the model ──────────
+deny() {
+  local reason="$1"
+  python3 -I -c '
+import json, sys
+print(json.dumps({
+    "hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": sys.argv[1],
+    }
+}))
+' "$reason"
+  exit 0
+}
+
+# Unreadable or unexpected input is not a policy violation. Fail open here and
+# rely on rule 2 inside post-comment; settings.json sets onFailure:"block" so a
+# hang still fails closed.
+INPUT="$(cat 2>/dev/null || true)"
+[ -n "$INPUT" ] || allow
+
+COMMAND="$(printf '%s' "$INPUT" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+ti = d.get("tool_input") or {}
+if isinstance(ti, dict):
+    cmd = ti.get("command")
+    if isinstance(cmd, str):
+        sys.stdout.write(cmd)
+' 2>/dev/null || true)"
+[ -n "$COMMAND" ] || allow
+
+# ── rule 1: no direct comment writes ────────────────────────────────────────
+# Matches `multica … comment … add|update`, `$M … comment … add|update`, and a
+# bare `issue comment add`. post-comment's own command line never contains that
+# text — it shells out to multica from inside the script — so this cannot
+# false-positive on the sanctioned path.
+if printf '%s' "$COMMAND" | grep -Eq 'issue[[:space:]]+comment[[:space:]]+(add|update)\b' \
+   || printf '%s' "$COMMAND" | grep -Eq 'multica[^&|;]*comment[^&|;]*\b(add|update)\b'; then
+  deny "Direct comment writes are gated. Post through the one sanctioned path instead:
+
+  bin/post-comment <issue-key> --content-file ./reply.md --agent <you> --action <updated|...>
+
+Reason: a comment may carry @-mentions, and a mention is an action. Bare @Name
+text posts fine and silently wakes nobody. bin/post-comment refuses a body with
+one and writes the ctx log entry the Stop hook checks."
+fi
+
+# ── rule 2: re-check the body of a post-comment call ────────────────────────
+case "$COMMAND" in
+  *post-comment*)
+    BODY=""
+    if printf '%s' "$COMMAND" | grep -q -- '--content-file'; then
+      BODY="$(printf '%s' "$COMMAND" | python3 -I -c '
+import re, shlex, sys
+cmd = sys.stdin.read()
+toks = shlex.split(cmd, comments=False, posix=True)
+for i, t in enumerate(toks):
+    if t == "--content-file" and i + 1 < len(toks):
+        print(toks[i + 1]); break
+' 2>/dev/null || true)"
+    fi
+
+    if [ -n "$BODY" ] && [ -f "$BODY" ]; then
+      # --cached: the gate must never stall on a roster fetch. A missing
+      # roster still catches @all and any name already on disk.
+      if ! MENTION_CACHED=1 "$MENTION" check --cached "$BODY" >/dev/null 2>&1; then
+        REASON="$(MENTION_CACHED=1 "$MENTION" check --cached "$BODY" 2>&1 || true)"
+        deny "${REASON:-body carries a bare @Name}"
+      fi
+    fi
+    ;;
+esac
+
+allow

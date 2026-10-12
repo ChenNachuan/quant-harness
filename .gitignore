@@ -1,3 +1,14 @@
 .DS_Store
 *.tmp
 *.log
+
+# Python bytecode from ctx.py / mention.py. Never shipped: the daemon runs
+# these from source under python3 -I.
+__pycache__/
+*.py[cod]
+
+# Issue-context runtime state. These files are per-issue working memory with
+# an append-only audit log; they are runtime state, not repository content.
+issue-context/
+.roster.json
+roster.json

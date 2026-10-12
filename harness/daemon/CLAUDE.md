@@ -26,6 +26,49 @@ before the task's own brief.
 - Backtest, research, and paper-trading code paths are fair game — but say which
   mode a change targets when that is not obvious from the diff.
 
+## Issue context memory (quant platform)
+
+Every issue has one context file under the assembled `bin/`'s `issue-context/`
+directory. It holds what every agent shares (goal, acceptance, constraints,
+decisions) and a private section per agent. It is the next agent's starting
+point, so leave it accurate.
+
+Three commands, three hard rules. These are enforced, not advisory:
+
+1. **Read and write the context only through `bin/ctx`.** Never hand-edit a
+   context file. `ctx validate` rejects anything the schema does not allow, and
+   free-form edits are overwritten by the next write.
+   ```
+   bin/ctx init <key> --id <issue-id> --title "..."      # once, on first touch
+   bin/ctx get <key>                                     # read before you work
+   bin/ctx set <key> --key goal --value "..."            # shared goal / criteria
+   bin/ctx note <key> --agent <you> --text "..." --comment <comment-id>
+   bin/ctx decision <key> --by <you> --decision "..." --comment <comment-id>
+   bin/ctx state <key> --agent <you> --state in_progress
+   bin/ctx log <key> --agent <you> --action started --summary "..."
+   ```
+   Every entry takes `--comment <comment-id>` when it came from a comment. Use
+   it: a context entry with no pointer is much harder to audit later.
+
+2. **Never write @-mention markdown by hand.** Generate it.
+   ```
+   bin/mention agent Dev        # → [@Dev](mention://agent/<uuid>)
+   bin/mention squad "Dev Team" # → [@Dev Team](mention://squad/<uuid>)
+   bin/mention roster           # everyone, paste-ready
+   ```
+   A bare `@Name` posts as text and wakes nobody. The PreToolUse hook denies it.
+
+3. **Post every comment through `bin/post-comment`.** It refuses a body with a
+   bare mention, posts the comment, and writes the `ctx log` entry with the new
+   comment id as its pointer — so the run always leaves a trace.
+   ```
+   bin/post-comment <issue-key> --content-file ./reply.md \
+     --agent <you> --action updated --summary "..."
+   ```
+   Direct `multica issue comment add` is denied. If you post nothing this run,
+   write the trace yourself with `bin/ctx log` before finishing — a Stop hook
+   blocks a run that did work and recorded none of it.
+
 ## Failure
 
 - Report what actually ran and what was skipped. Do not claim a check passed

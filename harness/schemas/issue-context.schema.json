@@ -1,0 +1,169 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/ChenNachuan/quant-harness/schemas/issue-context.schema.json",
+  "title": "Issue context",
+  "description": "Per-issue working memory for the quant platform agent teams. One file per issue. Written only through bin/ctx; free-form edits are rejected by ctx validate. Every traceable entry carries a comment pointer so a reader can walk back to the Multica comment that produced it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "issue", "shared", "agents", "log"],
+  "properties": {
+    "version": {
+      "const": 1,
+      "description": "Schema version. Bump only with a migration in bin/ctx."
+    },
+    "issue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "id", "title", "created_at", "updated_at"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-facing issue key, e.g. DEV-1. Also the context filename stem."
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Multica issue UUID. Recorded so the file can be matched back to the server record."
+        },
+        "title": { "type": "string" },
+        "created_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp."
+        },
+        "updated_at": {
+          "type": "string",
+          "description": "RFC 3339 UTC timestamp. Refreshed on every ctx write."
+        }
+      }
+    },
+    "shared": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The part every agent on the issue shares: goal, acceptance, constraints, and the durable decisions/artifacts that outlive a single handoff.",
+      "required": ["goal", "acceptance", "constraints", "decisions", "artifacts"],
+      "properties": {
+        "goal": {
+          "type": "string",
+          "description": "What done looks like, in one or two sentences. Empty string until an agent sets it."
+        },
+        "acceptance": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Checkable acceptance criteria. Empty until written."
+        },
+        "constraints": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Hard boundaries: scope, non-goals, safety rules that apply to every agent."
+        },
+        "decisions": {
+          "type": "array",
+          "description": "Append-only. One settled choice per entry, each pointing at the comment that settled it.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "by", "decision"],
+            "properties": {
+              "at": { "type": "string" },
+              "by": {
+                "type": "string",
+                "description": "Agent name that made the call."
+              },
+              "comment": {
+                "type": ["string", "null"],
+                "description": "Multica comment UUID this decision came from. null when the decision was recorded outside a comment."
+              },
+              "decision": { "type": "string" }
+            }
+          }
+        },
+        "artifacts": {
+          "type": "array",
+          "description": "Append-only. Files or links this issue produced or depends on.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "by"],
+            "properties": {
+              "at": { "type": "string" },
+              "path": { "type": "string" },
+              "by": { "type": "string" },
+              "comment": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "description": "One independent section per agent that has touched the issue. Agents never edit each other's sections; bin/ctx enforces that by name.",
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9 _.-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["role", "state", "notes"],
+        "properties": {
+          "role": {
+            "type": "string",
+            "description": "Role this agent plays on the issue, e.g. dev / test / review / intake."
+          },
+          "state": {
+            "enum": ["idle", "in_progress", "blocked", "done"],
+            "description": "This agent's own progress on the issue, independent of issue.status."
+          },
+          "notes": {
+            "type": "array",
+            "description": "Append-only notes private to this agent. Carry a comment pointer when they came from one.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["at", "text"],
+              "properties": {
+                "at": { "type": "string" },
+                "comment": { "type": ["string", "null"] },
+                "text": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "log": {
+      "type": "array",
+      "description": "Append-only audit trail of every significant action on the issue. The Stop hook requires at least one entry per task run.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["at", "agent", "action", "summary"],
+        "properties": {
+          "at": { "type": "string" },
+          "agent": { "type": "string" },
+          "action": {
+            "enum": [
+              "created",
+              "routed",
+              "delegated",
+              "started",
+              "updated",
+              "completed",
+              "blocked",
+              "escalated"
+            ]
+          },
+          "comment": { "type": ["string", "null"] },
+          "task_id": {
+            "type": ["string", "null"],
+            "description": "MULTICA_TASK_ID of the run that wrote this entry. The Stop hook uses it to prove a run left a trace."
+          },
+          "summary": { "type": "string" }
+        }
+      }
+    }
+  }
+}

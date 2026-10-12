@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Issue-context memory. Thin trampoline: the implementation lives in ctx.py.
+#
+# `python3 -I` is not optional. ctx is invoked from task working directories
+# that hold untrusted code, and without isolation a planted json.py (or
+# argparse.py, ...) in $PWD shadows the stdlib. -I implies -E -s and drops
+# sys.path[0] to the script's own directory.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/ctx.py" "$@"

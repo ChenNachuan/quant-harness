@@ -174,6 +174,41 @@ else
   bad "plugins.conf has plugin paths but _COMPONENTS has no plugin rows"
 fi
 
+# Quant platform tooling must land where the hooks resolve it.
+for f in \
+  "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" \
+  "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
+  "$WS/schemas/issue-context.schema.json" \
+  "$WS/quant-context.env"
+do
+  [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
+done
+
+for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" \
+         "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh"; do
+  [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
+done
+
+# The template token must be gone and the hooks must point at the assembled
+# copy, not at the harness repo — the repo is re-cloned on every harness sync.
+if grep -q '@HOOKS_DIR@' "$WS/claude-config/settings.json"; then
+  bad "settings.json still contains the @HOOKS_DIR@ token"
+else
+  ok "settings.json hook paths substituted"
+fi
+
+if grep -qF "$WS/hooks/" "$WS/claude-config/settings.json"; then
+  ok "settings.json hooks point at the assembled hooks dir"
+else
+  bad "settings.json hooks do not point at $WS/hooks/"
+fi
+
+if grep -qF "QUANT_CONTEXT_DIR=" "$WS/quant-context.env"; then
+  ok "quant-context.env carries QUANT_CONTEXT_DIR"
+else
+  bad "quant-context.env is missing QUANT_CONTEXT_DIR"
+fi
+
 # ── 8. Idempotency ──────────────────────────────────────────────────
 # Re-running must be a no-op. cksum is POSIX and present on both macOS and
 # Linux; md5sum is not on stock macOS.
@@ -193,6 +228,214 @@ if [ "$before" = "$after" ]; then
 else
   bad "second run changed assembled output"
 fi
+
+# ── 9. Tooling contract ──────────────────────────────────────────────
+# The issue-context tools are what every agent run is gated on, so their
+# shape is part of the contract CI enforces, not a nice-to-have.
+echo "tooling contract"
+if python3 -c "import json; json.load(open('harness/schemas/issue-context.schema.json'))" 2>/dev/null; then
+  ok "issue-context.schema.json parses"
+else
+  bad "issue-context.schema.json is not valid JSON"
+fi
+
+for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
+         harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
+  if [ "$HAVE_GIT" = 1 ]; then
+    if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
+      ok "$f tracked as executable"
+    else
+      bad "$f not tracked as executable (chmod +x and commit)"
+    fi
+  else
+    [ -x "$f" ] && ok "$f executable on disk" || bad "$f not executable on disk"
+  fi
+
+  if bash -n "$f" 2>/dev/null; then
+    ok "bash -n $f"
+  else
+    bad "bash -n $f reported errors"
+  fi
+done
+
+if python3 -I -m py_compile harness/bin/ctx.py harness/bin/mention.py 2>/dev/null; then
+  ok "ctx.py / mention.py compile"
+else
+  bad "ctx.py or mention.py does not compile"
+fi
+
+# ── 10. Mention gate dry-run ─────────────────────────────────────────
+# The gate is only worth having if it blocks the thing it claims to block and
+# lets everything else through. Feed it real PreToolUse payloads and assert
+# both outcomes — a gate that denies everything is as broken as one that
+# denies nothing.
+echo "mention gate"
+GATE=harness/hooks/guard-mention.sh
+T="$(mktemp -d)"
+trap 'rm -rf "$WS" "$T"' EXIT
+
+gate_run() {
+  # $1 = payload JSON, $2 = optional body file content
+  local payload="$1" body="${2-}"
+  if [ -n "$body" ]; then
+    printf '%s\n' "$body" > "$T/body.md"
+  fi
+  printf '%s' "$payload" | bash "$GATE" 2>/dev/null
+}
+
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"multica issue comment add DEV-1 --content-file ./r.md"}}')"
+if printf '%s' "$GATE_OUT" | grep -q '"permissionDecision": *"deny"'; then
+  ok "denies direct multica issue comment add"
+else
+  bad "gate let a direct multica issue comment add through: $GATE_OUT"
+fi
+
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"multica issue comment update DEV-1 --content-file ./r.md"}}')"
+if printf '%s' "$GATE_OUT" | grep -q '"permissionDecision": *"deny"'; then
+  ok "denies direct multica issue comment update"
+else
+  bad "gate let a direct multica issue comment update through"
+fi
+
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"bin/post-comment DEV-1 --content-file '"$T"'/body.md"}}' 'Hello @Dev please review this')"
+if printf '%s' "$GATE_OUT" | grep -q '"permissionDecision": *"deny"'; then
+  ok "denies a bare @Name in a post-comment body"
+else
+  bad "gate let a bare @Name through: $GATE_OUT"
+fi
+
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"bin/post-comment DEV-1 --content-file '"$T"'/body.md"}}' 'Please see [@Dev](mention://agent/00000000-0000-0000-0000-000000000000) for this')"
+if [ -z "$GATE_OUT" ]; then
+  ok "allows a well-formed mention in a post-comment body"
+else
+  bad "gate denied a well-formed mention: $GATE_OUT"
+fi
+
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"ls -la && git status"}}')"
+if [ -z "$GATE_OUT" ]; then
+  ok "allows an unrelated Bash command"
+else
+  bad "gate denied an unrelated Bash command: $GATE_OUT"
+fi
+
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"multica issue comment list DEV-1"}}')"
+if [ -z "$GATE_OUT" ]; then
+  ok "allows a read-only comment list"
+else
+  bad "gate denied a read-only comment list: $GATE_OUT"
+fi
+
+GATE_OUT="$(gate_run 'not json at all')"
+if [ -z "$GATE_OUT" ]; then
+  ok "fails open on unreadable hook input"
+else
+  bad "gate denied on unreadable input: $GATE_OUT"
+fi
+
+# Stop gate: no Multica task-context marker means not a Multica issue run.
+STOP_OUT="$(printf '{"tool_name":"Stop"}' | bash harness/hooks/require-context.sh 2>/dev/null; echo "exit=$?")"
+case "$STOP_OUT" in
+  *exit=0) ok "Stop gate allows a run with no task-context marker" ;;
+  *)       bad "Stop gate blocked a non-Multica run: $STOP_OUT" ;;
+esac
+
+# ── 11. Context memory behaviour ─────────────────────────────────────
+# Same guarantees the acceptance list names: schema-enforced writes, per-agent
+# isolation, comment pointers, and no torn file under concurrent writers.
+echo "context memory"
+CTXD="$T/ctx"
+mkdir -p "$CTXD"
+export QUANT_CONTEXT_DIR="$CTXD"
+CTX=harness/bin/ctx
+
+if "$CTX" init DEV-1 --id 00000000-0000-0000-0000-000000000001 \
+    --title "Gate smoke" --agent intake >/dev/null 2>&1; then
+  ok "ctx init creates the context file"
+else
+  bad "ctx init failed"
+fi
+
+"$CTX" decision DEV-1 --by intake --decision "use the single comment path" \
+    --comment 00000000-0000-0000-0000-0000000000aa >/dev/null 2>&1 \
+  && ok "ctx decision records a comment pointer" || bad "ctx decision failed"
+
+"$CTX" note DEV-1 --agent dev --text "reproduced on main" \
+    --comment 00000000-0000-0000-0000-0000000000bb >/dev/null 2>&1 \
+  && ok "ctx note writes into an agent section" || bad "ctx note failed"
+
+"$CTX" note DEV-1 --agent test --text "independent note" >/dev/null 2>&1 \
+  && ok "ctx note writes a second agent section" || bad "ctx note (second agent) failed"
+
+if "$CTX" validate DEV-1 >/dev/null 2>&1; then
+  ok "ctx validate accepts the file it just wrote"
+else
+  bad "ctx validate rejected its own output"
+fi
+
+# Agents must not be able to scribble on each other's sections.
+DEV_SECTIONS="$(python3 -I -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+print(len(d["agents"]["dev"]["notes"]), len(d["agents"]["test"]["notes"]))
+' "$CTXD/DEV-1.json" 2>/dev/null || echo "0 0")"
+if [ "$DEV_SECTIONS" = "1 1" ]; then
+  ok "agent sections stay independent"
+else
+  bad "agent sections leaked (expected '1 1', got '$DEV_SECTIONS')"
+fi
+
+# Comment pointers must survive the round trip.
+if python3 -I -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert d["shared"]["decisions"][0]["comment"].endswith("00aa"), "decision pointer lost"
+assert d["agents"]["dev"]["notes"][0]["comment"].endswith("00bb"), "note pointer lost"
+' "$CTXD/DEV-1.json" 2>/dev/null; then
+  ok "comment pointers survive the round trip"
+else
+  bad "comment pointers did not survive the round trip"
+fi
+
+# Unknown fields are schema violations, not silent extras.
+python3 -I -c '
+import json
+p="'"$CTXD"'/DEV-1.json"
+d=json.load(open(p))
+d["rogue_field"] = 1
+json.dump(d, open(p,"w"))
+' 2>/dev/null
+if "$CTX" validate DEV-1 >/dev/null 2>&1; then
+  bad "ctx validate accepted an unknown field"
+else
+  ok "ctx validate rejects unknown fields"
+fi
+
+# Concurrent writers must not tear the file or drop an entry.
+"$CTX" init DEV-2 --id 00000000-0000-0000-0000-000000000002 --agent intake >/dev/null 2>&1
+"$CTX" note DEV-2 --agent dev  --text "writer A" >/dev/null 2>&1 &
+P1=$!
+"$CTX" note DEV-2 --agent test --text "writer B" >/dev/null 2>&1 &
+P2=$!
+wait "$P1" "$P2" 2>/dev/null || true
+
+CONC="$(python3 -I -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+print(len(d["log"]) + len(d["agents"]["dev"]["notes"]) + len(d["agents"]["test"]["notes"]))
+' "$CTXD/DEV-2.json" 2>/dev/null || echo 0)"
+if [ "$CONC" -ge 3 ]; then
+  ok "concurrent writers: file intact, no entry lost"
+else
+  bad "concurrent writers lost data (count=$CONC)"
+fi
+
+if "$CTX" validate DEV-2 >/dev/null 2>&1; then
+  ok "context still valid after concurrent writes"
+else
+  bad "context corrupt after concurrent writes"
+fi
+
+unset QUANT_CONTEXT_DIR
 
 echo
 if [ "$FAIL" -eq 0 ]; then

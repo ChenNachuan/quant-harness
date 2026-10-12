@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# The single sanctioned path for posting a Multica issue comment.
+#
+# Why this exists instead of letting the model call `multica issue comment add`
+# directly:
+#
+#   1. Mention markdown must carry an exact UUID. A bare @Name posts fine and
+#      silently wakes nobody. This script refuses a body with one.
+#   2. Every comment must leave a trace in the issue context. This script writes
+#      the ctx log entry itself, carrying the new comment UUID as the pointer,
+#      so the Stop hook can tell a run that worked from one that just stopped.
+#   3. One path means one gate. hooks/guard-mention.sh denies any other route
+#      to `issue comment add`, so there is nothing to forget.
+#
+# Usage:
+#   post-comment <issue-key|issue-id> --content-file <path>
+#                [--parent <comment-id>] [--agent <name>] [--action <name>]
+#                [--summary "..."] [--role <role>] [--no-log]
+#
+# The body goes to multica over stdin (--content-stdin) so a content file
+# outside the working directory is fine: multica's cwd restriction applies to
+# --content-file, not to a pipe.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CTX="$HERE/ctx"
+MENTION="$HERE/mention"
+
+# shellcheck source=../daemon/quant-context.env.sample
+if [ -f "$HERE/../quant-context.env" ]; then
+  # shellcheck disable=SC1091
+  . "$HERE/../quant-context.env"
+fi
+
+MULTICA="${MULTICA_BIN:-}"
+if [ -z "$MULTICA" ]; then
+  MULTICA="$(command -v multica || true)"
+fi
+if [ -z "$MULTICA" ]; then
+  echo "post-comment: multica CLI not found (set MULTICA_BIN)" >&2
+  exit 2
+fi
+
+die() { echo "post-comment: $*" >&2; exit 2; }
+
+usage() {
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+}
+
+ISSUE=""
+CONTENT=""
+PARENT=""
+AGENT="${QUANT_AGENT:-${MULTICA_AGENT_NAME:-unknown}}"
+ACTION="updated"
+SUMMARY=""
+ROLE=""
+LOG=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --content-file)
+      [ $# -ge 2 ] || die "--content-file needs a path"
+      CONTENT="$2"; shift 2 ;;
+    --content-stdin)
+      CONTENT="-"; shift ;;
+    --parent)
+      [ $# -ge 2 ] || die "--parent needs a comment id"
+      PARENT="$2"; shift 2 ;;
+    --agent)
+      [ $# -ge 2 ] || die "--agent needs a name"
+      AGENT="$2"; shift 2 ;;
+    --role)
+      [ $# -ge 2 ] || die "--role needs a name"
+      ROLE="$2"; shift 2 ;;
+    --action)
+      [ $# -ge 2 ] || die "--action needs one of created|routed|delegated|started|updated|completed|blocked|escalated"
+      ACTION="$2"; shift 2 ;;
+    --summary)
+      [ $# -ge 2 ] || die "--summary needs text"
+      SUMMARY="$2"; shift 2 ;;
+    --no-log)
+      LOG=0; shift ;;
+    -h|--help)
+      usage ;;
+    -*)
+      die "unknown flag $1" ;;
+    *)
+      [ -z "$ISSUE" ] || die "unexpected argument $1"
+      ISSUE="$1"; shift ;;
+  esac
+done
+
+[ -n "$ISSUE" ]   || die "missing <issue-key|issue-id>"
+[ -n "$CONTENT" ] || die "missing --content-file <path> (or --content-stdin)"
+
+# ── read the body ────────────────────────────────────────────────────────────
+if [ "$CONTENT" = "-" ]; then
+  BODY="$(cat)"
+else
+  [ -f "$CONTENT" ] || die "no such content file: $CONTENT"
+  BODY="$(cat "$CONTENT")"
+fi
+[ -n "${BODY//[[:space:]]/}" ] || die "comment body is empty"
+
+# ── gate 1: no bare @Name may leave this process ─────────────────────────────
+TMPDIR_BODY="$(mktemp)"
+trap 'rm -f "$TMPDIR_BODY"' EXIT
+printf '%s\n' "$BODY" > "$TMPDIR_BODY"
+"$MENTION" check "$TMPDIR_BODY" || die "body rejected before posting"
+
+# ── resolve issue key → id for ctx logging ──────────────────────────────────
+ISSUE_KEY=""
+if "$CTX" path "$ISSUE" >/dev/null 2>&1; then
+  ISSUE_KEY="$("$CTX" path "$ISSUE" | sed 's|.*/||; s|\.json$||')"
+fi
+
+# ── post ────────────────────────────────────────────────────────────────────
+ARGS=(issue comment add "$ISSUE")
+[ -n "$PARENT" ] && ARGS+=(--parent "$PARENT")
+ARGS+=(--content-stdin --output json)
+
+RESP="$("$MULTICA" "${ARGS[@]}" < "$TMPDIR_BODY")" || die "multica issue comment add failed"
+
+COMMENT_ID="$(printf '%s' "$RESP" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); raise SystemExit(0)
+print(d.get("id") or "")
+')"
+
+# Mention delivery is an admission decision, not a given: a target without
+# invoke permission, or one whose runtime is offline, is recorded and dropped.
+OUTCOMES="$(printf '%s' "$RESP" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+rows = d.get("trigger_outcomes") or []
+if not rows:
+    raise SystemExit(0)
+for r in rows:
+    ok = "ok" if not r.get("reason_code") else r.get("reason_code")
+    print(f"  mention {r.get(\"target_id\", \"?\")}: {ok}")
+')"
+
+echo "posted comment ${COMMENT_ID:-<id unavailable>}"
+if [ -n "$OUTCOMES" ]; then
+  printf '%s\n' "$OUTCOMES"
+fi
+
+# ── gate 2: leave a trace the Stop hook can check ───────────────────────────
+if [ "$LOG" -eq 1 ]; then
+  if [ -z "$ISSUE_KEY" ]; then
+    # No context file yet. Create one from the issue record so the log has a
+    # home rather than being silently dropped — a dropped log is what the Stop
+    # hook exists to catch.
+    RECORD="$("$MULTICA" issue get "$ISSUE" --output json 2>/dev/null || true)"
+    eval "$(printf '%s' "$RECORD" | python3 -I -c '
+import json, sys, shlex
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+for k, v in (("KEY", d.get("key") or d.get("number") or ""),
+             ("ID", d.get("id") or ""),
+             ("TITLE", d.get("title") or "")):
+    print(f"{k}={shlex.quote(str(v))}")
+')"
+    if [ -n "${KEY:-}" ]; then
+      ISSUE_KEY="$KEY"
+      "$CTX" init "$ISSUE_KEY" --id "${ID:-$ISSUE}" --title "${TITLE:-}" --agent "$AGENT" >/dev/null \
+        || die "could not create context for $ISSUE_KEY"
+    else
+      die "no context for $ISSUE and issue get returned no key; run: ctx init <key> --id <issue-id> --title ... "
+    fi
+  fi
+
+  [ -n "$SUMMARY" ] || SUMMARY="comment posted"
+  LOGARGS=(log "$ISSUE_KEY" --agent "$AGENT" --action "$ACTION" --summary "$SUMMARY")
+  [ -n "$ROLE" ] && LOGARGS+=(--role "$ROLE")
+  [ -n "$COMMENT_ID" ] && LOGARGS+=(--comment "$COMMENT_ID")
+  "$CTX" "${LOGARGS[@]}" || die "comment posted but ctx log failed (comment ${COMMENT_ID:-?})"
+fi
+
+exit 0
