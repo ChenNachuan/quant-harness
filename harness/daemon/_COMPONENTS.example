@@ -1,0 +1,9 @@
+# name|repo|ref|plugin-subpath|build-cmd
+# A "-" field means empty. build-cmd may itself contain "|".
+# Copy this file to _COMPONENTS and replace the placeholder URLs with your
+# team's real repositories.
+#
+# The placeholder host below is intentionally unresolvable: this template must
+# never ship a company URL.
+team-skills|https://example.invalid/team/team-skills.git|feature|plugins/skills|-
+team-styles|https://example.invalid/team/team-styles.git|main|-|make build

@@ -1,0 +1,3 @@
+# name|repo|ref|plugin-subpath|build-cmd
+# A "-" field means empty. build-cmd may itself contain "|".
+# See _COMPONENTS.example for a filled-in sample. This harness has no components yet.

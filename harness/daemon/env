@@ -1,0 +1,8 @@
+# Team environment exported to agent runs. One KEY=VALUE per line.
+# Sourced by scripts that consume the assembled harness; the daemon itself
+# does not parse this file in Phase 1 — treat it as a documented convention
+# your own wrappers can source.
+#
+# Examples:
+#   export TEAM_NAME="example-team"
+#   export CODE_REVIEW_STYLE="strict"
