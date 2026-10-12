@@ -1,0 +1,51 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Publish harness release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify before releasing
+        run: bash scripts/verify.sh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+
+          # Notes cover commits since the previous tag, first tag gets all of them.
+          if prev="$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null)"; then
+            range="$prev..$tag"
+          else
+            range="$tag"
+          fi
+
+          {
+            echo "Harness assembly at \`$tag\`."
+            echo
+            echo "Pin this ref when pointing a Multica daemon at the repo:"
+            echo
+            echo '```'
+            echo "harness_repo = <git url>"
+            echo "harness_ref  = $tag"
+            echo '```'
+            echo
+            echo "### Changes"
+            echo
+            git log --no-merges --pretty='- %s (%h)' "$range"
+          } > notes.md
+
+          gh release create "$tag" --title "$tag" --notes-file notes.md

@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify harness contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Verify
+        run: bash scripts/verify.sh
+
+  # Component rows point at real git repos. Resolving them needs network and
+  # credentials, so it is a separate job that stays green while _COMPONENTS is
+  # empty and starts exercising rows the moment one is added.
+  components:
+    name: Resolve component refs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Resolve each component row
+        run: |
+          set -euo pipefail
+          rows=0
+          while IFS= read -r row || [ -n "$row" ]; do
+            row="${row%%$'\r'}"
+            [ -z "${row// /}" ] && continue
+            case "$row" in \#*) continue ;; esac
+
+            name="${row%%|*}";  rest="${row#*|}"
+            repo="${rest%%|*}"; rest="${rest#*|}"
+            ref="${rest%%|*}"
+
+            name="$(printf '%s' "$name" | xargs)"
+            repo="$(printf '%s' "$repo" | xargs)"
+            ref="$(printf '%s' "$ref" | xargs)"
+            [ "$repo" = "-" ] && repo=""
+            [ "$ref" = "-" ] && ref=""
+
+            if [ -z "$name" ] || [ -z "$repo" ] || [ -z "$ref" ]; then
+              echo "::error::malformed _COMPONENTS row: $row"
+              exit 1
+            fi
+
+            rows=$((rows + 1))
+            echo "resolving $name -> $repo@$ref"
+            if ! sha="$(git ls-remote "$repo" "$ref" 2>/dev/null | awk 'NF >= 2 && $1 !~ /^#/ { print $1; exit }')" || [ -z "$sha" ]; then
+              echo "::error::component $name: cannot resolve $repo@$ref"
+              exit 1
+            fi
+            echo "  resolved $name at $sha"
+          done < harness/daemon/_COMPONENTS
+
+          echo "component rows checked: $rows"
+          if [ "$rows" -eq 0 ]; then
+            echo "no component rows yet; nothing to resolve"
+          fi
