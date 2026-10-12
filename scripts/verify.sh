@@ -76,8 +76,15 @@ for f in harness/setup.sh harness/daemon/daemon-harness.sh scripts/verify.sh; do
 done
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck -S warning harness/setup.sh harness/daemon/daemon-harness.sh \
+  # SC2155 fires on daemon-harness.sh's `local obj="$(json_escape ...)"`, which
+  # comes from the upstream Multica template. json_escape is a pure printf, so
+  # the masked return value is harmless; suppress rather than fork the template.
+  shellcheck -S warning -e SC2155 harness/setup.sh harness/daemon/daemon-harness.sh \
     && ok "shellcheck clean" || bad "shellcheck reported findings"
+
+  # verify.sh is ours, so hold it to the full warning level.
+  shellcheck -S warning scripts/verify.sh \
+    && ok "shellcheck clean (verify.sh)" || bad "shellcheck reported findings in verify.sh"
 else
   note "shellcheck not installed; skipped"
 fi
