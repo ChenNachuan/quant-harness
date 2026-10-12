@@ -332,6 +332,36 @@ else
   bad "gate denied on unreadable input: $GATE_OUT"
 fi
 
+# A gate that can hang is worse than no gate: with onFailure:"block" a stuck
+# stdin would deny every Bash call in the session. Assert the bounded read.
+(
+  printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}'
+  sleep 20
+) | bash "$GATE" >/dev/null 2>&1 &
+GATE_PID=$!
+sleep 4
+if kill -0 "$GATE_PID" 2>/dev/null; then
+  bad "guard-mention.sh hangs on an open stdin (would deny every Bash call)"
+  kill "$GATE_PID" 2>/dev/null || true
+else
+  ok "guard-mention.sh returns without waiting for EOF"
+fi
+wait "$GATE_PID" 2>/dev/null || true
+
+(
+  printf '{"hook_event_name":"Stop"}'
+  sleep 20
+) | bash harness/hooks/require-context.sh >/dev/null 2>&1 &
+STOP_PID=$!
+sleep 4
+if kill -0 "$STOP_PID" 2>/dev/null; then
+  bad "require-context.sh hangs on an open stdin"
+  kill "$STOP_PID" 2>/dev/null || true
+else
+  ok "require-context.sh returns without waiting for EOF"
+fi
+wait "$STOP_PID" 2>/dev/null || true
+
 # Stop gate: no Multica task-context marker means not a Multica issue run.
 STOP_OUT="$(printf '{"tool_name":"Stop"}' | bash harness/hooks/require-context.sh 2>/dev/null; echo "exit=$?")"
 case "$STOP_OUT" in

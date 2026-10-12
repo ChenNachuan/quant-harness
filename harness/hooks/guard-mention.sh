@@ -42,9 +42,34 @@ print(json.dumps({
 }
 
 # Unreadable or unexpected input is not a policy violation. Fail open here and
-# rely on rule 2 inside post-comment; settings.json sets onFailure:"block" so a
-# hang still fails closed.
-INPUT="$(cat 2>/dev/null || true)"
+# rely on rule 2 inside post-comment.
+#
+# The read is bounded on purpose. Claude Code writes the payload and closes the
+# pipe; a plain `cat` waits for EOF, so an open or wedged stdin would hang the
+# hook until its timeout — and with onFailure:"block" that would deny every Bash
+# tool call in the session. Two and a half seconds is far more than a payload
+# needs and far less than that.
+INPUT="$(python3 -I -c '
+import os, select, sys, time
+buf = b""
+end = time.time() + 2.5
+while time.time() < end:
+    r, _, _ = select.select([0], [], [], 0.2)
+    if not r:
+        if buf:
+            break
+        continue
+    try:
+        chunk = os.read(0, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if len(buf) > 1048576:
+        break
+sys.stdout.buffer.write(buf)
+' 2>/dev/null || true)"
 [ -n "$INPUT" ] || allow
 
 COMMAND="$(printf '%s' "$INPUT" | python3 -I -c '

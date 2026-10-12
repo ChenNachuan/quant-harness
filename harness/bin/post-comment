@@ -129,10 +129,12 @@ try:
 except Exception:
     print(""); raise SystemExit(0)
 print(d.get("id") or "")
-')"
+' || true)"
 
 # Mention delivery is an admission decision, not a given: a target without
 # invoke permission, or one whose runtime is offline, is recorded and dropped.
+# Purely informational — a failure here must never abort the log write below,
+# which is the whole point of routing comments through this script.
 OUTCOMES="$(printf '%s' "$RESP" | python3 -I -c '
 import json, sys
 try:
@@ -140,12 +142,10 @@ try:
 except Exception:
     raise SystemExit(0)
 rows = d.get("trigger_outcomes") or []
-if not rows:
-    raise SystemExit(0)
 for r in rows:
-    ok = "ok" if not r.get("reason_code") else r.get("reason_code")
-    print(f"  mention {r.get(\"target_id\", \"?\")}: {ok}")
-')"
+    code = r.get("reason_code") or "ok"
+    print("  mention {}: {}".format(r.get("target_id", "?"), code))
+' 2>/dev/null || true)"
 
 echo "posted comment ${COMMENT_ID:-<id unavailable>}"
 if [ -n "$OUTCOMES" ]; then
@@ -165,7 +165,11 @@ try:
     d = json.load(sys.stdin)
 except Exception:
     raise SystemExit(0)
-for k, v in (("KEY", d.get("key") or d.get("number") or ""),
+# Multica calls the human-facing key `identifier` (QUANT-1). `key` and
+# `number` are only here so a future server rename does not silently degrade
+# to an unnamed context file.
+ident = d.get("identifier") or d.get("key") or d.get("number") or ""
+for k, v in (("KEY", ident),
              ("ID", d.get("id") or ""),
              ("TITLE", d.get("title") or "")):
     print(f"{k}={shlex.quote(str(v))}")

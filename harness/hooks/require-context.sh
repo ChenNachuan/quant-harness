@@ -29,7 +29,29 @@ CTX="$(cd "$HERE/../bin" 2>/dev/null && pwd)/ctx"
 # model is told exactly what to write and simply failed to.
 MAX_BLOCKS=5
 
-INPUT="$(cat 2>/dev/null || true)"
+# Bounded read: a plain `cat` waits for EOF and would hang the Stop hook on an
+# open stdin. See the same block in guard-mention.sh.
+INPUT="$(python3 -I -c '
+import os, select, sys, time
+buf = b""
+end = time.time() + 2.5
+while time.time() < end:
+    r, _, _ = select.select([0], [], [], 0.2)
+    if not r:
+        if buf:
+            break
+        continue
+    try:
+        chunk = os.read(0, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf += chunk
+    if len(buf) > 1048576:
+        break
+sys.stdout.buffer.write(buf)
+' 2>/dev/null || true)"
 
 # ── find the issue this run belongs to ──────────────────────────────────────
 # Multica plants .multica/daemon_task_context.json in the task workdir and
