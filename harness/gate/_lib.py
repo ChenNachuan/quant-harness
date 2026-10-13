@@ -235,12 +235,13 @@ def iter_all_modules():
 # ── assembled prompts (G11/G12 inspect what the agent actually reads) ────────
 
 
-def prompt_tiers(agent_dir: Path) -> list[str]:
-    """AGENT_PREFIX_TIERS from an agent.yaml, via sync-agents' own reader.
+def _sync_agents():
+    """The rollout script, loaded from its path (it has a hyphen in the name).
 
-    Reusing that reader keeps G11 honest: it checks the prompt the sync
-    script will really push, not a reconstruction of it. The script has a
-    hyphen in its name, so it is loaded from its path rather than imported.
+    Both the tier reader and the assembler come from here on purpose: G11/G12
+    must inspect the exact prompt sync-agents will push, not a reconstruction
+    of it. Two assemblers is how a prefix silently ends up in one and not the
+    other.
     """
     script = HARNESS_DIR.parent / "scripts" / "sync-agents.py"
     spec = importlib.util.spec_from_file_location("quant_sync_agents", script)
@@ -248,7 +249,12 @@ def prompt_tiers(agent_dir: Path) -> list[str]:
         raise RuntimeError(f"cannot load {script}")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
+
+def prompt_tiers(agent_dir: Path) -> list[str]:
+    """AGENT_PREFIX_TIERS from an agent.yaml, via sync-agents' own reader."""
+    mod = _sync_agents()
     meta = mod.parse_template(
         (agent_dir / "agent.yaml").read_text(encoding="utf-8"),
         str(agent_dir / "agent.yaml"),
@@ -259,16 +265,18 @@ def prompt_tiers(agent_dir: Path) -> list[str]:
 
 
 def assemble_prompt(agent_dir: Path) -> str:
-    """Prefixes in declared order, then the agent's own prompt."""
-    parts: list[str] = []
-    for tier in prompt_tiers(agent_dir):
-        f = HARNESS_DIR / "prompts" / f"_prefix.{tier}.md"
-        if f.is_file():
-            parts.append(f.read_text(encoding="utf-8"))
-    instr = agent_dir / "instructions.md"
-    if instr.is_file():
-        parts.append(instr.read_text(encoding="utf-8"))
-    return "\n\n".join(parts)
+    """Prefixes in declared order, then the agent's own prompt.
+
+    Delegates to sync-agents' own assembler so the prompt G11/G12 grade is
+    byte-for-byte the one that reaches Multica.
+    """
+    mod = _sync_agents()
+    meta = mod.parse_template(
+        (agent_dir / "agent.yaml").read_text(encoding="utf-8"),
+        str(agent_dir / "agent.yaml"),
+    )
+    tiers = [str(t) for t in (meta.get("multica") or {}).get("AGENT_PREFIX_TIERS") or []]
+    return mod.assemble_prompt(agent_dir, tiers)
 
 
 def iter_agent_dirs() -> list[Path]:
