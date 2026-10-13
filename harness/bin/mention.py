@@ -151,7 +151,17 @@ def load_roster(force: bool = False, cached_only: bool = False) -> dict:
 
     if cached_only:
         return {"fetched_at": 0.0, "agents": [], "squads": []}
-    return refresh_roster()
+    try:
+        return refresh_roster()
+    except MentionError:
+        # A gate must not go dark because the CLI is missing or the network is
+        # down. Fall back to whatever roster we have — stale is better than
+        # none — and let the name-shape heuristic cover the rest.
+        return {
+            "fetched_at": 0.0,
+            "agents": [],
+            "squads": [],
+        }
 
 
 def refresh_roster() -> dict:

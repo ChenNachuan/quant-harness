@@ -563,7 +563,7 @@ fi
 # first token — isNoteComment matches on the first whitespace-delimited token,
 # so a prefix buried in the text would leave the mentions live.
 printf 'body text\n' > "$GT/n.md"
-NOTE_OUT="$("$PC" DEV-X --content-file "$GT/n.md" --agent probe --note --dry-run 2>&1)"
+NOTE_OUT="$("$PC" DEV-X --content-file "$GT/n.md" --agent probe --note --dry-run 2>&1 || true)"
 FIRST="$(printf '%s\n' "$NOTE_OUT" | awk '/^    \| /{sub(/^    \| /,""); print; exit}' | awk '{print $1}')"
 if [ "$FIRST" = "/note" ]; then
   ok "/note lands as the first token of the body"
@@ -582,6 +582,28 @@ if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Dev --dry-ru
 else
   bad "post-comment refused a well-formed single delegation"
 fi
+
+# Every gate must work with no multica on PATH at all. It used to reach for a
+# roster before the gates, which turned a missing CLI into a post-comment
+# failure and left the gate untested wherever multica is not installed —
+# exactly the CI runner's condition.
+NOCLI_DIR="$(mktemp -d)"
+if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" \
+     QUANT_CONTEXT_DIR="$NOCLI_DIR" \
+     "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Dev \
+       --dry-run >/dev/null 2>&1; then
+  ok "post-comment gates run without a multica CLI"
+else
+  bad "post-comment gates require multica; a gate that needs the network is not a gate"
+fi
+if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" \
+     QUANT_CONTEXT_DIR="$NOCLI_DIR" \
+     "$PC" DEV-X --content-file "$GT/fan.md" --agent probe --dry-run >/dev/null 2>&1; then
+  bad "fan-out gate did not fire without a multica CLI"
+else
+  ok "fan-out gate still fires without a multica CLI"
+fi
+rm -rf "$NOCLI_DIR"
 
 # The trace is the only way to tell a hook that allowed from a hook that never
 # ran. Assert it records both verdicts.

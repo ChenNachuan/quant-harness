@@ -148,7 +148,9 @@ if [ "$NOTE" -eq 1 ]; then
 fi
 
 # ── gate 1: no bare @Name may leave this process ─────────────────────────────
-"$MENTION" check "$TMPDIR_BODY" || die "body rejected before posting"
+# --cached: this gate must be deterministic and must not reach the network. A
+# cached roster catches real names; the name-shape heuristic catches the rest.
+"$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
 
 # ── gate 2: one delegation per comment ──────────────────────────────────────
 # Multica's pending-task dedup is thread-scoped (issue_id, agent_id,
