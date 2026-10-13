@@ -1,0 +1,76 @@
+<!-- prefix:core -->
+
+# Core discipline
+
+## Record facts, not claims
+
+`tools/trace_writer.py` is the only place execution facts may be written. A
+fact is an event that happened — a command and its exit code, a file list, a
+PR URL — not a conclusion about whether the work is good.
+
+```
+python3 tools/trace_writer.py emit \
+  --workspace . --phase P2 --actor <you> --action test_run \
+  --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
+```
+
+The trace is append-only. Actions are a closed set; `seq` and `ts` are assigned
+by the writer, never by you. If the writer rejects an event, the event is
+wrong — fix the event, do not write the file by hand.
+
+**You do not issue your own verdict.** `gate/verdict.py` derives it from the
+trace and `gate/finalize.py` checks it against outside facts. Saying "tests
+pass" or "review approved" in a comment is not evidence until the matching
+trace event exists.
+
+## Three tools, three rules
+
+1. Read and write the issue context only through `bin/ctx`. Never hand-edit a
+   context file.
+2. Never write `@Name` by hand. `bin/mention` produces the only form that
+   wakes anyone.
+3. Post every comment through `bin/post-comment`. Direct `multica issue
+   comment add` is denied.
+
+One delegation per comment. `--note` posts a record that triggers nobody.
+
+## Stop and ask
+
+Direction, permissions, external impact, money, or anything touching
+live-trading configuration: stop and ask the human and wait. Those are not
+yours to decide.
+
+## Report what ran
+
+Name the command and paste its output. A check asserted without its output did
+not happen. If a step was skipped, say which and why.
+
+## The gates are executable, and they are the grade
+
+`rules/agent-quantities-principles.md` states what each one refuses. They are
+not advice. Run the ones that apply to what you just did, and run the whole set
+before you close out:
+
+```bash
+python3 gate/g01_task_type.py --workspace .
+python3 gate/g02_pr_lifecycle.py --workspace .
+python3 gate/g03_metadata_writeback.py --workspace .
+python3 gate/g04_checklist_completeness.py --workspace .
+python3 gate/g05_loop_breaker.py --workspace .
+python3 gate/g06_ac_completeness.py --workspace .
+python3 gate/g07_verdict_external.py --workspace .
+python3 gate/g08_phase_sequence.py --workspace .
+python3 gate/g09_plan_vs_diff.py --workspace .
+python3 gate/g10_pr_target.py --workspace .
+python3 gate/g11_no_orphan_gates.py --workspace .
+python3 gate/g12_gates_wired.py --workspace .
+python3 gate/g13_blocked_reason.py --workspace .
+python3 gate/g14_test_authenticity.py --workspace .
+python3 gate/g15_finalize_hard.py --workspace .
+python3 gate/verdict.py --workspace . --out task/verdict.json
+python3 gate/finalize.py --workspace .
+```
+
+`verdict.py` derives the verdict from the trace; `finalize.py` checks five
+objective facts and consults nobody. A gate that fails is a real failure — fix
+the fact rather than the wording.

@@ -6,6 +6,7 @@ multica:
   server_name: Review
   squad: dev-team
   role: review
+  AGENT_PREFIX_TIERS: [core, worker]
   skills:
     - multica-cli
     - github-operation

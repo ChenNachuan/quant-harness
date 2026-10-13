@@ -46,6 +46,18 @@ HOOKS_SRC="${HARNESS_ROOT}/harness/hooks"
 HOOKS_DST="${WORKSPACES_DIR}/hooks"
 SCHEMAS_SRC="${HARNESS_ROOT}/harness/schemas"
 SCHEMAS_DST="${WORKSPACES_DIR}/schemas"
+# Harness v2: the prompt tiers, the trace writer, the 15 executable gates and
+# their normative spec. Prompts are repo-side review artefacts that sync-agents
+# pushes; tools/gate/rules land here so a run can execute the gates from its own
+# workspaces root without reaching back into the harness clone.
+PROMPTS_SRC="${HARNESS_ROOT}/harness/prompts"
+PROMPTS_DST="${WORKSPACES_DIR}/prompts"
+TOOLS_SRC="${HARNESS_ROOT}/harness/tools"
+TOOLS_DST="${WORKSPACES_DIR}/tools"
+GATE_SRC="${HARNESS_ROOT}/harness/gate"
+GATE_DST="${WORKSPACES_DIR}/gate"
+RULES_SRC="${HARNESS_ROOT}/harness/rules"
+RULES_DST="${WORKSPACES_DIR}/rules"
 QUANT_ENV_DST="${WORKSPACES_DIR}/quant-context.env"
 
 # How many older version directories to keep per component, in addition to the
@@ -335,6 +347,23 @@ if [[ -d "$SCHEMAS_SRC" ]]; then
   cp -R "$SCHEMAS_SRC/." "$SCHEMAS_DST/"
 fi
 
+# Harness v2: prompt tiers, the trace writer, the executable gates and their
+# spec. Same copy-not-symlink rule as bin/ — a harness update must not pull the
+# rug out from under a run that is mid-flight. __pycache__ is dropped rather
+# than shipped: a stale .pyc beside a newer .py is a debugging tax, and the
+# gates are small enough to re-import cold.
+for pair in \
+  "PROMPTS_SRC:PROMPTS_DST" "TOOLS_SRC:TOOLS_DST" \
+  "GATE_SRC:GATE_DST" "RULES_SRC:RULES_DST"; do
+  src="${pair%%:*}"; dst="${pair##*:}"
+  if [[ -d "${!src}" ]]; then
+    mkdir -p "${!dst}"
+    cp -R "${!src}/." "${!dst}/"
+    find "${!dst}" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+  fi
+done
+chmod +x "$TOOLS_DST"/trace_writer.py "$GATE_DST"/*.py 2>/dev/null || true
+
 # quant-context.env is the single place a tool learns where the issue contexts
 # live and which multica binary to call. Written at assembly time so a tool
 # never has to guess $HOME or depend on PATH being set for a hook.
@@ -344,6 +373,10 @@ fi
   echo "QUANT_BIN='${BIN_DST}'"
   echo "QUANT_HOOKS='${HOOKS_DST}'"
   echo "QUANT_SCHEMA='${SCHEMAS_DST}/issue-context.schema.json'"
+  echo "QUANT_TOOLS='${TOOLS_DST}'"
+  echo "QUANT_GATE='${GATE_DST}'"
+  echo "QUANT_PROMPTS='${PROMPTS_DST}'"
+  echo "QUANT_RULES='${RULES_DST}'"
   if command -v multica >/dev/null 2>&1; then
     echo "MULTICA_BIN='$(command -v multica)'"
   fi

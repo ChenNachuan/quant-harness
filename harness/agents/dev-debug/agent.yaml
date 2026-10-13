@@ -6,6 +6,7 @@ multica:
   server_name: Dev-Debug
   squad: dev-team
   role: debug
+  AGENT_PREFIX_TIERS: [core, worker, dev]
   skills:
     - multica-cli
     - github-operation

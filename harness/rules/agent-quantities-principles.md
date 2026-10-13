@@ -1,0 +1,275 @@
+# Agent quantities principles — the 15 hard gates
+
+This file is the normative statement of what the harness refuses. Each gate is
+a Python file under `gate/`, not a paragraph here. If this document and a gate
+disagree, the gate is right and this file is stale.
+
+Two design facts sit above all fifteen:
+
+**A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
+saying so is not evidence. The only evidence is an event in
+`task/execution_trace.jsonl`, written by `tools/trace_writer.py`, with a closed
+action set and a system-assigned `seq`. `gate/verdict.py` derives the verdict
+from those events. Agents do not grade themselves.
+
+**A gate that is defined and never called is not a gate.** PAS-848/850:
+`develop.py`, `ac_satisfaction.py` and `realtime_verify.py` implemented complete
+phase gates and the dev prompt never called any of them. G11 and G12 exist so
+that cannot happen again.
+
+## Running the gates
+
+```bash
+python3 gate/gNN_name.py --workspace .      # exit 0 pass · 1 fail · 2 refused
+python3 gate/gNN_name.py --self-test        # built-in fixtures
+python3 gate/verdict.py  --workspace . --out task/verdict.json
+python3 gate/finalize.py --workspace .      # --no-gh offline
+```
+
+Every gate also supports `--trace <path>` and `--json`. The contract lives in
+`gate/_lib.py`; a gate that needs a network, a login, or an LLM is not a gate.
+
+## The ladder
+
+| # | File | Stops | Owners |
+|---|---|---|---|
+| G1 | `gate/g01_task_type.py` | a run whose declared task_type contradicts its events | all five |
+| G2 | `gate/g02_pr_lifecycle.py` | done right after opening a PR, or a merge sha before the merge | orchestrator, dev, dev-debug |
+| G3 | `gate/g03_metadata_writeback.py` | delivering work that never reaches the issue record | all five |
+| G4 | `gate/g04_checklist_completeness.py` | marking a phase done when it contains no work | orchestrator, dev, dev-debug, test |
+| G5 | `gate/g05_loop_breaker.py` | the same operation failing over and over without escalating | orchestrator, dev, dev-debug, test |
+| G6 | `gate/g06_ac_completeness.py` | handing over work that covers only part of the acceptance criteria | all five |
+| G7 | `gate/g07_verdict_external.py` | an agent grading its own work and calling it a pass | all five |
+| G8 | `gate/g08_phase_sequence.py` | entering a phase the previous one never earned | orchestrator, dev, dev-debug, test |
+| G9 | `gate/g09_plan_vs_diff.py` | a plan that says one thing and a diff that does another | orchestrator, dev, dev-debug, review |
+| G10 | `gate/g10_pr_target.py` | a pull request aimed at main | orchestrator, dev, dev-debug |
+| G11 | `gate/g11_no_orphan_gates.py` | a gate defined but never wired into the prompt that should call it | orchestrator |
+| G12 | `gate/g12_gates_wired.py` | a gate described in prose but never invoked | all five |
+| G13 | `gate/g13_blocked_reason.py` | blocked as a way out rather than a finding | all five |
+| G14 | `gate/g14_test_authenticity.py` | a test that cannot fail | all five |
+| G15 | `gate/g15_finalize_hard.py` | a close-out any of the five objective checks would refuse | all five |
+
+`GATE_OWNERS` in each module is the source of truth for the Owners column. G11
+reads it and fails when a declared owner's assembled prompt does not cite the
+gate.
+
+## G1 — task type matches what you actually did
+
+**拦什么.** A run that declares `task_type=analysis` while emitting
+`code_changed`, or `development` while delivering nothing.
+
+**怎么实现.** The type is *inferred* from the events, never read from a field
+the agent set: `code_changed`/`pr_created` → `development`; `writeback`/
+`handoff_enqueued` → `analysis`; else `unknown`. The inferred type is checked
+against the events that type is allowed to have produced.
+
+**对应文件.** `gate/g01_task_type.py` · `gate/verdict.py` (`infer_task_type`,
+`MUST_HAVE`) · `tools/trace_writer.py` (`ACTION_SCHEMA`).
+
+## G2 — a PR is not a delivery
+
+**拦什么.** Declaring done immediately after `pr_created`. Writing
+`merge_commit_sha` before `pr_merged`. `pr_created` with nothing after it.
+
+**怎么实现.** The merge sha is only legal as data on `pr_merged`; a `pr_created`
+event whose URL is never followed by `pr_merged` or `handoff_enqueued` is an
+unfinished lifecycle. Phase events that claim completion while a PR is open and
+unmerged are refused.
+
+**对应文件.** `gate/g02_pr_lifecycle.py` · `tools/trace_writer.py`
+(`pr_created`/`pr_merged` required fields).
+
+## G3 — what a phase produced has to reach the issue
+
+**拦什么.** `pr_created` with no `writeback` carrying that URL. A development
+run that closed without writing anything back to the issue record.
+
+**怎么实现.** Every `pr_created` URL must appear in a `writeback`'s field or
+value. A development run (code changed or PR opened) with zero `writeback`
+events is a failure. `bin/post-comment` dual-writes a `writeback` on a
+successful post, so the common path leaves the evidence automatically.
+
+**对应文件.** `gate/g03_metadata_writeback.py` · `bin/post-comment` ·
+`gate/finalize.py` (`check_metadata_complete`, H3).
+
+## G4 — a phase is complete when its evidence is complete
+
+**拦什么.** `phase_completed` for a phase that did no work. `plan_drafted` with
+no plan artefact. A phase closed by bookkeeping alone.
+
+**怎么实现.** A table of actions that prove a phase did something.
+Administrative events do not count — a phase cannot be completed by completing
+it. The ladder runs from the lowest entered phase to the frontier, so a skipped
+phase does not hide a missing one.
+
+**对应文件.** `gate/g04_checklist_completeness.py`.
+
+## G5 — the third failure is a decision, not a fourth try
+
+**拦什么.** The same operation failing ≥3 times with no `escalate_request`.
+
+**怎么实现.** `retry_attempt` events are grouped by `operation`. A group whose
+count reaches 3 and has no matching `escalate_request` is a failure. The gate
+fires on the trace, not on the agent's patience.
+
+**对应文件.** `gate/g05_loop_breaker.py` · `tools/trace_writer.py`
+(`retry_attempt`, `escalate_request`).
+
+## G6 — a half-finished acceptance set is not a delivery
+
+**拦什么.** A plan declaring N acceptance criteria with fewer than N distinct
+evidence points. Handing over partially-covered work as if it were finished.
+
+**怎么实现.** `plan_drafted.ac_count` is the promise. The evidence actions
+(`test_run`, `code_compiled`, `review_verdict`, `writeback`, …) are the
+delivery. Fewer distinct evidence points than promised criteria is a veto —
+unless the run is `blocked_set` with `reason_code=ac_partial_needs_split`, which
+is the honest way out.
+
+**对应文件.** `gate/g06_ac_completeness.py`.
+
+## G7 — a verdict is derived, never self-awarded
+
+**拦什么.** A pass verdict with no passing `test_run`. A pass verdict with no
+approval. `all_passed` asserted with no test at all.
+
+**怎么实现.** A pass claim is checked against the external facts that would
+have to exist for it to be true. `verdict.py` never reads an agent-authored
+verdict field; G7 fires when one is asserted without backing events.
+
+**对应文件.** `gate/g07_verdict_external.py` · `gate/verdict.py` (`VETO_GATES`).
+
+## G8 — a phase does not open until the previous one is evidenced
+
+**拦什么.** A later phase appearing while an earlier phase is missing its
+required evidence events.
+
+**怎么实现.** `PHASE_REQUIREMENTS` is an ordered ladder: phase → the events
+that must exist by the time a later phase appears. `M-1` is exempt — it is
+where failures land and it can happen at any time. The check runs from the
+lowest entered phase to the frontier, so an empty early phase cannot be passed
+over.
+
+**对应文件.** `gate/g08_phase_sequence.py` · `tools/trace_writer.py`
+(`ALLOWED_PHASES`).
+
+## G9 — the files you said you would change are the files you changed
+
+**拦什么.** Declared-but-missing (the plan named a file, the diff did not touch
+it). Changed-but-undeclared (the diff touched a file the plan never named).
+
+**怎么实现.** `plan_drafted` declares a file list; `code_changed` carries
+`files` and `diff_stat`. The two sets are compared and the result is
+`clean` or `drift`, with the drift named. Declaring a file you did not need to
+change is as much a finding as changing one you did not declare.
+
+**对应文件.** `gate/g09_plan_vs_diff.py`.
+
+## G10 — a PR does not land on main
+
+**拦什么.** `target_branch` in `{main, master}`. A real PR whose base is main
+when `gh` is available to check.
+
+**怎么实现.** The declared target is checked against a forbidden set. When `gh`
+is reachable the live base is checked too and a mismatch is a failure. Offline
+the declared target is the only fact, and the result says so.
+
+**对应文件.** `gate/g10_pr_target.py` · `gate/finalize.py` (`check_pr_status`,
+H1).
+
+## G11 — the gate that guards the gates
+
+**拦什么.** A gate module with no `GATE_OWNERS`. An owner whose assembled
+prompt never cites its gate. An orphan-allowance whose expiry has passed.
+
+**怎么实现.** Each module declares the agents whose prompt must reference it.
+Every declared owner is checked, not merely "somewhere in the repo". A genuine
+exception goes in `_ALLOWED_ORPHAN_OWNERS` with `issue_id`, `expires_at` and
+`reason`; an expired entry is itself a failure, so the backlog is cleared rather
+than parked.
+
+**对应文件.** `gate/g11_no_orphan_gates.py` · `gate/_lib.py` (`iter_gate_modules`,
+`assemble_prompt`) · `prompts/_prefix.core.md` (the shared gate index).
+
+## G12 — naming a gate is not calling it
+
+**拦什么.** A gate referenced only in prose: "we check the diff against the
+plan (G9)" and then never runs `gate/g09_plan_vs_diff`.
+
+**怎么实现.** A reference counts as wired only on a command-shaped line: one
+carrying `python3`, `bash`, `--workspace`, `--trace` or backticks, or a
+checklist item naming the module path. A bare `G9` in a sentence is exactly the
+PAS-848 failure in a softer costume.
+
+**对应文件.** `gate/g12_gates_wired.py` · `prompts/_prefix.core.md`.
+
+## G13 — blocked is a finding, not a way out
+
+**拦什么.** An off-whitelist `reason_code`. Evidence shorter than 20 characters.
+Evidence with no anchor keyword (`Traceback`, `Error`, `Permission`,
+`Connection`, `Timeout`) — i.e. a blocker asserted with nothing behind it.
+
+**怎么实现.** `blocked_set` requires `reason_code` from the whitelist and
+`evidence` that carries both length and an anchor. An unsubstantiated block is
+refused the same way an unbacked pass is.
+
+**对应文件.** `gate/g13_blocked_reason.py`.
+
+## G14 — a test that cannot fail is not a test
+
+**拦什么.** A test file outside the workspace. A test file with no `assert`. A
+test that does not import the module under test. A `test_count` that does not
+match the number of `def test_` functions.
+
+**怎么实现.** AST parse of the files named in `test_run.log_path`: real path
+inside the workspace, at least one `assert`, an import of the target module, and
+`cases_run` ≈ the count of `def test_` definitions. A test file that merely
+re-states the self-check the agent already ran is flagged.
+
+**对应文件.** `gate/g14_test_authenticity.py`.
+
+## G15 — the close-out is mechanical too
+
+**拦什么.** Any of the five objective checks failing.
+
+**怎么实现.** Wraps `gate/finalize.py`, which consults nobody:
+
+| | Check | Refuses |
+|---|---|---|
+| H1 | `check_pr_status` | target is main · draft · not merged with no handoff |
+| H2 | `check_review_verdict` | `review_verdict` not in `{approved, approved_with_caveats}` |
+| H3 | `check_metadata_complete` | development work written back to the issue |
+| H4 | `check_no_open_blocked` | a `blocked_set` with no `blocked_cleared` |
+| H5 | `check_loop_iteration` | more than 3 iteration rounds |
+
+**对应文件.** `gate/g15_finalize_hard.py` · `gate/finalize.py`.
+
+## The trace contract
+
+`tools/trace_writer.py` is the only place execution facts may be written. Four
+properties make the trace trustworthy:
+
+1. **Append-only.** Events are added, never rewritten. `O_APPEND`, no update
+   path.
+2. **Closed action enum.** An unknown action is `exit 2`, not a silent extra.
+3. **Schema-validated data.** Each action names its required fields in
+   `ACTION_SCHEMA`; a missing field is `exit 2`.
+4. **System-assigned `seq`.** The next number is computed from the file.
+   `--seq` is accepted and ignored — an agent cannot reorder history.
+
+The path is pinned to `<workspace>/task/execution_trace.jsonl`. Events carry six
+fields: `ts`, `seq`, `phase`, `actor`, `action`, `data`.
+
+This is a different artefact from `bin/ctx`. The trace is per-run evidence and
+feeds `verdict.py` / `finalize.py`; the issue context is cross-run memory and
+feeds the next agent's handoff. Neither replaces the other.
+
+## Adding a gate
+
+1. Write `gate/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,
+   `GATE_STOPS`, `check`, `self_test`.
+2. Declare the owners that must call it.
+3. Add a real invocation line to `prompts/_prefix.core.md`.
+4. Document it here.
+
+Skip (3) and G12 fails. Skip (2) and G11 fails. That is the point.

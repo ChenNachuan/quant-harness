@@ -259,6 +259,37 @@ if [ -n "$OUTCOMES" ]; then
   printf '%s\n' "$OUTCOMES"
 fi
 
+# ── dual-write: a posted comment is a writeback ──────────────────────────────
+# Reaching the issue IS the writeback. Emitting the trace event from this same
+# path means a comment cannot land without leaving the evidence G3/H3 read —
+# one action, not two steps someone can forget in between.
+#
+# When the body delivers a PR URL, that URL is what reached the issue record, so
+# it is what the event carries. Otherwise the comment itself is the writeback.
+# Non-fatal: a writeback that fails must never undo a comment that posted.
+TW="$HERE/../tools/trace_writer.py"
+if [ -f "$TW" ]; then
+  WB_FIELD="comment"
+  WB_VALUE="${COMMENT_ID:-}"
+  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+  if [ -n "$PR_URL" ]; then
+    WB_FIELD="pr_url"
+    WB_VALUE="$PR_URL"
+  fi
+  if [ -n "$WB_VALUE" ]; then
+    ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+    case "$ACTOR" in
+      orchestrator|dev|dev-debug|test|review) ;;
+      *) ACTOR="human" ;;
+    esac
+    python3 -I "$TW" writeback \
+      --workspace . --actor "$ACTOR" \
+      --field "$WB_FIELD" --value "$WB_VALUE" \
+      --issue-id "${ISSUE_KEY:-$ISSUE}" \
+      >/dev/null 2>&1 || true
+  fi
+fi
+
 # ── gate 4: leave a trace the Stop hook can check ───────────────────────────
 if [ "$LOG" -eq 1 ]; then
   if [ -z "$ISSUE_KEY" ]; then

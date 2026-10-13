@@ -29,6 +29,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 AGENTS_DIR = REPO_ROOT / "harness" / "agents"
 SQUADS_DIR = REPO_ROOT / "harness" / "squads"
+PROMPTS_DIR = REPO_ROOT / "harness" / "prompts"
+
+# Prompt tiering: each agent declares the prefixes it loads, in order, and the
+# agent's own instructions.md is appended after them. Tiers are a closed set so
+# a typo in AGENT_PREFIX_TIERS cannot silently drop a prefix.
+KNOWN_TIERS = ("core", "worker", "dev")
 
 # Nothing is resolved from a UUID in the templates; see resolve_ids().
 
@@ -47,8 +53,19 @@ class SyncError(Exception):
 # read six files we author ourselves.
 
 
-def _scalar(raw: str) -> str:
+def _scalar(raw: str):
+    """A scalar, or an inline flow list like `[core, worker, dev]`.
+
+    Flow lists are the form `AGENT_PREFIX_TIERS: [core, worker]` — one line,
+    no block. Supported because that is how a short tier list wants to be
+    written; anything more elaborate belongs in block style.
+    """
     v = raw.strip()
+    if len(v) >= 2 and v[0] == "[" and v[-1] == "]":
+        inner = v[1:-1].strip()
+        if not inner:
+            return []
+        return [_scalar(part) for part in inner.split(",")]
     if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
         return v[1:-1]
     return v
@@ -163,6 +180,24 @@ def run_json(args: list[str]):
 # ── template loading ─────────────────────────────────────────────────────────
 
 
+def assemble_prompt(agent_dir: Path, tiers: list[str]) -> str:
+    """Prefixes in declared order, then the agent's own prompt.
+
+    The concatenation is what Multica receives as `--instructions`. Keeping it
+    here rather than in a template engine means the prompt a reader sees in
+    git is exactly the prompt the agent gets, modulo the join.
+    """
+    parts: list[str] = []
+    for tier in tiers:
+        f = PROMPTS_DIR / f"_prefix.{tier}.md"
+        if not f.is_file():
+            raise SyncError(f"{agent_dir.name}: prefix {f.name} does not exist")
+        parts.append(f.read_text(encoding="utf-8").rstrip() + "\n")
+    instr = agent_dir / "instructions.md"
+    parts.append(instr.read_text(encoding="utf-8").rstrip() + "\n")
+    return "\n".join(parts)
+
+
 def load_agents() -> list[dict]:
     if not AGENTS_DIR.is_dir():
         raise SyncError(f"{AGENTS_DIR} is missing")
@@ -188,9 +223,25 @@ def load_agents() -> list[dict]:
         mc = meta.get("multica")
         if not isinstance(mc, dict):
             raise SyncError(f"{meta_path}: missing 'multica:' block")
-        for req in ("server_name", "squad", "role"):
-            if not mc.get(req):
+        for req in ("server_name", "squad", "role", "AGENT_PREFIX_TIERS"):
+            if req not in mc or mc[req] in ("", None):
                 raise SyncError(f"{meta_path}: missing 'multica.{req}'")
+
+        tiers = mc["AGENT_PREFIX_TIERS"]
+        if not isinstance(tiers, list) or not tiers:
+            raise SyncError(
+                f"{meta_path}: AGENT_PREFIX_TIERS must be a non-empty list, "
+                f"e.g. [core, worker]"
+            )
+        tiers = [str(t) for t in tiers]
+        if len(tiers) != len(set(tiers)):
+            raise SyncError(f"{meta_path}: AGENT_PREFIX_TIERS repeats a tier: {tiers}")
+        unknown = [t for t in tiers if t not in KNOWN_TIERS]
+        if unknown:
+            raise SyncError(
+                f"{meta_path}: AGENT_PREFIX_TIERS names unknown tier(s) {unknown}; "
+                f"known: {list(KNOWN_TIERS)}"
+            )
 
         skills = mc.get("skills") or []
         if not isinstance(skills, list):
@@ -201,7 +252,8 @@ def load_agents() -> list[dict]:
                 "dir": d,
                 "name": meta["name"],
                 "description": meta["description"],
-                "instructions": instr_path.read_text(encoding="utf-8"),
+                "instructions": assemble_prompt(d, tiers),
+                "tiers": tiers,
                 "server_name": mc["server_name"],
                 "squad": mc["squad"],
                 "role": mc["role"],
@@ -285,9 +337,25 @@ def main() -> int:
                     raise SyncError(f"squad {sq['name']}: member {m!r} has no template")
             if sq["instructions"] and not sq["instructions"].strip():
                 raise SyncError(f"squad {sq['name']}: empty instructions")
+        # The assembled prompt must actually start with its first prefix and
+        # end with the agent's own body — a silent empty prefix is how a tier
+        # disappears without anyone noticing.
+        for a in agents:
+            first = PROMPTS_DIR / f"_prefix.{a['tiers'][0]}.md"
+            head = first.read_text(encoding="utf-8").strip().splitlines()[0]
+            if a["instructions"].lstrip().splitlines()[0] != head:
+                raise SyncError(
+                    f"{a['name']}: assembled prompt does not begin with "
+                    f"{first.name} ({head!r})"
+                )
+            tail = (a["dir"] / "instructions.md").read_text(encoding="utf-8").strip()
+            if not a["instructions"].rstrip().endswith(tail[-80:]):
+                raise SyncError(
+                    f"{a['name']}: assembled prompt does not end with its instructions.md"
+                )
         print(
-            f"verify: templates ok — {len(agents)} agents, {len(squads)} squads "
-            f"(no server contact)"
+            f"verify: templates ok — {len(agents)} agents, {len(squads)} squads, "
+            f"tiers {list(KNOWN_TIERS)} (no server contact)"
         )
         return 0
 
@@ -321,7 +389,8 @@ def main() -> int:
                 f"the server; create it first or fix multica.server_name"
             )
         aid = live["id"]
-        print(f"\n{a['name']}  ->  {a['server_name']}  ({aid[:8]}…)")
+        print(f"\n{a['name']}  ->  {a['server_name']}  ({aid[:8]}…)  "
+              f"tiers={'+'.join(a['tiers'])}  prompt={len(a['instructions'])}B")
 
         if (live.get("description") or "") != a["description"]:
             apply(

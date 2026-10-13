@@ -11,6 +11,7 @@ multica:
   server_name: Orchestrator
   squad: dev-team
   role: leader
+  AGENT_PREFIX_TIERS: [core]
   skills:
     - multica-cli
     - github-operation

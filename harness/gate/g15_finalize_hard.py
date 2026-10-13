@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""G15 — the close-out is mechanical too.
+
+`finalize.py` already refuses to ask an LLM whether a PR is merged. This gate
+puts that refusal into the gate set so the same standard applies whether a run
+closes out through finalize or is graded later from its trace.
+
+H1 PR status · H2 review verdict · H3 metadata written back · H4 no open
+block · H5 iteration count. Any failure is a failure; there is no weighted
+score and no "mostly done".
+
+Refuses: any of the five objective checks failing.
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from gate._lib import Case, GateResult, run_cli  # noqa: E402
+
+GATE_ID = "G15"
+GATE_NAME = "finalize_hard_checks"
+GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
+GATE_STOPS = "a close-out that any of the five objective checks would refuse"
+
+
+def check(events: list[dict], workspace=None) -> GateResult:
+    from gate import finalize  # local import: finalize pulls in gh shelling
+
+    results = finalize.run_all(events, use_gh=False)
+    failed = [r for r in results if not r["passed"]]
+
+    if failed:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="; ".join(f"{r['name']}: {r['evidence']}" for r in failed),
+            hint="hard checks are not negotiable; fix the fact, do not argue with it",
+            detail={"checks": results},
+        )
+    return GateResult(
+        gate=GATE_ID, passed=True,
+        evidence="; ".join(f"{r['name']} ok" for r in results),
+        detail={"checks": results},
+    )
+
+
+def self_test() -> list[Case]:
+    def e(action: str, actor: str = "dev", phase: str = "P3", **data) -> dict:
+        return {"action": action, "actor": actor, "phase": phase, "data": data}
+
+    pr = e("pr_created", phase="P6", url="https://github.com/o/r/pull/1",
+           target_branch="develop", source_branch="f", sha="abc")
+    merged = e("pr_merged", actor="orchestrator", phase="P7",
+               url="https://github.com/o/r/pull/1", merge_commit_sha="dead")
+    rev = e("review_verdict", actor="review", phase="P4", verdict="approved",
+            findings_count=0, must_fix_count=0)
+    wb = e("writeback", phase="P7", field="pr_url",
+           value="https://github.com/o/r/pull/1", target="multica", issue_id="Q1")
+    code = e("code_changed", phase="P2", files=["a.py"],
+             diff_stat={"additions": 1, "deletions": 0})
+    test = e("test_run", phase="P3", cmd="pytest", exit_code=0,
+             log_path="t.log", test_count=1, failed_count=0)
+    round_ok = e("iteration_completed", phase="P5", round=1, verdict="pass")
+    five_rounds = [e("iteration_completed", phase="P5", round=i, verdict="fail")
+                   for i in range(1, 6)]
+    block = e("blocked_set", phase="M-1", reason_code="infra_unavailable",
+              evidence="uv sync failed with Connection refused to pypi.org")
+
+    clean = [code, test, rev, round_ok, pr, merged, wb]
+    return [
+        Case("all-five-pass", clean, True),
+        Case("H1-pr-target-main",
+             [code, test, rev, round_ok,
+              e("pr_created", phase="P6", url="https://github.com/o/r/pull/1",
+                target_branch="main", source_branch="f", sha="abc"),
+              merged, wb], False),
+        Case("H2-no-review", [code, test, round_ok, pr, merged, wb], False),
+        Case("H3-no-writeback", [code, test, rev, round_ok, pr, merged], False),
+        Case("H4-open-block", clean + [block], False),
+        Case("H5-too-many-rounds", [code, test, rev] + five_rounds + [pr, merged, wb], False),
+    ]
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.modules[__name__]))

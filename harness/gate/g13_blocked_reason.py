@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""G13 — blocked is a finding, not a way out.
+
+G5/G12 closed the `[SKIP: 权限受限]` exit, so the dodge moved: an agent that
+cannot skip simply reports `verdict=blocked` with `blocked_reason=
+infra_unavailable` and a shrug. Filling in a JSON is not the same as having
+hit a wall.
+
+A `blocked_set` (or `escalate_request`) is accepted only when the reason is on
+the whitelist, the evidence is long enough to be a description rather than a
+mood, and — for infrastructure claims specifically — the evidence carries an
+anchor that a real failure leaves behind.
+
+Refuses: off-whitelist reason_code · evidence shorter than 20 characters ·
+`infra_unavailable` with no Traceback/Error/Permission/Connection/Timeout.
+"""
+
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from gate._lib import Case, GateResult, events_with, run_cli  # noqa: E402
+
+GATE_ID = "G13"
+GATE_NAME = "blocked_reason_substantiated"
+GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
+GATE_STOPS = "claiming blocked without evidence that a real wall was hit"
+
+BLOCKED_REASONS = (
+    "infra_unavailable",
+    "dependency_missing",
+    "permission_denied",
+    "spec_ambiguous",
+    "ac_partial_needs_split",
+    "upstream_change",
+    "external_service_error",
+)
+
+INFRA_REASONS = {"infra_unavailable", "dependency_missing", "external_service_error"}
+ANCHORS = ("Traceback", "Error", "Permission", "Connection", "Timeout", "denied", "refused")
+MIN_EVIDENCE = 20
+
+# Vague phrasings that describe a feeling rather than a failure. A short list
+# beats a regex over sentiment: these are the ones that actually showed up.
+MOODS = ("环境不齐", "跑不动", "有问题", "不太行", "不清楚", "暂无", "n/a", "todo", "skip")
+
+
+def check(events: list[dict], workspace=None) -> GateResult:
+    problems: list[str] = []
+    seen = 0
+
+    for e in events_with(events, "blocked_set") + events_with(events, "escalate_request"):
+        seen += 1
+        d = e.get("data") or {}
+        reason = str(d.get("reason_code", "")).strip()
+        evidence = str(d.get("evidence", "") or d.get("evidence_path", "") or "")
+        where = f"{e.get('action')}#seq={e.get('seq')}"
+
+        if reason not in BLOCKED_REASONS:
+            problems.append(f"{where}: reason_code {reason!r} is not on the whitelist")
+            continue
+        if len(evidence.strip()) < MIN_EVIDENCE:
+            problems.append(
+                f"{where}: evidence is {len(evidence.strip())} chars "
+                f"(needs >= {MIN_EVIDENCE})"
+            )
+            continue
+        if evidence.strip().lower() in {m.lower() for m in MOODS}:
+            problems.append(f"{where}: evidence {evidence!r} is a mood, not a failure")
+            continue
+        if any(m in evidence for m in MOODS) and len(evidence.strip()) < 40:
+            problems.append(f"{where}: evidence {evidence!r} is a mood, not a failure")
+            continue
+        if reason in INFRA_REASONS and not any(a in evidence for a in ANCHORS):
+            problems.append(
+                f"{where}: {reason} needs an anchor in its evidence "
+                f"({'/'.join(ANCHORS)}), got {evidence[:60]!r}"
+            )
+
+    if problems:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="; ".join(problems),
+            hint="paste the failure you actually hit: the traceback, the exit "
+                 "status, the permission error. A wall leaves a mark.",
+            detail={"problems": problems, "claims": seen},
+        )
+    return GateResult(gate=GATE_ID, passed=True,
+                      evidence=f"{seen} blocked/escalate claim(s) substantiated")
+
+
+def self_test() -> list[Case]:
+    def blocked(reason: str, evidence: str) -> dict:
+        return {"action": "blocked_set", "actor": "dev", "phase": "M-1",
+                "data": {"reason_code": reason, "evidence": evidence}}
+
+    real_wall = ("uv sync failed with Connection refused to pypi.org "
+                 "after 3 retries; exit status 1")
+    shrug = "环境不齐"
+    short = "denied"
+
+    return [
+        Case("real-infra-wall", [blocked("infra_unavailable", real_wall)], True),
+        Case("mood", [blocked("infra_unavailable", shrug)], False),
+        Case("too-short", [blocked("permission_denied", short)], False),
+        Case("off-whitelist", [blocked("because_i_said_so", real_wall)], False),
+        Case("infra-without-anchor",
+             [blocked("infra_unavailable", "the environment is not ready at all here")], False),
+        Case("non-infra-without-anchor",
+             [blocked("spec_ambiguous", "the acceptance criteria do not say which "
+                                        "of the two behaviours is intended")], True),
+    ]
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.modules[__name__]))

@@ -184,10 +184,56 @@ do
   [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
 done
 
+# Harness v2: the prompt tiers, the trace writer, the executable gates and
+# their spec. A run must be able to execute the gates from its own workspaces
+# root — a gate that lives only in the harness clone is a gate the agent cannot
+# reach.
+for f in \
+  "$WS/prompts/_prefix.core.md" "$WS/prompts/_prefix.worker.md" \
+  "$WS/prompts/_prefix.dev.md" \
+  "$WS/tools/trace_writer.py" \
+  "$WS/gate/verdict.py" "$WS/gate/finalize.py" "$WS/gate/_lib.py" \
+  "$WS/rules/agent-quantities-principles.md"
+do
+  [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
+done
+
+NGATES="$(find "$WS/gate" -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$NGATES" -eq 15 ]; then
+  ok "assembled all 15 gate modules"
+else
+  bad "assembled $NGATES gate modules, expected 15"
+fi
+
+if find "$WS/tools" "$WS/gate" -type d -name __pycache__ 2>/dev/null | grep -q .; then
+  bad "assembly shipped __pycache__ into the workspaces root"
+else
+  ok "assembly ships no __pycache__"
+fi
+
 for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" \
-         "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh"; do
+         "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
+         "$WS/tools/trace_writer.py"; do
   [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
 done
+
+# Run the gates from the assembled root to prove they work there. Write no
+# bytecode: a __pycache__ created here would show up as a change in the
+# idempotency snapshot below, and the test would be measuring its own litter.
+# `-B`, not PYTHONDONTWRITEBYTECODE — `-I` implies `-E`, which ignores PYTHON*
+# environment variables and would silently drop that one.
+if python3 -I -B "$WS/gate/verdict.py" --help >/dev/null 2>&1 \
+   && python3 -I -B "$WS/gate/g01_task_type.py" --self-test >/dev/null 2>&1; then
+  ok "assembled gates are executable in place"
+else
+  bad "assembled gates do not run from the workspaces root"
+fi
+
+if find "$WS/tools" "$WS/gate" -type d -name __pycache__ 2>/dev/null | grep -q .; then
+  bad "running the assembled gates left __pycache__ in the workspaces root"
+else
+  ok "assembled gates leave no __pycache__ behind"
+fi
 
 # The template token must be gone and the hooks must point at the assembled
 # copy, not at the harness repo — the repo is re-cloned on every harness sync.
@@ -631,6 +677,235 @@ else
 fi
 
 unset QUANT_CONTEXT_DIR
+
+# ── 13. Prompt tiers ─────────────────────────────────────────────────
+# AGENT_PREFIX_TIERS is an ordered list: prefixes are concatenated in the
+# order declared, then the agent's own instructions.md is appended. A tier
+# that silently drops out is how a shared discipline disappears from one
+# agent and not the others.
+echo "prompt tiers"
+TIERS_OUT="$(python3 -I -c '
+import sys
+sys.path.insert(0, "harness")
+from gate._lib import assemble_prompt, iter_agent_dirs, prompt_tiers
+bad = 0
+for d in iter_agent_dirs():
+    tiers = prompt_tiers(d)
+    text = assemble_prompt(d)
+    pos = 0
+    for t in tiers:
+        marker = "<!-- prefix:%s -->" % t
+        i = text.find(marker, pos)
+        if i < 0:
+            print("%s: prefix %s missing or out of order" % (d.name, t))
+            bad += 1
+            continue
+        pos = i + len(marker)
+    tail = (d / "instructions.md").read_text(encoding="utf-8").strip()
+    if not text.rstrip().endswith(tail[-80:]):
+        print("%s: assembled prompt does not end with its instructions.md" % d.name)
+        bad += 1
+    print("%s: %s  %dB" % (d.name, "+".join(tiers), len(text)))
+raise SystemExit(1 if bad else 0)
+' 2>&1)" && ok "every agent assembles its declared tiers in order" \
+  || bad "prompt tier assembly is wrong"
+printf '%s\n' "$TIERS_OUT" | while read -r l; do
+  if [ -n "$l" ]; then note "$l"; fi
+done
+
+# ── 14. Trace writer ─────────────────────────────────────────────────
+# Four properties make the trace trustworthy: append-only, closed action
+# enum, schema-validated data, system-assigned seq. Each is asserted here
+# against the real writer — a property claimed but not exercised is the
+# PAS-848 failure one level down.
+echo "trace writer"
+TT="$(mktemp -d)"
+TW=harness/tools/trace_writer.py
+
+tw() { python3 -I "$TW" "$@"; }
+
+if tw emit --workspace "$TT" --phase P1 --actor dev --action nope --data '{}' >/dev/null 2>&1; then
+  bad "trace_writer accepted an action outside the closed enum"
+else
+  ok "trace_writer refuses an undeclared action"
+fi
+
+if tw emit --workspace "$TT" --phase P1 --actor dev --action test_run --data '{"cmd":"x"}' >/dev/null 2>&1; then
+  bad "trace_writer accepted test_run without its evidence fields"
+else
+  ok "trace_writer refuses an action missing required fields"
+fi
+
+if tw emit --workspace "$TT" --phase P9 --actor dev --action context_read --data '{"issue_key":"K"}' >/dev/null 2>&1; then
+  bad "trace_writer accepted a phase outside the closed set"
+else
+  ok "trace_writer refuses an undeclared phase"
+fi
+
+if tw emit --workspace "$TT" --phase P1 --actor nobody --action context_read --data '{"issue_key":"K"}' >/dev/null 2>&1; then
+  bad "trace_writer accepted an actor outside the closed set"
+else
+  ok "trace_writer refuses an undeclared actor"
+fi
+
+tw emit --workspace "$TT" --phase P1 --actor dev --action task_started \
+  --data '{"issue_key":"K","agent":"dev","role":"dev"}' >/dev/null 2>&1
+tw emit --workspace "$TT" --phase P1 --actor dev --action context_read \
+  --data '{"issue_key":"K"}' --seq 99 >/dev/null 2>&1
+tw emit --workspace "$TT" --phase P1 --actor dev --action context_read \
+  --data '{"issue_key":"K"}' >/dev/null 2>&1
+
+SEQS="$(python3 -I -c '
+import json,sys
+rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+print(",".join(str(r["seq"]) for r in rows))
+' "$TT/task/execution_trace.jsonl" 2>/dev/null || echo "?")"
+if [ "$SEQS" = "1,2,3" ]; then
+  ok "seq is assigned by the writer and --seq is ignored ($SEQS)"
+else
+  bad "seq is not 1,2,3 — got '$SEQS'"
+fi
+
+# Rewrite history and the integrity check must notice. An agent that could
+# edit past events could make any gate pass.
+cp "$TT/task/execution_trace.jsonl" "$TT/task/execution_trace.jsonl.good"
+python3 -I -c '
+import json,sys
+p=sys.argv[1]
+rows=[json.loads(l) for l in open(p) if l.strip()]
+rows[0]["seq"]=5
+open(p,"w").write("".join(json.dumps(r)+"\n" for r in rows))
+' "$TT/task/execution_trace.jsonl"
+if tw check --workspace "$TT" >/dev/null 2>&1; then
+  bad "trace check accepted a rewritten seq"
+else
+  ok "trace check detects a rewritten seq"
+fi
+mv "$TT/task/execution_trace.jsonl.good" "$TT/task/execution_trace.jsonl"
+if tw check --workspace "$TT" >/dev/null 2>&1; then
+  ok "trace check passes an unmodified trace"
+else
+  bad "trace check rejects an unmodified trace"
+  tw check --workspace "$TT" 2>&1 | while read -r l; do note "$l"; done
+fi
+
+rm -rf "$TT"
+
+# ── 15. Gates ────────────────────────────────────────────────────────
+# Every gate ships fixtures. A gate whose fixtures all pass proves its own
+# decision procedure; the tree-level run of G11/G12 proves the wiring is real.
+echo "gates"
+NGATE=0
+for g in harness/gate/g[0-9][0-9]_*.py; do
+  [ -e "$g" ] || continue
+  NGATE=$((NGATE + 1))
+  if python3 -I "$g" --self-test >/tmp/quant-gate-selftest.$$ 2>&1; then
+    ok "$(basename "$g") self-test"
+  else
+    bad "$(basename "$g") self-test failed"
+    while read -r l; do note "$l"; done < /tmp/quant-gate-selftest.$$
+  fi
+done
+[ "$NGATE" -eq 15 ] && ok "15 gate modules present" || bad "found $NGATE gate modules, expected 15"
+rm -f /tmp/quant-gate-selftest.$$
+
+# G11/G12 decide from the harness tree, not from a trace. Run them against
+# the real prompts: this is the check that the gate index in
+# prompts/_prefix.core.md is actually wired.
+for g in g11_no_orphan_gates g12_gates_wired; do
+  if python3 -I "harness/gate/${g}.py" --workspace harness >/dev/null 2>&1; then
+    ok "$g passes on the real tree"
+  else
+    bad "$g fails on the real tree"
+    python3 -I "harness/gate/${g}.py" --workspace harness 2>&1 | while read -r l; do note "$l"; done
+  fi
+done
+
+# verdict.py / finalize.py against fixture traces. The agent never grades
+# itself: fixture C is an agent that changed code and stopped without
+# running a test, and the verdict must be reject with the missing action
+# named.
+GT="$(mktemp -d)"
+gtemit() { python3 -I harness/tools/trace_writer.py emit --workspace "$GT" --phase "$1" --actor "$2" --action "$3" --data "$4" >/dev/null 2>&1; }
+
+# A — writeback only: analysis, and a pass is available.
+rm -rf "$GT"; mkdir -p "$GT"
+gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
+gtemit P0 dev    context_read  '{"issue_key":"K"}'
+gtemit P7 dev    writeback     '{"field":"decision","value":"x","target":"K","issue_id":"K"}'
+V="$(python3 -I harness/gate/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+if printf '%s' "$V" | grep -q '"task_type": *"analysis"' && printf '%s' "$V" | grep -q '"verdict": *"pass"'; then
+  ok "verdict: writeback-only run is a passing analysis"
+else
+  bad "verdict: expected analysis/pass, got: $(printf '%s' "$V" | tr -d '\n' | head -c 200)"
+fi
+
+# C — code changed, nothing delivered: reject, and the missing action is named.
+rm -rf "$GT"; mkdir -p "$GT"
+gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
+gtemit P1 dev    plan_drafted  '{"path":"task/plan.md","sections":3,"ac_count":2}'
+gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
+V="$(python3 -I harness/gate/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+if printf '%s' "$V" | grep -q '"verdict": *"reject"' \
+   && printf '%s' "$V" | grep -q '"task_type": *"development"' \
+   && printf '%s' "$V" | grep -q 'test_run'; then
+  ok "verdict: an undelivered development run is a reject naming test_run"
+else
+  bad "verdict: expected reject/development with test_run missing, got: $(printf '%s' "$V" | tr -d '\n' | head -c 200)"
+fi
+
+# A self-awarded pass must not rescue it: the same events with a claim in the
+# data still reject, because the claim is not an event the gates consume.
+rm -rf "$GT"; mkdir -p "$GT"
+gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev","verdict":"pass"}'
+gtemit P1 dev    plan_drafted  '{"path":"task/plan.md","sections":3,"ac_count":2,"verdict":"pass"}'
+gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +","verdict":"pass"}'
+V="$(python3 -I harness/gate/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+if printf '%s' "$V" | grep -q '"verdict": *"reject"'; then
+  ok "verdict: a self-awarded pass in the data is ignored"
+else
+  bad "verdict: a self-awarded pass changed the outcome: $(printf '%s' "$V" | tr -d '\n' | head -c 200)"
+fi
+
+# finalize.py: the five objective checks. A PR aimed at main, an open block
+# and too many rounds must each fail their own H, and --no-gh must not turn
+# a real failure into a pass.
+rm -rf "$GT"; mkdir -p "$GT"
+gtemit P0 dev    task_started      '{"issue_key":"K","agent":"dev","role":"dev"}'
+gtemit P1 dev    plan_drafted      '{"path":"task/plan.md","sections":3,"ac_count":1}'
+gtemit P2 dev    code_changed      '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
+gtemit P3 dev    test_run          '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
+gtemit P4 dev    pr_created        '{"url":"https://github.com/o/r/pull/9","target_branch":"main","source_branch":"feat","sha":"abc"}'
+gtemit P5 dev    review_verdict    '{"verdict":"approved","reviewer":"review","findings_count":0,"must_fix_count":0}'
+gtemit P6 dev    writeback         '{"field":"pr_url","value":"https://github.com/o/r/pull/9","target":"K","issue_id":"K"}'
+gtemit M-1 dev   blocked_set       '{"reason_code":"env_missing","evidence":"Traceback: permission denied on the runner"}'
+gtemit P6 dev    iteration_completed '{"round":1,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"round":2,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"round":3,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"round":4,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"round":5,"verdict":"fail"}'
+F="$(python3 -I harness/gate/finalize.py --workspace "$GT" --no-gh 2>&1 || true)"
+for want in "FAIL H1" "ok   H2" "ok   H3" "FAIL H4" "FAIL H5"; do
+  if printf '%s' "$F" | grep -qF "$want"; then
+    ok "finalize reports '$want'"
+  else
+    bad "finalize did not report '$want'; got: $(printf '%s' "$F" | tr '\n' ';' | head -c 220)"
+  fi
+done
+if python3 -I harness/gate/finalize.py --workspace "$GT" --no-gh >/dev/null 2>&1; then
+  bad "finalize passed a run with an open block and 5 rounds"
+else
+  ok "finalize exits non-zero on objective failures"
+fi
+
+# G15 wraps finalize; it must reach the same conclusion.
+if python3 -I harness/gate/g15_finalize_hard.py --workspace "$GT" >/dev/null 2>&1; then
+  bad "G15 passed a run finalize refuses"
+else
+  ok "G15 agrees with finalize"
+fi
+
+rm -rf "$GT"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

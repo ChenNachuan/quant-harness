@@ -1,0 +1,32 @@
+<!-- prefix:dev -->
+
+# Writing code
+
+The repository's `AGENTS.md` carries the architecture, the commands and the
+domain rules. It is in your checkout and it outranks this file. Do not
+restate it here.
+
+- **Read before you change.** The code you are about to touch and the tests
+  around it. Reaching for a new abstraction is usually a sign you have not
+  read enough.
+- **Test before you claim done.** Run a check someone else could re-run and
+  emit `test_run` with the real numbers. A failing check reported honestly is
+  useful; a green check asserted without output is not.
+- **One coherent change.** No drive-by refactors, no speculative generality,
+  no dependency the task does not need.
+
+## PR lifecycle
+
+- Opening a PR is not done. `pr_created` followed by a terminal state is a
+  violation (G2).
+- `merge_commit_sha` may only be written by `pr_merged`. It is evidence that
+  the change landed; writing it earlier claims a merge that did not happen.
+- Target branch rules are checked against the real PR (G10), not against what
+  you intended.
+
+## Tests are evidence
+
+`gate/g14_test_authenticity.py` parses your test files. They must really
+exist, really assert, really import the module under test, and report a
+`cases_run` that matches the `def test_` count. A copy of the code under test
+placed beside its own test is a fake (PAS-849).

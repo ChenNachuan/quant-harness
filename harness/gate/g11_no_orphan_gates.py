@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""G11 — the gate that guards the gates.
+
+PAS-848/850: `develop.py`, `ac_satisfaction.py` and `realtime_verify.py` all
+implemented complete phase gates, and the dev prompt never called any of them.
+The agent walked past every one. A gate that is defined and never wired is not
+a gate.
+
+Each module declares `GATE_OWNERS` — the agents whose prompt must cite it.
+"Referenced somewhere in the repo" is not good enough: every declared owner has
+to reference it. An owner that genuinely should not is entered in
+`_ALLOWED_ORPHAN_OWNERS` with an issue id, an expiry and a reason; an expired
+entry is a failure, which forces the backlog to be cleared rather than parked.
+
+Refuses: a gate with no GATE_OWNERS · an owner that never references its gate ·
+an orphan-allowance whose expiry has passed.
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from gate._lib import (  # noqa: E402
+    Case,
+    GateResult,
+    assemble_prompt,
+    iter_agent_dirs,
+    iter_gate_modules,
+    run_cli,
+)
+
+GATE_ID = "G11"
+GATE_NAME = "no_orphan_gates"
+GATE_OWNERS = ("orchestrator",)
+GATE_STOPS = "a gate that is defined but never wired into the prompt that should call it"
+
+# Deliberate, time-boxed exceptions. Without an expiry a whitelist becomes a
+# junk drawer and the gate stops meaning anything.
+_ALLOWED_ORPHAN_OWNERS: list[dict] = [
+    # {"gate": "Gxx", "owner": "test", "issue_id": "QUANT-n",
+    #  "expires_at": "2026-12-31", "reason": "…"},
+]
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _cited(text: str, gate_id: str, module_name: str) -> bool:
+    """A prompt cites a gate by its id or by its module path.
+
+    `mod.__name__` is dotted (`gate.g09_plan_vs_diff`) while prompts write the
+    path form (`gate/g09_plan_vs_diff.py`); both are accepted.
+    """
+    return gate_id in text or module_name in text or module_name.replace(".", "/") in text
+
+
+def find_orphans(gate_specs: list[dict], prompts: dict[str, str],
+                 whitelist: list[dict], today: str) -> list[dict]:
+    """Pure: which (gate, owner) pairs are unwired?"""
+    out: list[dict] = []
+    allowed = {
+        (w.get("gate"), w.get("owner")): w
+        for w in whitelist
+        if not _DATE_RE.match(str(w.get("expires_at", "")))
+        or str(w.get("expires_at", "")) >= today
+    }
+    for spec in gate_specs:
+        gid = spec["gate_id"]
+        mod = spec["module"]
+        for owner in spec["owners"]:
+            text = prompts.get(owner)
+            if text is None:
+                out.append({"gate": gid, "owner": owner, "why": "owner has no prompt"})
+                continue
+            if _cited(text, gid, mod):
+                continue
+            if (gid, owner) in allowed:
+                continue
+            out.append({"gate": gid, "owner": owner, "why": "never cited by this owner"})
+    return out
+
+
+def check(events: list[dict], workspace=None) -> GateResult:
+    del events  # this gate inspects the harness, not a run
+    today = _dt.date.today().isoformat()
+    problems: list[str] = []
+
+    specs: list[dict] = []
+    for mod in iter_gate_modules():
+        gid = getattr(mod, "GATE_ID", "?")
+        owners = tuple(getattr(mod, "GATE_OWNERS", ()) or ())
+        if not owners:
+            problems.append(f"{gid} ({mod.__name__}) declares no GATE_OWNERS")
+            continue
+        specs.append({"gate_id": gid, "module": mod.__name__, "owners": owners})
+
+    prompts: dict[str, str] = {}
+    for d in iter_agent_dirs():
+        try:
+            prompts[d.name] = assemble_prompt(d)
+        except Exception as exc:  # noqa: BLE001 - a broken template is a finding
+            problems.append(f"cannot assemble prompt for {d.name}: {exc}")
+
+    orphans = find_orphans(specs, prompts, _ALLOWED_ORPHAN_OWNERS, today)
+    for o in orphans:
+        problems.append(f"{o['gate']} is not wired into owner {o['owner']!r}: {o['why']}")
+
+    for w in _ALLOWED_ORPHAN_OWNERS:
+        exp = str(w.get("expires_at", ""))
+        if _DATE_RE.match(exp) and exp < today:
+            problems.append(
+                f"orphan allowance for {w.get('gate')}/{w.get('owner')} expired on {exp} "
+                f"(issue {w.get('issue_id')}) — wire it or renew it explicitly"
+            )
+
+    if problems:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="; ".join(problems),
+            hint="add GATE_OWNERS, make the owner prompt call the gate, or add a "
+                 "time-boxed entry to _ALLOWED_ORPHAN_OWNERS",
+            detail={"problems": problems, "gates": len(specs), "prompts": sorted(prompts)},
+        )
+    return GateResult(gate=GATE_ID, passed=True,
+                      evidence=f"{len(specs)} gate(s), {len(prompts)} prompt(s), no orphans")
+
+
+def self_test() -> list[Case]:
+    """Exercise the pure wiring matrix — this gate never reads a trace."""
+    specs = [
+        {"gate_id": "G7", "module": "gate.g07_verdict_external", "owners": ("dev", "test")},
+        {"gate_id": "G9", "module": "gate.g09_plan_vs_diff", "owners": ("dev",)},
+    ]
+    wired = {
+        "dev": "run `python3 gate/g07_verdict_external.py --workspace .` "
+               "and gate/g09_plan_vs_diff before you stop",
+        "test": "look at gate/g07_verdict_external",
+    }
+    half = {"dev": wired["dev"], "test": "no mention here"}
+    none_ = {"dev": "nothing", "test": "nothing"}
+
+    def make(label: str, prompts: dict[str, str], whitelist: list[dict],
+             expect_pass: bool) -> Case:
+        def probe(_events, _ws, _p=prompts, _w=whitelist):
+            orphans = find_orphans(specs, _p, _w, "2026-01-01")
+            if orphans:
+                return GateResult(
+                    gate=GATE_ID, passed=False,
+                    evidence="; ".join(f"{o['gate']}/{o['owner']}: {o['why']}"
+                                       for o in orphans),
+                )
+            return GateResult(gate=GATE_ID, passed=True, evidence="no orphans")
+
+        return Case(label, [], expect_pass, check_fn=probe)
+
+    return [
+        make("fully-wired", wired, [], True),
+        make("half-wired", half, [], False),
+        make("unwired", none_, [], False),
+        make("allowance-live",
+             {"dev": "nothing", "test": wired["test"]},
+             [{"gate": "G9", "owner": "dev", "issue_id": "Q-1",
+               "expires_at": "2099-01-01", "reason": "pending"}], False),
+        make("allowance-live-covers-both",
+             {"dev": "nothing", "test": "nothing"},
+             [{"gate": "G7", "owner": "dev", "issue_id": "Q-1",
+               "expires_at": "2099-01-01", "reason": "x"},
+              {"gate": "G7", "owner": "test", "issue_id": "Q-1",
+               "expires_at": "2099-01-01", "reason": "x"},
+              {"gate": "G9", "owner": "dev", "issue_id": "Q-1",
+               "expires_at": "2099-01-01", "reason": "x"}], True),
+        make("allowance-expired-does-not-help",
+             {"dev": "nothing", "test": wired["test"]},
+             [{"gate": "G9", "owner": "dev", "issue_id": "Q-1",
+               "expires_at": "2020-01-01", "reason": "stale"}], False),
+    ]
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.modules[__name__]))

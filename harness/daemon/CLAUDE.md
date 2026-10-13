@@ -88,6 +88,36 @@ Three commands, three hard rules. These are enforced, not advisory:
      records and for a squad `no_action` — never post a comment just to say you
      took no action.
 
+## Execution trace and gates
+
+`tools/trace_writer.py` is the only place execution facts may be written. Facts
+are events that happened — a command and its exit code, a file list, a PR URL —
+not conclusions about whether the work is good.
+
+```
+python3 tools/trace_writer.py emit \
+  --workspace . --phase P2 --actor <you> --action test_run \
+  --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
+```
+
+The trace is append-only. Actions are a closed set and every action names its
+required fields; a rejected event means the event is wrong, not the writer.
+`seq` is assigned by the writer — `--seq` is ignored.
+
+You do not issue your own verdict. `gate/verdict.py` derives it from the trace
+and `gate/finalize.py` checks it against outside facts. Saying "tests pass" or
+"review approved" in a comment is not evidence until the matching trace event
+exists. Before you close out:
+
+```
+python3 gate/verdict.py  --workspace . --out task/verdict.json
+python3 gate/finalize.py --workspace .
+```
+
+`rules/agent-quantities-principles.md` states what the fifteen gates refuse.
+They are executable, and a gate that fails is a real failure — fix the fact
+rather than the wording.
+
 ## Failure
 
 - Report what actually ran and what was skipped. Do not claim a check passed
