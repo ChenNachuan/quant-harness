@@ -352,16 +352,17 @@ fi
 # rug out from under a run that is mid-flight. __pycache__ is dropped rather
 # than shipped: a stale .pyc beside a newer .py is a debugging tax, and the
 # gates are small enough to re-import cold.
-for pair in \
-  "PROMPTS_SRC:PROMPTS_DST" "TOOLS_SRC:TOOLS_DST" \
-  "GATE_SRC:GATE_DST" "RULES_SRC:RULES_DST"; do
-  src="${pair%%:*}"; dst="${pair##*:}"
-  if [[ -d "${!src}" ]]; then
-    mkdir -p "${!dst}"
-    cp -R "${!src}/." "${!dst}/"
-    find "${!dst}" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
-  fi
-done
+copy_tree() {
+  local src="$1" dst="$2"
+  [[ -d "$src" ]] || return 0
+  mkdir -p "$dst"
+  cp -R "$src/." "$dst/"
+  find "$dst" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+}
+copy_tree "$PROMPTS_SRC" "$PROMPTS_DST"
+copy_tree "$TOOLS_SRC" "$TOOLS_DST"
+copy_tree "$GATE_SRC" "$GATE_DST"
+copy_tree "$RULES_SRC" "$RULES_DST"
 chmod +x "$TOOLS_DST"/trace_writer.py "$GATE_DST"/*.py 2>/dev/null || true
 
 # quant-context.env is the single place a tool learns where the issue contexts
