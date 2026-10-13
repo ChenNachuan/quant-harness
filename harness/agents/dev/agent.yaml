@@ -1,0 +1,12 @@
+name: dev
+description: Implements one scoped change end to end and proves it with a check that can be re-run.
+instructions: instructions.md
+
+multica:
+  server_name: Dev
+  squad: dev-team
+  role: dev
+  skills:
+    - multica-cli
+    - github-operation
+    - code-navigation

@@ -264,6 +264,26 @@ else
   bad "ctx.py or mention.py does not compile"
 fi
 
+# sync-agents.py is repo-side rollout tooling. It is deliberately NOT shipped
+# to the workspaces root — an agent that could rewrite its own instructions is
+# not a gate — but it still has to parse and import cleanly.
+if python3 -I -m py_compile scripts/sync-agents.py 2>/dev/null; then
+  ok "scripts/sync-agents.py compiles"
+else
+  bad "scripts/sync-agents.py does not compile"
+fi
+
+# Every agent template must parse, name a sibling instructions file, and every
+# squad must reference agents that exist. Checked offline so CI enforces it
+# without a multica login; --dry-run is the version that talks to the server.
+SYNC_OUT="$(mktemp)"; SYNC_ERR="$(mktemp)"
+if python3 -I scripts/sync-agents.py --check-only >"$SYNC_OUT" 2>"$SYNC_ERR"; then
+  ok "agent templates parse ($(cat "$SYNC_OUT"))"
+else
+  bad "agent templates do not parse"
+  while read -r line; do note "$line"; done < "$SYNC_ERR"
+fi
+
 # ── 10. Mention gate dry-run ─────────────────────────────────────────
 # The gate is only worth having if it blocks the thing it claims to block and
 # lets everything else through. Feed it real PreToolUse payloads and assert
@@ -426,7 +446,10 @@ else
   bad "comment pointers did not survive the round trip"
 fi
 
-# Unknown fields are schema violations, not silent extras.
+# Unknown fields are schema violations, not silent extras. Restore the file
+# afterwards: a later `ctx validate` with no argument scans the whole
+# directory, and a test that leaves corruption behind makes that scan a lie.
+cp "$CTXD/DEV-1.json" "$CTXD/DEV-1.json.good"
 python3 -I -c '
 import json
 p="'"$CTXD"'/DEV-1.json"
@@ -439,6 +462,7 @@ if "$CTX" validate DEV-1 >/dev/null 2>&1; then
 else
   ok "ctx validate rejects unknown fields"
 fi
+mv "$CTXD/DEV-1.json.good" "$CTXD/DEV-1.json"
 
 # Concurrent writers must not tear the file or drop an entry.
 "$CTX" init DEV-2 --id 00000000-0000-0000-0000-000000000002 --agent intake >/dev/null 2>&1
@@ -463,6 +487,18 @@ if "$CTX" validate DEV-2 >/dev/null 2>&1; then
   ok "context still valid after concurrent writes"
 else
   bad "context corrupt after concurrent writes"
+fi
+
+# The context directory also holds index.json and roster.json. `ctx validate`
+# with no argument must scan only issue documents — a false FAIL on the roster
+# trains everyone to ignore validate output.
+printf '{"fetched_at": 0, "agents": [], "squads": []}\n' > "$CTXD/roster.json"
+printf '{"00000000-0000-0000-0000-000000000001": "DEV-1"}\n' > "$CTXD/index.json"
+if "$CTX" validate >/dev/null 2>&1; then
+  ok "ctx validate ignores roster.json / index.json"
+else
+  bad "ctx validate treats tool state as an issue document"
+  "$CTX" validate 2>&1 | while read -r line; do note "$line"; done
 fi
 
 unset QUANT_CONTEXT_DIR

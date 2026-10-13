@@ -507,6 +507,11 @@ def cmd_log(args: argparse.Namespace) -> int:
     return 0
 
 
+# Files the tools keep in the context directory that are not issue contexts.
+# validate() must not treat them as documents to schema-check.
+RESERVED_CONTEXT_FILES = {"index.json", "roster.json"}
+
+
 def cmd_validate(args: argparse.Namespace) -> int:
     if args.key:
         keys = [resolve_key(args.key)]
@@ -515,7 +520,11 @@ def cmd_validate(args: argparse.Namespace) -> int:
         if not dirp.is_dir():
             print(f"no context dir at {dirp}")
             return 0
-        keys = sorted(p.stem for p in dirp.glob("*.json") if p.name != "index.json")
+        keys = sorted(
+            p.stem
+            for p in dirp.glob("*.json")
+            if p.name not in RESERVED_CONTEXT_FILES and not p.name.startswith(".")
+        )
 
     failed = 0
     for key in keys:

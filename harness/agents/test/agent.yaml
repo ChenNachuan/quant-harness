@@ -1,0 +1,12 @@
+name: test
+description: Verifies a finished change against its acceptance criteria, independently of whoever wrote it.
+instructions: instructions.md
+
+multica:
+  server_name: Test
+  squad: dev-team
+  role: test
+  skills:
+    - multica-cli
+    - github-operation
+    - code-navigation

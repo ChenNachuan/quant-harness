@@ -1,0 +1,18 @@
+# Harness-side agent template. Multica keeps the live agent record on the
+# server; this file is the reviewed source of truth that
+# scripts/sync-agents.sh pushes. No UUIDs and no secrets — sync resolves
+# every name to an id at rollout time.
+name: orchestrator
+description: Dev Team leader. Turns an issue into single verifiable tasks and drives them to done.
+instructions: instructions.md
+
+multica:
+  # Live name on the Multica server. Sync matches on this, never on a UUID.
+  server_name: Orchestrator
+  squad: dev-team
+  role: leader
+  skills:
+    - multica-cli
+    - github-operation
+    - code-navigation
+    - grill-me

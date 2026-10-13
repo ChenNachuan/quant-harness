@@ -1,0 +1,12 @@
+name: dev-debug
+description: Takes unexplained failures to root cause and fixes the cause, not the symptom.
+instructions: instructions.md
+
+multica:
+  server_name: Dev-Debug
+  squad: dev-team
+  role: debug
+  skills:
+    - multica-cli
+    - github-operation
+    - code-navigation

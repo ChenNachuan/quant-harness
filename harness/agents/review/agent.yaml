@@ -1,0 +1,12 @@
+name: review
+description: Correctness gate. Reviews the diff against the acceptance criteria and reports only what would actually break.
+instructions: instructions.md
+
+multica:
+  server_name: Review
+  squad: dev-team
+  role: review
+  skills:
+    - multica-cli
+    - github-operation
+    - code-navigation

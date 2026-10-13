@@ -1,0 +1,14 @@
+# Team-defined squad shape. Multica does not execute this file; it is the
+# harness-side template a team keeps in git so the group's membership is
+# reviewable alongside the rules it runs under. Leader and member roles live on
+# the server — sync reads them from each agent's agent.yaml and applies them.
+name: dev-team
+server_name: Dev Team
+description: Software delivery end to end — implement, debug, verify, review.
+instructions: dev-team.md
+leader: orchestrator
+members:
+  - dev
+  - dev-debug
+  - test
+  - review
