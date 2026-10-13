@@ -64,10 +64,29 @@ Three commands, three hard rules. These are enforced, not advisory:
    ```
    bin/post-comment <issue-key> --content-file ./reply.md \
      --agent <you> --action updated --summary "..."
+
+   # delegating to a member: names the one target, refuses a fan-out
+   bin/post-comment <issue-key> --content-file ./reply.md \
+     --agent <you> --action delegated --delegate Dev --summary "..."
+
+   # a record that must wake nobody (including @mentions)
+   bin/post-comment <issue-key> --content-file ./note.md --note --summary "..."
+
+   # see the exact body and target count before spending an enqueue
+   bin/post-comment <issue-key> --content-file ./reply.md --dry-run
    ```
    Direct `multica issue comment add` is denied. If you post nothing this run,
    write the trace yourself with `bin/ctx log` before finishing — a Stop hook
    blocks a run that did work and recorded none of it.
+
+   Two constraints the platform itself will not enforce for you:
+   - **One delegation per comment.** Multica's pending-task dedup is scoped to
+     a comment *thread*, so two @agent mentions in one comment run two agents
+     in parallel. `post-comment` refuses that.
+   - **`--note` means silence.** Multica treats a comment whose first token is
+     `/note` as human-only: no agent triggers, mentions included. Use it for
+     records and for a squad `no_action` — never post a comment just to say you
+     took no action.
 
 ## Failure
 

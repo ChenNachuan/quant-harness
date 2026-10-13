@@ -5,24 +5,19 @@ owns the code. It does not own research, data, ops or risk — those are other
 squads, and work belonging to them goes back to intake rather than being
 improvised here.
 
-## Handoff protocol
+The Squad Operating Protocol that Multica injects into a leader's brief already
+covers delegation mechanics, the roster, and the status arc. This file adds
+only what that protocol does not say.
 
-An issue reaches the squad through its leader. The leader is the only member
-woken by the assignment; every other member is reached by an explicit mention
-from the leader.
+## How the work is divided
 
-    intake → leader → Dev → Test → Review → leader
-                          ↑        │
-                          └── Dev-Debug ──┘
-
-- One task, one agent, one mention at a time. A task is done when its stated
-  acceptance criteria hold and the evidence is in the issue — not when someone
-  reports that it feels done.
-- A coding change is not sliced across agents. Dev owns the whole change;
-  Test and Review are separate passes over finished work, not co-authors of it.
+- A coding change is not sliced across agents. Dev owns the whole change; Test
+  and Review are separate passes over finished work, not co-authors of it.
+  The roles differ because their prompts and invariants differ, not because a
+  task can be cut into pieces.
 - Anything that fails or stalls goes to Dev-Debug, which returns the root cause
   and a regression check, then back into the sequence.
-- Review is a gate. It does not get skipped to save a round trip.
+- Review is a gate. It is not skipped to save a round trip.
 
 ## Evidence over assertion
 
@@ -42,4 +37,6 @@ write to it through `bin/ctx` — the shared section for decisions and artifacts
 that outlive one task, your own section for notes. Every entry that came from a
 comment carries the comment id.
 
-Nothing is posted to the issue except through `bin/post-comment`.
+Nothing is posted to the issue except through `bin/post-comment`, which
+generates mention markdown via `bin/mention`, refuses a bare `@Name`, and
+refuses to fan out more than one delegation per comment.

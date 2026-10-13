@@ -20,6 +20,25 @@ _on_error() {
 trap _on_error ERR
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Proof of life. A Stop gate that cannot be observed is indistinguishable from
+# a Stop gate that never runs: nothing about a successful run shows whether the
+# hook fired, so an agent that skips its trace looks exactly like one that
+# logged and passed. One append-only line per invocation settles it. A failure
+# here must never block the hook's own decision.
+trace() {
+  local verdict="$1" detail="${2-}"
+  local dir="${QUANT_CONTEXT_DIR:-}"
+  if [ -z "$dir" ] && [ -x "$HERE/../bin/ctx" ]; then
+    dir="$("$HERE/../bin/ctx" dir 2>/dev/null || true)"
+  fi
+  dir="${dir:-$HOME/multica-issue-context}"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  printf '%s\tstop\ttask=%s\tverdict=%s\t%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${MULTICA_TASK_ID:-?}" "$verdict" "$detail" \
+    >> "$dir/.hook-trace.log" 2>/dev/null || return 0
+  return 0
+}
 CTX="$(cd "$HERE/../bin" 2>/dev/null && pwd)/ctx"
 [ -x "$CTX" ] || CTX="$HERE/../bin/ctx"
 
@@ -94,11 +113,15 @@ print("AGENT_ID=" + shlex.quote(str(d.get("agent_id") or "")))
 fi
 
 # Not a Multica issue run (chat, local shell, no marker). Nothing to gate.
-[ -n "$ISSUE_ID" ] || exit 0
+if [ -z "$ISSUE_ID" ]; then
+  trace allow "no-issue"
+  exit 0
+fi
 
 TASK_ID="${MULTICA_TASK_ID:-}"
 if [ -z "$TASK_ID" ]; then
   # No task id means we cannot tell one run from another; don't wedge the turn.
+  trace allow "no-task-id"
   exit 0
 fi
 
@@ -126,6 +149,7 @@ record_block() {
 # ── is there a log entry for this run? ──────────────────────────────────────
 if [ -x "$CTX" ] && "$CTX" has-log "$ISSUE_ID" --task "$TASK_ID" >/dev/null 2>&1; then
   rm -f "$BLOCK_FILE" 2>/dev/null || true
+  trace allow "has-log"
   exit 0
 fi
 
@@ -134,10 +158,12 @@ if already_blocked; then
   echo "require-context: giving up after $MAX_BLOCKS attempts — run $TASK_ID ended without a ctx log entry." >&2
   echo "The next agent will not see what this run did. Record work with:" >&2
   echo "  bin/ctx log <issue-key> --agent ${MULTICA_AGENT_NAME:-you} --action updated --summary \"...\"" >&2
+  trace allow "circuit-breaker"
   exit 0
 fi
 
 record_block
+trace block "no-ctx-log"
 
 AGENT="${MULTICA_AGENT_NAME:-${AGENT_ID:-unknown}}"
 cat >&2 <<EOF

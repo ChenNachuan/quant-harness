@@ -503,6 +503,113 @@ fi
 
 unset QUANT_CONTEXT_DIR
 
+# ── 12. Delegation fan-out, /note, hook trace ─────────────────────────
+# Multica's pending-task dedup is thread-scoped, so it will not stop one
+# comment carrying two mentions from running two agents in parallel. The gate
+# belongs here, and it must work offline — a gate that needs a login is a gate
+# that is not there when the network is not.
+echo "delegation gate"
+MT=harness/bin/mention
+PC=harness/bin/post-comment
+GT="$T/gate"
+mkdir -p "$GT"
+export QUANT_CONTEXT_DIR="$GT/ctx"
+mkdir -p "$QUANT_CONTEXT_DIR"
+
+targets() { printf '%s\n' "$2" > "$GT/b.md"; "$MT" targets "$GT/b.md" 2>/dev/null; }
+
+T1="$(targets x 'go [@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8) please')"
+if [ "$(printf '%s' "$T1" | grep -c .)" -eq 1 ] && printf '%s' "$T1" | grep -q $'^agent\te22daaff'; then
+  ok "targets: one agent mention extracted"
+else
+  bad "targets: expected 1 agent row, got: $T1"
+fi
+
+T2="$(targets x '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8) and [@Test](mention://agent/2ddfc130-348a-4d96-b05f-83b124779a6d)')"
+if [ "$(printf '%s' "$T2" | grep -c .)" -eq 2 ]; then
+  ok "targets: two agent mentions extracted"
+else
+  bad "targets: expected 2 rows, got: $T2"
+fi
+
+T3="$(targets x 'see [X](mention://issue/00000000-0000-0000-0000-000000000001) and [Y](mention://project/00000000-0000-0000-0000-000000000002)')"
+if [ -z "$T3" ]; then
+  ok "targets: inert issue/project links are not delegation targets"
+else
+  bad "targets: counted an inert link as a target: $T3"
+fi
+
+printf '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8) and [@Test](mention://agent/2ddfc130-348a-4d96-b05f-83b124779a6d)\n' > "$GT/fan.md"
+if "$PC" DEV-X --content-file "$GT/fan.md" --agent probe >/dev/null 2>&1; then
+  bad "post-comment accepted a two-agent fan-out"
+else
+  ok "post-comment refuses a two-agent fan-out"
+fi
+
+printf '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8)\n' > "$GT/one.md"
+if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Test >/dev/null 2>&1; then
+  bad "post-comment accepted --delegate naming a different agent"
+else
+  ok "post-comment refuses --delegate that does not match the body"
+fi
+
+if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --note --delegate Dev >/dev/null 2>&1; then
+  bad "post-comment accepted --note with --delegate"
+else
+  ok "post-comment refuses --note together with --delegate"
+fi
+
+# /note is what makes a comment inert. Assert the prefix lands as the body's
+# first token — isNoteComment matches on the first whitespace-delimited token,
+# so a prefix buried in the text would leave the mentions live.
+printf 'body text\n' > "$GT/n.md"
+NOTE_OUT="$("$PC" DEV-X --content-file "$GT/n.md" --agent probe --note --dry-run 2>&1)"
+FIRST="$(printf '%s\n' "$NOTE_OUT" | awk '/^    \| /{sub(/^    \| /,""); print; exit}' | awk '{print $1}')"
+if [ "$FIRST" = "/note" ]; then
+  ok "/note lands as the first token of the body"
+else
+  bad "/note is not the first token (got '$FIRST') in: $NOTE_OUT"
+fi
+if printf '%s' "$NOTE_OUT" | grep -q 'note: yes'; then
+  ok "/note comment is marked as triggering nobody"
+else
+  bad "/note dry-run lost the note marker"
+fi
+
+# A well-formed single delegation must pass the same gates.
+if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Dev --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a single matching delegation"
+else
+  bad "post-comment refused a well-formed single delegation"
+fi
+
+# The trace is the only way to tell a hook that allowed from a hook that never
+# ran. Assert it records both verdicts.
+echo "hook trace"
+TRACE_LOG="$QUANT_CONTEXT_DIR/.hook-trace.log"
+rm -f "$TRACE_LOG"
+printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | bash harness/hooks/guard-mention.sh >/dev/null 2>&1
+printf '{"tool_name":"Bash","tool_input":{"command":"multica issue comment add X --content-file ./r.md"}}' | bash harness/hooks/guard-mention.sh >/dev/null 2>&1
+printf '{"hook_event_name":"Stop"}' | MULTICA_TASK_ID=trace-probe bash harness/hooks/require-context.sh >/dev/null 2>&1
+
+if [ -f "$TRACE_LOG" ] && grep -q 'pretool.*verdict=allow' "$TRACE_LOG"; then
+  ok "guard-mention traces an allow"
+else
+  bad "guard-mention left no allow trace"
+fi
+if [ -f "$TRACE_LOG" ] && grep -q 'pretool.*verdict=deny' "$TRACE_LOG"; then
+  ok "guard-mention traces a deny"
+else
+  bad "guard-mention left no deny trace"
+fi
+if [ -f "$TRACE_LOG" ] && grep -q 'stop.*verdict=' "$TRACE_LOG"; then
+  ok "require-context traces its verdict"
+else
+  bad "require-context left no trace"
+fi
+
+unset QUANT_CONTEXT_DIR
+
 echo
 if [ "$FAIL" -eq 0 ]; then
   echo "verify: all checks passed"

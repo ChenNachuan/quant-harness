@@ -31,6 +31,12 @@ ROSTER_TTL = 300  # seconds
 MAX_OUTPUT = 200
 
 VALID_MENTION = re.compile(r"\[@[^\]]*\]\(mention://[^)]*\)")
+# A mention that actually enqueues work: agent and squad. issue/project are
+# inert links and member/all are notifications, so they do not count as a
+# delegation target.
+WORKING_MENTION = re.compile(
+    r"\[@([^\]]*)\]\(mention://(agent|squad)/([0-9a-fA-F-]+|all)\)"
+)
 # @ preceded by something that is not a word char, a slash, or another @.
 BARE_AT = re.compile(r"(?<![\w@/])@")
 # An agent/squad name we have not got in the roster: a capitalized token, or a
@@ -356,6 +362,34 @@ def cmd_check(args: list[str]) -> int:
     return 0
 
 
+def cmd_targets(args: list[str]) -> int:
+    """Print the agent/squad targets a body would enqueue, one per line.
+
+    post-comment gates on this: Multica's queue is thread-scoped, so one comment
+    carrying two agent mentions is two parallel runs on the same issue. A
+    delegation is one task, one agent, one comment.
+    """
+    if not args:
+        raise MentionError("targets needs a file path or '-' for stdin")
+    src = args[0]
+    if src == "-":
+        text = sys.stdin.read()
+    else:
+        p = Path(src)
+        if not p.is_file():
+            raise MentionError(f"no such file: {src}")
+        text = p.read_text(encoding="utf-8")
+
+    seen: list[tuple[str, str, str]] = []
+    for m in WORKING_MENTION.finditer(text):
+        key = (m.group(2), m.group(3), m.group(1).strip())
+        if (key[0], key[1]) not in [(k, i) for k, i, _ in seen]:
+            seen.append(key)
+    for kind, ident, label in seen:
+        print(f"{kind}\t{ident}\t{label}")
+    return 0
+
+
 # ── cli ──────────────────────────────────────────────────────────────────────
 
 
@@ -368,6 +402,7 @@ def usage() -> str:
         "  mention refresh            re-read the multica roster\n"
         "  mention check <file|->     fail if the body has a bare @Name\n"
         "  mention check --cached F   same, never touching the multica CLI\n"
+        "  mention targets <file|->   agent/squad targets a body would enqueue\n"
         "  mention uuid <name>        print just the UUID\n"
         "  mention json               print the cached roster as JSON"
     )
@@ -421,6 +456,9 @@ def main(argv: list[str]) -> int:
 
         if op == "check":
             return cmd_check(rest)
+
+        if op == "targets":
+            return cmd_targets(rest)
 
         print(usage(), file=sys.stderr)
         return 2

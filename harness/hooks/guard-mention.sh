@@ -23,11 +23,29 @@ MENTION="$(cd "$HERE/../bin" 2>/dev/null && pwd)/mention"
 [ -x "$MENTION" ] || MENTION="$HERE/../bin/mention"
 
 # ── allow: emit nothing and exit 0 ───────────────────────────────────────────
+# The trace is proof of life: with nothing but a successful run to look at, a
+# PreToolUse hook that never ran is indistinguishable from one that allowed.
+# One append-only line settles it. A trace failure must never change the verdict.
+trace() {
+  local verdict="$1" detail="${2-}"
+  local dir="${QUANT_CONTEXT_DIR:-}"
+  if [ -z "$dir" ] && [ -x "$HERE/../bin/ctx" ]; then
+    dir="$("$HERE/../bin/ctx" dir 2>/dev/null || true)"
+  fi
+  dir="${dir:-$HOME/multica-issue-context}"
+  mkdir -p "$dir" 2>/dev/null || return 0
+  printf '%s\tpretool\tverdict=%s\t%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$verdict" "$detail" \
+    >> "$dir/.hook-trace.log" 2>/dev/null || return 0
+  return 0
+}
+
 allow() { exit 0; }
 
 # ── deny: the PreToolUse JSON form, so the reason reaches the model ──────────
 deny() {
   local reason="$1"
+  trace deny "$(printf '%s' "$reason" | head -1 | cut -c1-60)"
   python3 -I -c '
 import json, sys
 print(json.dumps({
@@ -70,7 +88,10 @@ while time.time() < end:
         break
 sys.stdout.buffer.write(buf)
 ' 2>/dev/null || true)"
-[ -n "$INPUT" ] || allow
+if [ -z "$INPUT" ]; then
+  trace allow "empty-input"
+  allow
+fi
 
 COMMAND="$(printf '%s' "$INPUT" | python3 -I -c '
 import json, sys
@@ -84,7 +105,10 @@ if isinstance(ti, dict):
     if isinstance(cmd, str):
         sys.stdout.write(cmd)
 ' 2>/dev/null || true)"
-[ -n "$COMMAND" ] || allow
+if [ -z "$COMMAND" ]; then
+  trace allow "no-command"
+  allow
+fi
 
 # ── rule 1: no direct comment writes ────────────────────────────────────────
 # Matches `multica … comment … add|update`, `$M … comment … add|update`, and a
@@ -128,4 +152,5 @@ for i, t in enumerate(toks):
     ;;
 esac
 
+trace allow "clean"
 allow
