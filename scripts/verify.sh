@@ -89,6 +89,33 @@ else
   note "shellcheck not installed; skipped"
 fi
 
+# Assembly must not provision records. daemon-harness.sh does disk assembly
+# and nothing else: its only use of the multica CLI is `command -v`, so
+# quant-context.env can name the binary. A skill, an agent or a squad is a
+# record a human provisions and scripts/sync-agents.py updates — never a thing
+# setup invents. Checked here, as static text, *before* the assembly smoke
+# below: a forbidden call would otherwise run during assembly and kill the
+# script before anything named it.
+echo "assembly boundary"
+BOUNDED='multica[[:space:]]+(agent|squad|skill|create)([[:space:]]|$)'
+for f in harness/setup.sh harness/daemon/daemon-harness.sh; do
+  HIT="$(grep -nE "$BOUNDED" "$f" 2>/dev/null || true)"
+  if [ -n "$HIT" ]; then
+    bad "$f creates Multica records"
+    printf '%s\n' "$HIT" | while read -r line; do note "$line"; done
+  else
+    ok "$f creates no skill/agent/squad"
+  fi
+done
+
+# sync-agents.py may update records that already exist. It must never create
+# one: `create it first` is the contract, not a limitation to route around.
+if grep -qE '"(agent|squad|skill)",[[:space:]]*"create"' scripts/sync-agents.py 2>/dev/null; then
+  bad "sync-agents.py issues a create for a Multica record"
+else
+  ok "sync-agents.py creates no Multica records"
+fi
+
 # ── 4. JSON payloads ────────────────────────────────────────────────
 echo "json"
 python3 -c "import json; json.load(open('harness/daemon/settings.json'))" 2>/dev/null \

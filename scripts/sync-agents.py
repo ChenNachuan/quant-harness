@@ -14,6 +14,13 @@ Names, never UUIDs, live in the templates. Every id is resolved here at rollout
 time, so a template can be reviewed and copied without leaking a workspace
 identity into git.
 
+**This script never creates a record.** It updates agents and squads that must
+already exist and raises `create it first` when one does not. That is the
+contract with `harness/daemon/daemon-harness.sh`, which assembles files and
+must never provision a skill, an agent or a squad either: a record that setup
+conjured into being has no review behind it. `scripts/verify.sh` §16 enforces
+both halves.
+
 Lives in scripts/ and is deliberately not copied into the assembled workspaces
 root: an agent that could rewrite its own instructions is not a gate.
 """
