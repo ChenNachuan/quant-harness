@@ -74,6 +74,18 @@ Three commands, three hard rules. These are enforced, not advisory:
    Every entry takes `--comment <comment-id>` when it came from a comment. Use
    it: a context entry with no pointer is much harder to audit later.
 
+   The file has three layers and they have different writers. **Do not retype
+   facts the trace already has** — `bin/ctx distill` derives them mechanically.
+   Your job is the judgement layer, and `gate/g17_ctx_coverage.py` fails a run
+   that worked and left it empty:
+   ```
+   bin/ctx distill  <key> --trace task/execution_trace.jsonl --metadata meta.json
+   bin/ctx summary  <key> --agent <you> --text "..."      # capped at 80 chars
+   bin/ctx brief    <key>                                 # read this, not the comment history
+   ```
+   Facts go in `structured` via `distill`. Judgement goes in `summary` or
+   `note`. The `log[]` entry `post-comment` writes for you is neither.
+
 2. **Never write @-mention markdown by hand.** Generate it.
    ```
    bin/mention agent Dev        # → [@Dev](mention://agent/<uuid>)
@@ -138,9 +150,19 @@ python3 gate/verdict.py  --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```
 
-`rules/agent-quantities-principles.md` states what the fifteen gates refuse.
+`rules/agent-quantities-principles.md` states what the seventeen gates refuse.
 They are executable, and a gate that fails is a real failure — fix the fact
 rather than the wording.
+
+A failure also names where the work goes back to. Every gate declares
+`BOUNCE_TARGET` and prints `bounce_to: <role>` under a `FAIL`; hand the work
+there rather than waiting. A gate failure you cannot fix is an
+`escalate_request`, not a stall.
+
+`bin/gate-bypass` is a **human** escape hatch, not an agent tool. It exists so
+a person can override a gate that is wrong — on the record, with a reason, an
+evidence pointer and an expiry. Do not use it to get past a failure you did
+not diagnose.
 
 ## Failure
 

@@ -46,7 +46,8 @@ from pathlib import Path
 
 ALLOWED_PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "M-1", "K1")
 
-ALLOWED_ACTORS = ("orchestrator", "dev", "dev-debug", "test", "review", "human")
+ALLOWED_ACTORS = ("orchestrator", "plan", "dev", "dev-debug", "test", "review",
+                  "finalize", "second-review", "human")
 
 # action -> required data keys. This table is the evidence contract: an action
 # that cannot carry its proof is not worth recording.
@@ -76,6 +77,10 @@ ACTION_SCHEMA = {
     "iteration_completed": ["round", "verdict"],
     "blocked_set": ["reason_code", "evidence"],
     "blocked_cleared": ["reason_code"],
+    # human escape hatch. A bypass without an expiry is a permanent hole, so
+    # `expires_at` is required: a person has to say when it stops being true.
+    "gate_bypass_set": ["gate", "reason", "by", "evidence", "expires_at"],
+    "gate_bypass_cleared": ["gate", "by"],
     # close-out
     "hard_gates_run": ["all_passed", "verification_level"],
 }

@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# The human escape hatch: override a gate that is wrong, on the record.
+#
+# A gate that misjudges would otherwise deadlock the whole issue — it fails,
+# and there is nothing anyone can do except edit the harness. This is the way
+# past that. It is also deliberately awkward to abuse:
+#
+#   1. It records who authorised the override and why. A silent override is
+#      worse than the deadlock it was meant to fix.
+#   2. It expires. `--expires-at` is required; a bypass with no end date is a
+#      permanent hole wearing an escape hatch's clothes.
+#   3. It writes two places: the append-only execution trace (what the gates
+#      read) and the issue metadata (what a person skimming the issue reads).
+#      One command, both carriers.
+#   4. The gate's own verdict is never rewritten. `finalize.py` and the gate
+#      CLI report `passed: false` and `effective: pass` side by side, so the
+#      record shows both what the gate said and what a person said.
+#
+# Usage:
+#   gate-bypass set <issue-key> --gate <G3|H3|metadata_complete>
+#                   --reason "..." --by <name> --evidence "..."
+#                   --expires-at YYYY-MM-DD
+#                   [--workspace <dir>] [--no-metadata]
+#
+#   gate-bypass clear <issue-key> --gate <id> --by <name>
+#                   [--workspace <dir>] [--no-metadata]
+#
+# Exit 0 written · 1 refused · 2 usage / tooling error
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -f "$HERE/../quant-context.env" ]; then
+  # shellcheck disable=SC1091
+  . "$HERE/../quant-context.env"
+fi
+
+die() { echo "gate-bypass: $*" >&2; exit 2; }
+refuse() { echo "gate-bypass: $*" >&2; exit 1; }
+
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+# Resolved only where metadata is actually written: the trace half must work
+# without a multica login, so a person can still record an override offline
+# and the gates see it.
+find_multica() {
+  local m="${MULTICA_BIN:-}"
+  if [ -z "$m" ]; then
+    m="$(command -v multica || true)"
+  fi
+  [ -n "$m" ] || die "multica CLI not found (set MULTICA_BIN), or pass --no-metadata"
+  printf '%s\n' "$m"
+}
+
+MODE="${1:-}"
+[ -n "$MODE" ] || usage
+shift || true
+case "$MODE" in set|clear) ;; *) usage ;; esac
+
+ISSUE=""
+GATE=""
+REASON=""
+BY="${QUANT_AGENT:-${MULTICA_AGENT_NAME:-}}"
+EVIDENCE=""
+EXPIRES=""
+WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
+METADATA=1
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --gate)        GATE="${2:-}"; shift 2 ;;
+    --reason)      REASON="${2:-}"; shift 2 ;;
+    --by)          BY="${2:-}"; shift 2 ;;
+    --evidence)    EVIDENCE="${2:-}"; shift 2 ;;
+    --expires-at)  EXPIRES="${2:-}"; shift 2 ;;
+    --workspace)   WORKSPACE="${2:-}"; shift 2 ;;
+    --no-metadata) METADATA=0; shift ;;
+    -h|--help)     usage ;;
+    -*)            die "unknown flag: $1" ;;
+    *)             [ -z "$ISSUE" ] || die "unexpected argument: $1"; ISSUE="$1"; shift ;;
+  esac
+done
+
+[ -n "$ISSUE" ] || die "need an issue key"
+[ -n "$GATE" ]  || die "need --gate (e.g. G3, H3, metadata_complete)"
+[ -n "$BY" ]    || die "need --by (who is authorising this)"
+
+if [ "$MODE" = "set" ]; then
+  [ -n "$REASON" ]   || die "need --reason — an override without one is a hole"
+  [ -n "$EVIDENCE" ] || die "need --evidence (a comment id or an issue ref)"
+  [ -n "$EXPIRES" ]  || die "need --expires-at YYYY-MM-DD — a bypass has to end"
+  printf '%s' "$EXPIRES" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+    || die "--expires-at must be YYYY-MM-DD, got: $EXPIRES"
+  [ "$EXPIRES" \> "$(date -u +%Y-%m-%d)" ] \
+    || refuse "--expires-at $EXPIRES is not in the future; refusing a bypass that is already stale"
+fi
+
+TW="${QUANT_TOOLS:-$HERE/../tools}/trace_writer.py"
+[ -f "$TW" ] || die "trace_writer.py not found at $TW"
+
+if [ "$MODE" = "set" ]; then
+  DATA="$(python3 -I -c '
+import json, sys
+print(json.dumps({
+    "gate": sys.argv[1], "reason": sys.argv[2], "by": sys.argv[3],
+    "evidence": sys.argv[4], "expires_at": sys.argv[5],
+}, ensure_ascii=False))
+' "$GATE" "$REASON" "$BY" "$EVIDENCE" "$EXPIRES")"
+  ACTION="gate_bypass_set"
+else
+  DATA="$(python3 -I -c '
+import json, sys
+print(json.dumps({"gate": sys.argv[1], "by": sys.argv[2]}, ensure_ascii=False))
+' "$GATE" "$BY")"
+  ACTION="gate_bypass_cleared"
+fi
+
+if ! python3 -I "$TW" emit --workspace "$WORKSPACE" --phase M-1 \
+     --actor human --action "$ACTION" --data "$DATA" >/dev/null; then
+  die "could not record the $ACTION trace event"
+fi
+
+if [ "$METADATA" -eq 1 ]; then
+  MC="$(find_multica)"
+  # Metadata is the human-facing copy: someone opening the issue in Multica
+  # must be able to see that a gate is currently overridden, without reading
+  # a jsonl file.
+  MARK="$(python3 -I -c '
+import json, sys
+print(json.dumps({
+    "gate": sys.argv[1], "mode": sys.argv[2], "by": sys.argv[3],
+    "reason": sys.argv[4] if len(sys.argv) > 4 else "",
+    "evidence": sys.argv[5] if len(sys.argv) > 5 else "",
+    "expires_at": sys.argv[6] if len(sys.argv) > 6 else "",
+}, ensure_ascii=False))
+' "$GATE" "$MODE" "$BY" "$REASON" "$EVIDENCE" "$EXPIRES")"
+  if ! "$MC" issue metadata set "$ISSUE" --key gate_bypass --value "$MARK" >/dev/null 2>&1; then
+    echo "gate-bypass: recorded in the trace, but metadata write failed" >&2
+    echo "             run: $MC issue metadata set $ISSUE --key gate_bypass --value '<json>'" >&2
+    exit 1
+  fi
+fi
+
+echo "gate-bypass: $ACTION recorded for $GATE by $BY"
+[ "$MODE" = "set" ] && echo "             reason:   $REASON"
+[ "$MODE" = "set" ] && echo "             evidence: $EVIDENCE"
+[ "$MODE" = "set" ] && echo "             expires:  $EXPIRES"
+echo "             the gate still reports what it found; a runner reads 'effective'"
+exit 0

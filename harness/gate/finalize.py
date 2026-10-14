@@ -238,8 +238,33 @@ def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
             r["check_name"] = route["name"]
             r["reject_reason"] = route["reject_reason"]
             r["bounce_to"] = route["bounce_to"]
+        # The escape hatch: a human may have overridden this hard check. The
+        # check's own verdict is not rewritten — the override rides alongside,
+        # so the record shows both what the gate said and what a person said.
+        by = _lib.live_bypass(events, r.get("name", ""))
+        if by is None and route:
+            by = _lib.live_bypass(events, route.get("name", ""))
+        if by:
+            r["bypassed"] = by
         out.append(r)
     return out
+
+
+def live_bypasses(events: list[dict]) -> list[dict]:
+    """Every override currently in force, however it was addressed.
+
+    Bypasses may name a hard check (`H3`) or its route name
+    (`metadata_complete`); both are accepted, so both are searched. This is
+    the list a close-out has to surface — an override nobody sees is a hole.
+    """
+    names = ["H1", "H2", "H3", "H4", "H5"]
+    names += [r["name"] for r in HARD_GATE_TO_BOUNCE.values()]
+    found: dict[str, dict] = {}
+    for n in names:
+        b = _lib.live_bypass(events, n)
+        if b:
+            found[n] = b
+    return list(found.values())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -257,28 +282,41 @@ def main(argv: list[str] | None = None) -> int:
 
     events = _lib.read_events(a.workspace, a.trace)
     results = run_all(events, use_gh=not a.no_gh)
-    failed = [r for r in results if not r["passed"]]
 
-    # All failures are computed and kept, but the routing names only the first
-    # one: bouncing to five places at once is not a plan.
-    first = failed[0] if failed else None
+    # A check a human overrode is still a failure the gate found. It is not
+    # counted as one to bounce, because there is nobody left to bounce to —
+    # the person has already decided. It is reported loudly either way.
+    hard_failed = [r for r in results if not r["passed"] and "bypassed" not in r]
+    bypassed = [r for r in results if "bypassed" in r]
+    first = hard_failed[0] if hard_failed else None
+    overrides = live_bypasses(events)
 
     if a.json:
         print(json.dumps({
-            "passed": not failed,
+            "passed": not hard_failed,
             "checks": results,
             "first_fail": first.get("name") if first else None,
             "reject_reason": first.get("reject_reason") if first else None,
             "bounce_to": first.get("bounce_to") if first else None,
+            "bypassed_checks": [r.get("name") for r in bypassed],
+            "live_bypasses": overrides,
         }, ensure_ascii=False, indent=2))
     else:
         for r in results:
-            mark = "ok  " if r["passed"] else "FAIL"
-            print(f"{mark} {r['name']} {r['evidence']}")
+            if "bypassed" in r:
+                print(f"BYPASS {r['name']} {r['evidence']}")
+                print(f"        overridden by {r['bypassed'].get('by')} — "
+                      f"{r['bypassed'].get('reason')}")
+            else:
+                mark = "ok  " if r["passed"] else "FAIL"
+                print(f"{mark} {r['name']} {r['evidence']}")
         if first:
             print(f"     reject_reason: {first.get('reject_reason', 'other')}")
             print(f"     bounce_to: {first.get('bounce_to', _lib.DEFAULT_BOUNCE_TARGET)}")
-    return 1 if failed else 0
+        for b in overrides:
+            print(f"     live bypass: {b.get('gate')} by {b.get('by')} — "
+                  f"{b.get('reason')} (expires {b.get('expires_at')})")
+    return 1 if hard_failed else 0
 
 
 if __name__ == "__main__":

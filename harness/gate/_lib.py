@@ -79,6 +79,41 @@ def resolve_bounce(module, result=None) -> str:
     return target if target in BOUNCE_TARGETS else DEFAULT_BOUNCE_TARGET
 
 
+# ── the human escape hatch ────────────────────────────────────────────────────
+# A gate that misjudges would otherwise deadlock the whole issue, so a person
+# can override one — on the record. The override is a trace event like every
+# other fact, carries who authorised it and why, and has to expire. An override
+# that is silent, or permanent, is worse than the deadlock it was meant to fix.
+
+
+def live_bypass(events: list[dict], gate_id: str, now=None):
+    """The bypass in force for `gate_id`, or None.
+
+    Live means: set for this gate, not cleared since, and not past its
+    `expires_at`. Newest wins. A cleared or expired entry is history, not
+    permission.
+    """
+    import datetime as _dt
+
+    today = now or _dt.datetime.now(_dt.timezone.utc).date().isoformat()
+    live = None
+    for e in events:
+        if e.get("action") == "gate_bypass_set":
+            d = e.get("data") or {}
+            if d.get("gate") != gate_id:
+                continue
+            if str(d.get("expires_at", "")) < today:
+                continue
+            live = dict(d)
+            live["set_by"] = e.get("actor")
+            live["seq"] = e.get("seq")
+        elif e.get("action") == "gate_bypass_cleared":
+            d = e.get("data") or {}
+            if live and d.get("gate") == gate_id:
+                live = None
+    return live
+
+
 # ── result ───────────────────────────────────────────────────────────────────
 
 
@@ -217,16 +252,34 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     # rather than setdefault: an off-enum override must not leak through.
     result.detail["bounce_to"] = resolve_bounce(module, result)
 
-    if a.json:
-        print(json.dumps(result.to_json(), ensure_ascii=False, indent=2))
+    # The human escape hatch. The gate's own verdict is never rewritten — a
+    # bypass is a second, separate fact about what to do with it. `passed`
+    # stays what the gate decided; `effective` is what a runner should act on.
+    bypass = live_bypass(events, gid) if not result.passed else None
+    payload = result.to_json()
+    if bypass:
+        payload["bypassed"] = bypass
+        payload["effective"] = "pass"
     else:
-        mark = "ok  " if result.passed else "FAIL"
-        print(f"{mark} {gid} {module.GATE_NAME}: {result.evidence}")
-        if not result.passed and result.hint:
-            print(f"     hint: {result.hint}")
-        if not result.passed:
-            print(f"     bounce_to: {result.detail['bounce_to']}")
-    return 0 if result.passed else 1
+        payload["effective"] = "pass" if result.passed else "fail"
+
+    if a.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if bypass:
+            print(f"BYPASS {gid} {module.GATE_NAME}: {result.evidence}")
+            print(f"     gate said: fail — bypassed by {bypass.get('by') or bypass.get('set_by')}")
+            print(f"     reason: {bypass.get('reason')}")
+            print(f"     evidence: {bypass.get('evidence')}")
+            print(f"     expires_at: {bypass.get('expires_at')}")
+        else:
+            mark = "ok  " if result.passed else "FAIL"
+            print(f"{mark} {gid} {module.GATE_NAME}: {result.evidence}")
+            if not result.passed and result.hint:
+                print(f"     hint: {result.hint}")
+            if not result.passed:
+                print(f"     bounce_to: {result.detail['bounce_to']}")
+    return 0 if payload["effective"] == "pass" else 1
 
 
 def _run_self_test(module) -> int:

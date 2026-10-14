@@ -42,6 +42,7 @@ harness/
 │   ├── mention  ->  mention.py   # mention markdown + 裸 @ 门
 │   ├── post-comment              # 唯一合法的评论路径
 │   ├── orch-reconcile            # 无状态对账：扫-判-动（见 §十三）
+│   ├── gate-bypass               # 人工逃生舱：override 一道门，记案 + 限期
 │   └── mc  ->  mc.py             # 封闭子命令的 multica 门面（v3 ⑩，未落地）
 ├── hooks/
 │   ├── guard-mention.sh          # PreToolUse/Bash：拒裸 multica、拒裸 @Name
@@ -107,9 +108,11 @@ scripts/
 
 **4. Stop 门（`require-context.sh`）** —— Multica issue run 不留 `ctx log` 不许结束；`MAX_BLOCKS=5` 熔断，内部错误 fail-open。
 
+**4b. 人工逃生舱（`bin/gate-bypass`）** —— 门误判时人可以 override，但必须记案：`--by` / `--reason` / `--evidence` / `--expires-at`（且必须是未来）缺一拒写。一条命令写两个载体：append-only trace（门读这个）+ issue metadata `gate_bypass`（人扫 issue 读这个）。**不改写门的判定**——`passed: false` 与 `effective: pass` 并排，审计读前者、runner 读后者。`gate/finalize.py` 把生效中的 override 连人带理由打在报告上。
+
 **5. Prompt 分层** —— `AGENT_PREFIX_TIERS` 是有序列表，最终 prompt = `_prefix.core.md` + `_prefix.worker.md` + `_prefix.dev.md`（按声明）+ `instructions.md`。今天：orchestrator `[core]`；test / review `[core, worker]`；dev / dev-debug `[core, worker, dev]`。
 
-**6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。
+**6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。actor 闭集含 `orchestrator` / `plan` / `dev` / `dev-debug` / `test` / `review` / `finalize` / `second-review` / `human`。
 
 **7. 可执行硬门（`gate/gNN_*.py`）** —— 17 个门，`G01..G17` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
 
@@ -733,10 +736,21 @@ passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，�
 
 `gate/finalize.py` 的 `HARD_GATE_TO_BOUNCE` 把 §9.4 的表格从散文变成数据（`H1`→`mr_not_merged`/`orchestrator`，`H2`→`review_not_approved`/`review`，`H3`→`metadata_missing`/`dev`，`H4`→`mr_violation`/`dev`，`H5`→`loop_exhausted`/`orchestrator`）。全部 FAIL 都算出来留档，但**只报 `first_fail` 的路由**——同时弹五个地方不是计划。
 
-### 待落地（按优先级）
-
-**⑤ 给人类的逃生舱（escape hatch）**
+**⑤ ✅ 给人类的逃生舱（escape hatch）**
 机械化程度越高，越需要"记录在案的人工 override"。我们只有 comment 层的 `--force`。→ 加 issue 级的 gate bypass 标记（写进 metadata + trace），finalize 能看到是谁、为什么绕的。否则某个门误判时整条 issue 会死锁。
+→ **已落地**：`bin/gate-bypass set|clear`，一条命令写两个载体（append-only trace + issue metadata `gate_bypass`）。三条硬约束让它难以滥用：
+
+| 约束 | 拦什么 |
+| --- | --- |
+| 必填 `--by` / `--reason` / `--evidence` | 静默 override 比它要解的死锁更糟 |
+| 必填 `--expires-at` 且必须是未来 | 没有结束日期的 bypass 是穿着逃生舱外衣的永久漏洞 |
+| **不改写门的判定** | `passed: false` 与 `effective: pass` 并排，审计读前者、runner 读后者 |
+
+trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate_bypass_cleared[gate, by]`。唯一读方是 `gate/_lib.live_bypass`——"生效"= 指向该门 + 未被 clear + 未过期；**已 clear 或已过期的是历史，不是许可**。`gate/finalize.py` 把当前生效的 override 连人带理由打在报告和 `live_bypasses` 字段上：**没人看得见的 override 就是漏洞**。被 override 的硬门报 `BYPASS`，不计入要打回的失败（人已经决定了，没有可弹对象），也**不会**单独把收口变绿。
+
+**附带修了一个真缺陷**：`trace_writer.ALLOWED_ACTORS` 漏了 `plan` / `finalize` / `second-review`，导致 plan agent 连自己的 `plan_finalized` 都发不出来。已补进闭集。
+
+### 待落地（按优先级）
 
 **⑥ 领域安全：高危生产操作的人工审批**
 量化交易平台的 harness 必须有生产写操作的审批门。→ 加一类"高危操作需 metadata 里有人工 approve 记录才放行"的门（backfill 回刷必须人工 approve、生产 DDL 必须 `archery_approvals` 留痕）。G10 挡住了 PR 指向 main，但写生产数据 / merge 到生产分支 / 触发重算这类不可逆外部副作用没有门。

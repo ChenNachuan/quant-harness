@@ -204,6 +204,7 @@ fi
 # Quant platform tooling must land where the hooks resolve it.
 for f in \
   "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
+  "$WS/bin/gate-bypass" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
   "$WS/schemas/issue-context.schema.json" \
   "$WS/quant-context.env"
@@ -240,6 +241,7 @@ else
 fi
 
 for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
+         "$WS/bin/gate-bypass" \
          "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
          "$WS/tools/trace_writer.py"; do
   [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
@@ -314,7 +316,7 @@ else
 fi
 
 for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
-         harness/bin/orch-reconcile \
+         harness/bin/orch-reconcile harness/bin/gate-bypass \
          harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
     if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
@@ -1075,6 +1077,77 @@ if printf '%s' "$FJSON" | grep -q '"bounce_to": *"dev"' && printf '%s' "$FJSON" 
   ok "a failing finalize run names reject_reason and bounce_to"
 else
   bad "finalize emits no routing: $(printf '%s' "$FJSON" | tr -d '\n' | head -c 200)"
+fi
+rm -rf "$BT"
+
+# The human escape hatch. A gate that misjudges would deadlock the whole
+# issue, so a person can override one — on the record, with an expiry. The
+# gate's own verdict is never rewritten; the override rides alongside it.
+BT="$(mktemp -d)"
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
+
+# An override with no end date is a permanent hole wearing an escape hatch's
+# clothes, so the writer requires expires_at and the CLI insists on a future one.
+if python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
+    --action gate_bypass_set --data '{"gate":"G3","reason":"x","by":"nachuan","evidence":"HUM-1"}' >/dev/null 2>&1; then
+  bad "trace_writer accepted a bypass with no expires_at"
+else
+  ok "trace_writer requires an expiry on a bypass"
+fi
+
+bash harness/bin/gate-bypass set QUANT-1 --gate G3 --reason "comment API down; HUM-2" \
+    --by nachuan --evidence "HUM-2" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1 \
+  && ok "gate-bypass records the override" || bad "gate-bypass set failed"
+
+BJ="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q '"effective": *"pass"' && printf '%s' "$BJ" | grep -q '"passed": *false'; then
+  ok "a live bypass unblocks without rewriting the gate's verdict"
+else
+  bad "bypass did not take effect correctly: $(printf '%s' "$BJ" | tr -d '\n' | head -c 200)"
+fi
+
+if bash harness/bin/gate-bypass set QUANT-1 --gate G3 --reason "x" --by nachuan \
+     --evidence "HUM-1" --expires-at 2000-01-01 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted an expiry already in the past"
+else
+  ok "gate-bypass refuses a stale expiry"
+fi
+
+if bash harness/bin/gate-bypass set QUANT-1 --gate G3 --by nachuan \
+     --evidence "HUM-1" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted an override with no reason"
+else
+  ok "gate-bypass refuses an override with no reason"
+fi
+
+bash harness/bin/gate-bypass clear QUANT-1 --gate G3 --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
+  ok "a cleared bypass stops applying"
+else
+  bad "a cleared bypass still applies"
+fi
+
+# An expired bypass is history, not permission.
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
+  --action gate_bypass_set --data '{"gate":"G3","reason":"stale","by":"nachuan","evidence":"HUM-3","expires_at":"2020-01-01"}' >/dev/null 2>&1
+BJ="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
+  ok "an expired bypass does not apply"
+else
+  bad "an expired bypass still applies"
+fi
+
+# finalize has to surface whatever is in force: an override nobody sees is a hole.
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
+  --action gate_bypass_set --data '{"gate":"H3","reason":"metadata path down","by":"nachuan","evidence":"HUM-4","expires_at":"2099-12-31"}' >/dev/null 2>&1
+FJSON="$(python3 -I harness/gate/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$FJSON" | grep -q '"live_bypasses"' && printf '%s' "$FJSON" | grep -q 'metadata path down'; then
+  ok "finalize surfaces a live bypass with who and why"
+else
+  bad "finalize hid a live bypass: $(printf '%s' "$FJSON" | tr -d '\n' | head -c 200)"
 fi
 rm -rf "$BT"
 

@@ -263,7 +263,10 @@ properties make the trace trustworthy:
    `--seq` is accepted and ignored — an agent cannot reorder history.
 
 The path is pinned to `<workspace>/task/execution_trace.jsonl`. Events carry six
-fields: `ts`, `seq`, `phase`, `actor`, `action`, `data`.
+fields: `ts`, `seq`, `phase`, `actor`, `action`, `data`. Actors are a closed set
+too — `orchestrator`, `plan`, `dev`, `dev-debug`, `test`, `review`, `finalize`,
+`second-review`, `human`. A role that cannot appear in the trace cannot leave
+evidence, and a role that cannot leave evidence cannot pass a gate.
 
 This is a different artefact from `bin/ctx`. The trace is per-run evidence and
 feeds `verdict.py` / `finalize.py`; the issue context is cross-run memory and
@@ -451,6 +454,54 @@ bouncing to five places at once is not a plan.
 
 G11 fails a gate with no `BOUNCE_TARGET` or one outside the enum. That is what
 turns the routing from a comment into a contract.
+
+## The human escape hatch
+
+Mechanised quality constraints have one failure mode the machinery cannot
+solve: the gate itself being wrong. Without a way past that, a misjudging gate
+deadlocks the whole issue — it fails, and the only fix is editing the harness,
+which no agent can do.
+
+So a person can override a gate. On the record, and not easily abused:
+
+**It names who and why.** `bin/gate-bypass set` takes `--by`, `--reason` and
+`--evidence` (a comment id or an issue ref) and refuses to write without them.
+A silent override is worse than the deadlock it was meant to fix.
+
+**It expires.** `--expires-at YYYY-MM-DD` is required and must be in the
+future. A bypass with no end date is a permanent hole wearing an escape hatch's
+clothes — the same mistake as an orphan allowance with no `expires_at`, and it
+is rejected for the same reason.
+
+**It writes both carriers.** The append-only trace (which the gates read) and
+the issue metadata `gate_bypass` key (which a person skimming the issue reads).
+One command, both. `--no-metadata` records the trace alone, for offline use.
+
+**It does not rewrite the verdict.** The gate still reports what it found:
+`passed: false`. Alongside it, `effective: pass` and the `bypassed` block say
+what to do about it. A runner acts on `effective`; an auditor reads `passed`.
+Collapsing the two would erase the fact that the gate disagreed.
+
+```
+bin/gate-bypass set  QUANT-11 --gate G3 --reason "comment API down; HUM-2" \
+                     --by nachuan --evidence "HUM-2" --expires-at 2026-12-31
+bin/gate-bypass clear QUANT-11 --gate G3 --by nachuan
+```
+
+The trace actions are `gate_bypass_set` (`gate`, `reason`, `by`, `evidence`,
+`expires_at`) and `gate_bypass_cleared` (`gate`, `by`). `live_bypass` in
+`gate/_lib.py` is the single reader: live means set for this gate, not cleared
+since, and not past its expiry. A cleared or expired entry is history, not
+permission.
+
+`gate/finalize.py` surfaces every override currently in force in its report and
+its `live_bypasses` JSON field. **An override nobody sees is a hole.** A hard
+check a human overrode is reported as `BYPASS`, is not counted among the
+failures to bounce (there is nobody left to bounce to — the person has already
+decided), and never turns the close-out green by itself.
+
+A bypass is for a human who has diagnosed the problem. An agent that wants one
+has not finished investigating.
 
 ## Adding a gate
 
