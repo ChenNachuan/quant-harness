@@ -75,6 +75,7 @@ python3 gate/g13_blocked_reason.py --workspace .
 python3 gate/g14_test_authenticity.py --workspace .
 python3 gate/g15_finalize_hard.py --workspace .
 python3 gate/g16_plan_feasibility.py --workspace .
+python3 gate/g17_ctx_coverage.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```

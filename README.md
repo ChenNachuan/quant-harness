@@ -41,7 +41,8 @@ harness/
 │   ├── ctx  ->  ctx.py           # issue 上下文记忆（不调 multica）
 │   ├── mention  ->  mention.py   # mention markdown + 裸 @ 门
 │   ├── post-comment              # 唯一合法的评论路径
-│   └── mc  ->  mc.py             # 封闭子命令的 multica 门面（v3）
+│   ├── orch-reconcile            # 无状态对账：扫-判-动（见 §十三）
+│   └── mc  ->  mc.py             # 封闭子命令的 multica 门面（v3 ⑩，未落地）
 ├── hooks/
 │   ├── guard-mention.sh          # PreToolUse/Bash：拒裸 multica、拒裸 @Name
 │   └── require-context.sh        # Stop：没留记录不许收工
@@ -51,12 +52,12 @@ harness/
 │   └── trace_writer.py           # execution_trace.jsonl 的唯一写入口
 ├── gate/
 │   ├── _lib.py                   # GateResult / Case / trace 读取 / CLI 契约
-│   ├── g01_task_type.py … g20_*.py
+│   ├── g01_task_type.py … g17_ctx_coverage.py   # 17 个，G01..G17 连续
 │   ├── verdict.py                # 从 trace 推导单轮 verdict
 │   ├── finalize.py               # 整体验收：七道硬门 + AC 主判入口
-│   └── contract.py               # 开工前置 / 收尾契约校验
+│   └── contract.py               # 开工前置 / 收尾契约校验（v3 ⑪，未落地）
 └── rules/
-    └── agent-quantities-principles.md   # G1–G20 规范，可执行优先
+    └── agent-quantities-principles.md   # G1–G17 规范，可执行优先
 
 scripts/
 ├── sync-agents.py                # harness 模板 -> 线上 Multica 记录（只 update 不 create）
@@ -90,6 +91,16 @@ scripts/
 
 **1. Issue 上下文记忆（`bin/ctx`）** —— 每个 issue 一个 JSON，`issue-context/<key>.json`，按 `schemas/issue-context.schema.json` 校验。形状：`issue` 身份 + `shared`（goal/acceptance/constraints/decisions/artifacts）+ 每个 agent 一份私有 `agents.<name>` 段 + `log[]`。可追溯条目带 `comment` 指针，log 条目另带 `task_id`。写入走 `mktemp` + `os.replace` + `fcntl.flock`，并发写不撕文件。
 
+**1b. 三层封顶** —— 读侧从"读全量 comment"降成读三块，写侧各管各的，体积恒定不随 issue 变老而膨胀：
+
+| 层 | 谁写 | 怎么写 | 封顶 |
+| --- | --- | --- | --- |
+| `structured` | `ctx distill`（机械，零 LLM） | 从 trace + issue metadata 抽事实，原地覆盖 | 一键一值，无累积 |
+| `summary` | agent | `ctx summary` 写判断；`--human-decision` 原文保留 | `global`≤100 / `per_agent`≤80 字符 |
+| `recent_comments` | `ctx recent` | 滚动窗，人类行留更久 | ≤8 行、单条≤500 字符 |
+
+`agents.<name>.notes` 同样滚动（每人 10 条、单条 400 字符）。任何截断真丢了内容就把 `summary.stale` 置 `true`，读方必须回退看原始 comment。`ctx brief` 是唤醒时的降本视图，替代读 comment history。
+
 **2. Mention 门（`bin/mention` + `guard-mention.sh`）** —— 裸 `@Name` 会当纯文本发出去、谁也唤不醒；唯一有效形态是 `[@Name](mention://agent/<uuid>)`。PreToolUse 拒裸 `multica` 调用、拒裸 @Name，并重检 `post-comment` 的正文。stdin 读有界（`onFailure:"block"` 下挂住的 hook 会 deny 掉整个 session 的 Bash）；每个判决落 `.hook-trace.log`，能区分"放行"与"根本没跑"。
 
 **3. 唯一评论路径（`bin/post-comment`）** —— 发之前拒：裸 mention；多于一个 agent/squad mention（Multica 的 pending-task dedup 是 thread 级的，一条评论两个 mention 就是两个并行 run）；`--delegate` 与正文不匹配；`--delegate` 打到 `in_progress` 的目标。`--note` 加 `/note` 前缀，Multica 视为 human-only。发之后写 `ctx log`（带新 comment id）+ 双写一条 `writeback` trace——**回写 issue 和留下证据是同一个动作**。
@@ -100,13 +111,13 @@ scripts/
 
 **6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。
 
-**7. 可执行硬门（`gate/gNN_*.py`）** —— 每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。
+**7. 可执行硬门（`gate/gNN_*.py`）** —— 17 个门，`G01..G17` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
 
 **8. verdict 与 finalize** —— `gate/verdict.py` 从 trace **反推** task_type（不读 agent 声明的字段），查该类型的 `must_have_actions`，缺一条即否决。`gate/finalize.py` 做整体验收，机械、不问 LLM。
 
 **9. 规范（`rules/agent-quantities-principles.md`）** —— 每道门拦什么、怎么实现、对应哪个文件。**文档与 gate 打架时，gate 是对的。**
 
-**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件。每个门都带夹具，套件不需要 multica 登录就能跑。
+**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（17 个自检 + id 连续性 + G11/G12 真树）、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
 
 **11. 线上队伍** —— Multica 服务端 squad `dev-team`：`orchestrator`（leader）→ `dev` → `test` → `review`，失败进 `dev-debug`。
 
@@ -590,10 +601,10 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 
 | | 角色 | 数 |
 | --- | --- | --- |
-| **已实现** | orchestrator(leader) → dev → test → review，dev-debug(on failure) | 5 |
-| **目标** | orchestrator(兼 intake) → **plan** → dev → test → review(verdict #1) → **ocr 门**(verdict #2) → **finalize** [+ backfill] | 7 + 门 |
+| **已实现** | orchestrator(leader) → plan → dev → test → review，dev-debug(on failure) | 6 |
+| **目标** | orchestrator(兼 intake) → plan → dev → test → review(verdict #1) → **ocr 门**(verdict #2) → **finalize** [+ backfill] | 7 + 门 |
 
-对照 passn 的 8 角色（orchestrator / plan / dev / debug / test / review / backfill / finalize），我们缺的是 **plan** 和 **backfill**，外加一个 helper 性质的角色。
+对照 passn 的 8 角色（orchestrator / plan / dev / debug / test / review / backfill / finalize），我们缺的是 **finalize** 和 **backfill**；`plan` 已经落地（`agents/plan/` + G16），ocr 二审是门不是角色（见第十节）。
 
 ### 12.2 逐个角色判断
 
@@ -689,23 +700,33 @@ passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，�
 
 ## 十四、Harness v3 计划
 
-已落地：① 装配边界锁死（`verify.sh` 静态 grep + `sync-agents.py` 契约注释，变异测试验过）；② README 中文化与规范成文；③ **调度确定性化** `bin/orch-reconcile`（无状态对账 CLI，五子命令，29 条纯函数夹具）；④ **`plan` agent + G16**（`delivery_mode` 三步决策树 + `plan_feasibility` 门）；⑤ **语言按载体分**（`blocked`/`escalated` 强制中文，其余英文，`bin/post-comment` 按 `--action` 强制）。
+**前置已落地**（不在 ①–⑫ 序列里）：装配边界锁死（`verify.sh` 静态 grep + `sync-agents.py` 契约注释，变异测试验过）；README 中文化与规范成文；语言按载体分（`blocked`/`escalated` 强制中文，其余英文，`bin/post-comment` 按 `--action` 强制）。
+
+### 已落地（按优先级）
+
+**① ✅ 运行期鲁棒性层：调度确定性化 + reconcile / stuck-scan / 幂等**
+我们现在的编排是 `Dev→Test→Review→finalize` 链条 + `gh pr merge` 塞在 finalize 里，靠"每一步都正常交接"。但 run 会静默卡死、mention 没发出去、中途 agent 死掉。
+→ **`bin/orch-reconcile`**（无状态对账 CLI，见 §十三）：`reconcile-mr-merged` 幂等检测"已合 MR / 已完成前置"并推进；`maybe-dispatch-next-dev` 按依赖拓扑派下一个；`stuck-scan` 对超时无进展的 run 用带 long-form mention 的 poke 重新唤醒；`finalize-stale-scan` 把派单失败变可见。把 `gh pr merge` 从 agent 手里的"顺手 merge"改成"检测到人工合入 sha → 派 finalize"的客观触发。29 条纯函数夹具。**这一步做完，才谈得上给 orchestrator 降智。**
+
+**② ✅ `plan` agent（角色缺口里最该补的一个）**
+插在 orchestrator 和 dev 之间。产 `delivery_mode`（`complete_single_turn` / `split_by_project` / `split_by_ac` / `split_by_layer`）+ 迭代计划 + AC 清单 + KB 快照，喂给 dev 的 `inputs_required`。承载 KB-first 起点：pin `kb_snapshot`、列 `knowledge_audit` + `kb_writeback_todo`。**G16 `plan_feasibility`** 校验：mode 非四枚举值 FAIL、选了 `single_turn` 但 total > 90min FAIL、`final_delivery_mode ≠ recommended_mode` 且无 override_reason FAIL、estimate 缺失 FAIL。10 条夹具。
+
+**③ ✅ ctx 的成本 + 体积封顶**（Q3 的延伸）
+`bin/ctx` 保存了判断（好），但没有 (i) 机械推导事实层、(ii) 三层体积硬上限、(iii) 替代 comment-history 读取的降本角色。
+→ **三层模型全部落地**：
+
+| 层 | 谁写 | 形状 | 封顶 |
+| --- | --- | --- | --- |
+| `structured` | `ctx distill`（机械，零 LLM） | 原地覆盖，一键一值 | 无累积 |
+| `summary` | agent（判断） | `global` / `per_agent` / `human_decisions` / `stale` | 100 / 80 字符 |
+| `recent_comments` | `ctx recent`（滚动窗） | `comments[]` | ≤8 行、人类行留更久、单条 ≤500 字符 |
+
+`agents.<name>.notes` 同样滚动（每人 10 条、单条 400 字符）。任一截断真正丢内容时置 `summary.stale=true`，读方必须回退到原始 comment。**G17 `ctx_coverage`** 强制"干了活就必须留下判断"：有 work 事件却没写 `summary.per_agent.<me>` 也没写 `agents.<me>.notes` 的 run 直接 FAIL——`post-comment` 代写的 `log[]` 不算数。`ctx brief` 是唤醒时替代读全量 comment 的降本视图。**真正的成本杠杆在这里，不在 prompt 字节。**
 
 ### 待落地（按优先级）
 
-**① 运行期鲁棒性层：调度确定性化 + reconcile / stuck-scan / 幂等**（头号缺口）
-我们现在的编排是 `Dev→Test→Review→finalize` 链条 + `gh pr merge` 塞在 finalize 里，靠"每一步都正常交接"。但 run 会静默卡死、mention 没发出去、中途 agent 死掉。
-→ 做 `bin/orch-reconcile`（无状态对账 CLI，见 §十三）：`reconcile-mr-merged` 幂等检测"已合 MR / 已完成前置"并推进；`maybe-dispatch-next-dev` 按依赖拓扑派下一个；`stuck-scan` 对超时无进展的 run 用带 long-form mention 的 poke 重新唤醒；`finalize-stale-scan` 把派单失败变可见。把 `gh pr merge` 从 agent 手里的"顺手 merge"改成"检测到人工合入 sha → 派 finalize"的客观触发。**这一步做完，才谈得上给 orchestrator 降智。**
-
-**② `plan` agent（角色缺口里最该补的一个）**
-插在 orchestrator 和 dev 之间。产 `delivery_mode`（`complete_single_turn` / `split_by_project` / `split_by_ac` / `split_by_layer`）+ 迭代计划 + AC 清单 + KB 快照，喂给 dev 的 `inputs_required`。承载 KB-first 起点：pin `kb_snapshot`、列 `knowledge_audit` + `kb_writeback_todo`。`plan_feasibility` 门校验：mode 非四枚举值 FAIL、选了 `single_turn` 但 total > 90min FAIL、`final_delivery_mode ≠ recommended_mode` 且无 override_reason FAIL。
-
-**③ ctx 的成本 + 体积封顶**（Q3 的延伸）
-`bin/ctx` 保存了判断（好），但没有 (i) 机械推导事实层、(ii) 三层体积硬上限、(iii) 替代 comment-history 读取的降本角色。
-→ 直接搬三层模型：`structured` 机械 / `summary` 定长 / `recent` 滚动截断。**真正的成本杠杆在这里，不在 prompt 字节。**
-
 **④ 门失败的打回路由（`HARD_GATE_TO_BOUNCE`）**
-15 个门 + finalize 都有 `GATE_STOPS`，但没看到"stop 之后回哪"的映射。→ 给每个门声明 `bounce_target`，否则失败只会停在原地等人。
+17 个门 + finalize 都有 `GATE_STOPS`，但没看到"stop 之后回哪"的映射。→ 给每个门声明 `bounce_target`，否则失败只会停在原地等人。
 
 **⑤ 给人类的逃生舱（escape hatch）**
 机械化程度越高，越需要"记录在案的人工 override"。我们只有 comment 层的 `--force`。→ 加 issue 级的 gate bypass 标记（写进 metadata + trace），finalize 能看到是谁、为什么绕的。否则某个门误判时整条 issue 会死锁。

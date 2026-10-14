@@ -42,6 +42,27 @@ ACTIONS = (
 )
 STATES = ("idle", "in_progress", "blocked", "done")
 
+# ── volume caps ──────────────────────────────────────────────────────────────
+# A context file that grows with the issue is the same failure mode as a
+# comment history that grows with the issue: every agent pays to re-read the
+# whole thing on every wake. The whole point of this file is to be a bounded
+# distillate, so the bound is structural, not aspirational.
+#
+#   structured        in-place overwrite, never appends history
+#   summary           fixed length per slot, overwritten not appended
+#   recent_comments   rolling N, each truncated
+#
+# total ceiling is therefore constant in the number of comments and the age of
+# the issue. If a value blows past its cap it is truncated at write time, and
+# `stale` is raised only when a truncation actually lost content.
+MAX_RECENT_COMMENTS = 8        # kept per issue
+MAX_RECENT_HUMAN = 5           # human-authored ones, kept longer
+MAX_RECENT_CHARS = 500         # per comment body
+MAX_SUMMARY_CHARS = 80         # per per-agent summary slot
+MAX_GLOBAL_SUMMARY_CHARS = 100
+MAX_NOTES_PER_AGENT = 10       # rolling, oldest dropped
+MAX_NOTE_CHARS = 400
+
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$")
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -243,8 +264,78 @@ def read_doc(key: str) -> dict:
     return doc
 
 
+def enforce_caps(doc: dict) -> dict:
+    """Truncate and roll every growing list to its ceiling. In place.
+
+    Called on every write, so the bound cannot be forgotten. A truncation that
+    actually lost content raises `stale` so the reader knows the distillate is
+    not complete — silently cutting history is exactly the failure this file
+    exists to prevent.
+    """
+    lost = False
+
+    for section in ("summary", "recent_comments"):
+        blk = doc.get(section)
+        if not isinstance(blk, dict):
+            continue
+        if section == "summary":
+            g = str(blk.get("global") or "")
+            if len(g) > MAX_GLOBAL_SUMMARY_CHARS:
+                blk["global"] = g[:MAX_GLOBAL_SUMMARY_CHARS]
+                lost = True
+            per = blk.get("per_agent")
+            if isinstance(per, dict):
+                for name, text in list(per.items()):
+                    s = str(text or "")
+                    if len(s) > MAX_SUMMARY_CHARS:
+                        per[name] = s[:MAX_SUMMARY_CHARS]
+                        lost = True
+        else:
+            rows = blk.get("comments")
+            if isinstance(rows, list) and len(rows) > MAX_RECENT_COMMENTS:
+                blk["comments"] = rows[-MAX_RECENT_COMMENTS:]
+                lost = True
+
+    recent = doc.get("recent_comments")
+    if isinstance(recent, dict):
+        rows = recent.get("comments")
+        if isinstance(rows, list):
+            kept = []
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                body = str(r.get("content") or r.get("text") or "")
+                if len(body) > MAX_RECENT_CHARS:
+                    r = dict(r)
+                    r["content"] = body[:MAX_RECENT_CHARS]
+                    lost = True
+                kept.append(r)
+            recent["comments"] = kept
+
+    agents = doc.get("agents")
+    if isinstance(agents, dict):
+        for sec in agents.values():
+            if not isinstance(sec, dict):
+                continue
+            notes = sec.get("notes")
+            if isinstance(notes, list) and len(notes) > MAX_NOTES_PER_AGENT:
+                sec["notes"] = notes[-MAX_NOTES_PER_AGENT:]
+                lost = True
+            for n in sec.get("notes") or []:
+                if isinstance(n, dict):
+                    t = str(n.get("text") or "")
+                    if len(t) > MAX_NOTE_CHARS:
+                        n["text"] = t[:MAX_NOTE_CHARS]
+                        lost = True
+
+    if lost:
+        doc.setdefault("summary", {})["stale"] = True
+    return doc
+
+
 def write_doc(key: str, doc: dict) -> None:
     doc.setdefault("issue", {})["updated_at"] = now_iso()
+    enforce_caps(doc)
     validate_doc(doc)
     atomic_write(file_for(key), json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
 
@@ -570,6 +661,187 @@ def cmd_dir(_args: argparse.Namespace) -> int:
 # ── argparse wiring ──────────────────────────────────────────────────────────
 
 
+def cmd_distill(args: argparse.Namespace) -> int:
+    """Derive `structured` from the trace and issue metadata. Zero LLM.
+
+    Facts a machine can read should never be typed by an agent. Doing so is
+    both wasted effort and a second source of truth that will disagree with
+    the trace the gates actually use.
+    """
+    key = resolve_key(args.key)
+    doc = read_doc(key)
+
+    events: list[dict] = []
+    trace = Path(args.trace) if args.trace else None
+    if trace and trace.is_file():
+        for line in trace.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+    meta: dict = {}
+    if args.metadata:
+        try:
+            raw = json.loads(Path(args.metadata).read_text(encoding="utf-8"))
+            meta = raw if isinstance(raw, dict) else {}
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CtxError(f"cannot read metadata file: {exc}") from exc
+
+    def last(action: str) -> dict:
+        for e in reversed(events):
+            if e.get("action") == action:
+                return e.get("data") or {}
+        return {}
+
+    structured: dict = {
+        "event_count": len(events),
+        "actions_seen": sorted({e.get("action") for e in events if e.get("action")}),
+    }
+    pr = last("pr_created")
+    if pr:
+        structured["mr_url"] = pr.get("url")
+        structured["mr_target_branch"] = pr.get("target_branch")
+    merged = last("pr_merged")
+    if merged:
+        structured["merge_commit_sha"] = merged.get("merge_commit_sha")
+    tf = last("plan_finalized")
+    if tf:
+        structured["delivery_mode"] = tf.get("delivery_mode")
+        structured["iteration_count"] = tf.get("iteration_count")
+    tr = last("test_run")
+    if tr:
+        structured["last_test"] = {
+            "cmd": tr.get("cmd"),
+            "exit_code": tr.get("exit_code"),
+            "failed_count": tr.get("failed_count"),
+        }
+    rounds = [e.get("data", {}).get("round") for e in events
+              if e.get("action") == "iteration_completed"]
+    rounds = [r for r in rounds if isinstance(r, int)]
+    if rounds:
+        structured["iteration_rounds"] = max(rounds)
+    seqs = [e.get("seq") for e in events if isinstance(e.get("seq"), int)]
+    if seqs:
+        structured["last_seq"] = max(seqs)
+
+    # Metadata wins for issue-level facts it already owns. Overwrite in place;
+    # this layer never accumulates history.
+    for k in ("task_type", "pr_url", "merge_commit_sha", "delivery_mode",
+              "mr_iteration_plan", "mr_entries"):
+        if k in meta and meta[k] not in (None, ""):
+            structured[k] = meta[k]
+
+    doc["structured"] = structured
+    write_doc(key, doc)
+    print(json.dumps(structured, ensure_ascii=False, indent=2, default=str))
+    return 0
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    """Write one summary slot. Facts are `distill`; this is judgement."""
+    key = resolve_key(args.key)
+    doc = read_doc(key)
+    block = doc.setdefault("summary", {})
+
+    if args.global_text is not None:
+        block["global"] = args.global_text
+    if args.agent:
+        if args.text is None:
+            raise CtxError("--agent needs --text")
+        block.setdefault("per_agent", {})[args.agent] = args.text
+    if args.human_decision is not None:
+        entry: dict[str, Any] = {"at": now_iso(), "text": args.human_decision}
+        if args.comment:
+            entry["comment"] = args.comment
+        block.setdefault("human_decisions", []).append(entry)
+
+    write_doc(key, doc)
+    return 0
+
+
+def cmd_recent(args: argparse.Namespace) -> int:
+    """Record a comment into the bounded window, not the full history."""
+    key = resolve_key(args.key)
+    doc = read_doc(key)
+    block = doc.setdefault("recent_comments", {})
+    rows = block.setdefault("comments", [])
+    rows.append({
+        "at": now_iso(),
+        "author": args.author,
+        "human": bool(args.human),
+        "comment": args.comment,
+        "content": args.text,
+    })
+    # Human rows are kept longer than agent rows: a person's own words do not
+    # get evicted before an agent's status line.
+    humans = [r for r in rows if r.get("human")]
+    agents = [r for r in rows if not r.get("human")]
+    block["comments"] = (humans[-MAX_RECENT_HUMAN:] + agents[-(MAX_RECENT_COMMENTS - MAX_RECENT_HUMAN):])
+    block["comments"].sort(key=lambda r: r.get("at") or "")
+    write_doc(key, doc)
+    return 0
+
+
+def cmd_brief(args: argparse.Namespace) -> int:
+    """The condensed view a wake should read instead of the comment history.
+
+    This is the cost lever. A wake that reads this reads a few kilobytes; one
+    that reads `issue comment list` reads the whole stream, and a long issue
+    makes that the dominant line on the bill.
+    """
+    key = resolve_key(args.key)
+    doc = read_doc(key)
+    s = doc.get("structured") or {}
+    sm = doc.get("summary") or {}
+    out = {
+        "issue": {k: (doc.get("issue") or {}).get(k) for k in ("key", "title")},
+        "structured": s,
+        "summary": {
+            "global": sm.get("global"),
+            "per_agent": sm.get("per_agent") or {},
+            "human_decisions": sm.get("human_decisions") or [],
+            "stale": bool(sm.get("stale")),
+        },
+        "recent": [
+            {"at": r.get("at"), "author": r.get("author"), "content": r.get("content")}
+            for r in (doc.get("recent_comments") or {}).get("comments") or []
+        ],
+        "agents": {
+            name: {"state": (sec or {}).get("state"), "notes": len((sec or {}).get("notes") or [])}
+            for name, sec in (doc.get("agents") or {}).items()
+        },
+    }
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(f"# {out['issue'].get('key')} {out['issue'].get('title') or ''}".rstrip())
+        if sm.get("global"):
+            print(f"\n{sm['global']}")
+        if s:
+            print("\n## structured")
+            for k, v in s.items():
+                print(f"  {k}: {v}")
+        if sm.get("per_agent"):
+            print("\n## per agent")
+            for name, text in sm["per_agent"].items():
+                print(f"  {name}: {text}")
+        if sm.get("human_decisions"):
+            print("\n## human decisions")
+            for d in sm["human_decisions"]:
+                print(f"  - {d.get('text')}")
+        if out["recent"]:
+            print("\n## recent")
+            for r in out["recent"]:
+                print(f"  [{r['author']}] {r['content']}")
+        if sm.get("stale"):
+            print("\n(stale: a cap truncated content — read the raw comments)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ctx", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -666,6 +938,39 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("dir", help="print the context directory")
     sp.set_defaults(func=cmd_dir)
+
+    sp = sub.add_parser(
+        "distill",
+        help="derive the structured facts layer from trace and metadata (no LLM)",
+    )
+    add_key(sp)
+    sp.add_argument("--trace", help="path to execution_trace.jsonl")
+    sp.add_argument("--metadata", help="path to a JSON file of issue metadata")
+    sp.set_defaults(func=cmd_distill)
+
+    sp = sub.add_parser("summary", help="write a summary slot (judgement, capped)")
+    add_key(sp)
+    sp.add_argument("--global", dest="global_text", help="the issue as a whole")
+    sp.add_argument("--agent", help="whose slot, for --text")
+    sp.add_argument("--text", help="that agent's own short summary")
+    sp.add_argument("--human-decision", dest="human_decision",
+                    help="a human decision or constraint, kept verbatim")
+    sp.add_argument("--comment", help="comment id the entry came from")
+    sp.set_defaults(func=cmd_summary)
+
+    sp = sub.add_parser("recent", help="record a comment into the bounded window")
+    add_key(sp)
+    sp.add_argument("--author", required=True)
+    sp.add_argument("--text", required=True)
+    sp.add_argument("--human", action="store_true", help="a human wrote this")
+    sp.add_argument("--comment", help="comment id")
+    sp.set_defaults(func=cmd_recent)
+
+    sp = sub.add_parser("brief",
+                        help="the condensed view to read instead of the comment history")
+    add_key(sp)
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_brief)
 
     return p
 

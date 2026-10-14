@@ -164,6 +164,72 @@
           "summary": { "type": "string" }
         }
       }
+    },
+
+    "structured": {
+      "type": "object",
+      "description": "Mechanically derived facts, written by `bin/ctx distill` and never by hand. In-place overwrite: a key carries one current value, not a history. Zero LLM involvement — mr_url, phase, iteration_count and their friends are extracted from the trace and issue metadata, so an agent filling them in is both wasted effort and a second source of truth.",
+      "additionalProperties": true
+    },
+
+    "summary": {
+      "type": "object",
+      "description": "Judgement, written by the agent and capped in length. Facts belong in `structured`; this is the part a machine cannot derive — decisions, findings, what a human constrained.",
+      "additionalProperties": false,
+      "properties": {
+        "global": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "One-paragraph state of the issue as a whole."
+        },
+        "per_agent": {
+          "type": "object",
+          "description": "One short slot per agent, that agent's own view of what it did and found.",
+          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "additionalProperties": { "type": "string", "maxLength": 80 }
+        },
+        "human_decisions": {
+          "type": "array",
+          "description": "What a human decided or constrained. Kept verbatim — a person's own words are not paraphrased away.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "text"],
+            "properties": {
+              "at": { "type": "string" },
+              "text": { "type": "string" },
+              "comment": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "Raised when a cap truncation actually lost content. The reader must fall back to the raw comments rather than trust the summary."
+        }
+      }
+    },
+
+    "recent_comments": {
+      "type": "object",
+      "description": "A bounded window on the comment stream, so a wake reads a few kilobytes instead of the whole history. Rolling eviction with per-comment truncation; human-authored rows are kept longer than agent rows.",
+      "additionalProperties": false,
+      "properties": {
+        "comments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["at", "author", "content"],
+            "properties": {
+              "at": { "type": "string" },
+              "author": { "type": "string" },
+              "human": { "type": "boolean" },
+              "comment": { "type": ["string", "null"] },
+              "content": { "type": "string", "maxLength": 500 }
+            }
+          }
+        }
+      }
     }
   }
 }

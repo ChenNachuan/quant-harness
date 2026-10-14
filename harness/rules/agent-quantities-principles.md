@@ -1,10 +1,10 @@
-# Agent quantities principles — the 15 hard gates
+# Agent quantities principles — the 17 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gate/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all fifteen:
+Two design facts sit above all seventeen:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
@@ -49,6 +49,7 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G14 | `gate/g14_test_authenticity.py` | a test that cannot fail | all five |
 | G15 | `gate/g15_finalize_hard.py` | a close-out any of the five objective checks would refuse | all five |
 | G16 | `gate/g16_plan_feasibility.py` | an infeasible plan, or one that files a mode it did not recommend | plan, orchestrator, dev, dev-debug |
+| G17 | `gate/g17_ctx_coverage.py` | a run that did work and left nothing the next agent could learn from | plan, dev, dev-debug, test, review, orchestrator |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -265,6 +266,29 @@ This is a different artefact from `bin/ctx`. The trace is per-run evidence and
 feeds `verdict.py` / `finalize.py`; the issue context is cross-run memory and
 feeds the next agent's handoff. Neither replaces the other.
 
+## The three-layer context
+
+`bin/ctx` is not a log and not a scratchpad. It is three layers with different
+writers, different lifetimes and different volume rules, and confusing them is
+how a shared memory turns into a wall of text nobody reads.
+
+| Layer | Writer | Shape | Why it is separate |
+|---|---|---|---|
+| `structured` | `ctx distill` — mechanical, zero LLM | in-place overwrite, one current value per key | Facts the trace already knows. An agent retyping `mr_url` is a second source of truth and a wasted call. |
+| `summary` | the agent — judgement | capped: `global` ≤ 100 chars, `per_agent` ≤ 80 | The part a machine cannot derive: what you decided, what you found. G17 fails a run that leaves this empty. |
+| `recent_comments` | `ctx recent` — rolling window | ≤ 8 rows, human rows kept longer, ≤ 500 chars each | So a wake reads a few kilobytes instead of the whole comment history. |
+
+Notes under `agents.<name>` roll too (10 per agent, 400 chars each). Every cap
+truncates in place and, when it actually lost content, raises
+`summary.stale` — a reader must then fall back to the raw comments rather than
+trust the distillate. `ctx brief` is the condensed view a wake reads in place
+of the comment history.
+
+The cost lever is here, not in prompt bytes. A prompt is a cache prefix and
+scales with how many agents load it; a context document is read per wake and
+scales with how long the issue has run. Bounding the second is what keeps a
+long issue cheap.
+
 ## Language is a property of the carrier
 
 Not a preference and not a per-agent choice. Two rules, and they do not
@@ -361,6 +385,29 @@ plans, and a gate that fails the absence of work is a gate nobody can use.
 
 **对应文件.** `gate/g16_plan_feasibility.py` · `tools/trace_writer.py`
 (`plan_finalized`) · `agents/plan/instructions.md` · `agents/plan/contract.yaml`.
+
+## G17 — a run that did work leaves its judgement behind
+
+**拦什么.** A run that emitted work events (`code_changed`, `test_run`,
+`review_verdict`, …) and left no judgement for its own actor — no
+`summary.per_agent.<actor>` slot and no note in `agents.<actor>.notes`.
+
+**怎么实现.** The issue context holds two different things. Facts — `mr_url`,
+`phase`, `iteration_count` — are derived from the trace by `bin/ctx distill`
+and cost nothing to get right. Judgement — what you decided, what you found,
+what the next agent needs to know — is not derivable, and it is the reason the
+file exists at all. The gate reads the context document and checks that each
+working actor left something only it could have written.
+
+The empty section is the tell: `log[]` gets an entry because `post-comment`
+writes it for you, and `agents.<name>.notes` stays empty because nobody wrote
+it. A log entry proves the run happened; a judgement entry proves something was
+understood. An actor with no work events passes — not every run does work, and
+a gate that fails the absence of work is a gate nobody can use. A `human`
+actor is not judged.
+
+**对应文件.** `gate/g17_ctx_coverage.py` · `bin/ctx` (`summary`, `note`) ·
+`prompts/_prefix.worker.md`.
 
 ## Adding a gate
 

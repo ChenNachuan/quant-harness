@@ -577,6 +577,107 @@ else
   "$CTX" validate 2>&1 | while read -r line; do note "$line"; done
 fi
 
+# Three-layer ctx: structured is derived (zero LLM), summary is judgement and
+# capped, recent is a rolling window. The caps are not decoration — a context
+# that grows without bound is the thing this replaces.
+"$CTX" init DEV-3 --id 00000000-0000-0000-0000-000000000003 --agent intake >/dev/null 2>&1
+
+# distill: facts come from the trace, never from an agent's typing. The trace
+# owns the event-shaped ones; issue metadata owns the issue-shaped ones.
+T3="$T/ctx-trace"
+mkdir -p "$T3/task"
+python3 -I harness/tools/trace_writer.py emit --workspace "$T3" --phase P2 \
+  --actor dev --action code_changed --data '{"files":["a.py"],"diff_stat":"a.py | 2 +"}' >/dev/null 2>&1
+python3 -I harness/tools/trace_writer.py emit --workspace "$T3" --phase P3 \
+  --actor dev --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1
+python3 -I harness/tools/trace_writer.py emit --workspace "$T3" --phase P4 \
+  --actor dev --action pr_created --data '{"url":"https://github.com/o/r/pull/9","target_branch":"feat/x","source_branch":"feat","sha":"abc"}' >/dev/null 2>&1
+printf '{"pr_url":"https://github.com/o/r/pull/4"}\n' > "$T/meta.json"
+if "$CTX" distill DEV-3 --trace "$T3/task/execution_trace.jsonl" --metadata "$T/meta.json" >/dev/null 2>&1; then
+  ok "ctx distill writes the structured layer"
+else
+  bad "ctx distill failed"
+fi
+if python3 -I -c '
+import json,sys
+s=json.load(open(sys.argv[1])).get("structured") or {}
+assert s.get("event_count") == 3, "event_count"
+assert s.get("mr_url","").endswith("/pull/9"), "mr_url from trace"
+assert s.get("mr_target_branch") == "feat/x", "mr_target_branch"
+assert (s.get("last_test") or {}).get("exit_code") == 0, "last_test"
+assert s.get("pr_url","").endswith("/pull/4"), "pr_url from metadata"
+' "$CTXD/DEV-3.json" 2>/dev/null; then
+  ok "ctx distill derives facts from the trace and metadata"
+else
+  bad "ctx distill did not derive the expected facts"
+  "$CTX" get DEV-3 2>&1 | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin).get("structured"), indent=2, default=str))' 2>/dev/null | while read -r l; do note "$l"; done
+fi
+
+# summary: a per-agent slot is judgement, and it is capped.
+LONGJ="the root cause is a race in the writer and the fix is a lock around the replace call and we should also add a regression test for it"
+"$CTX" summary DEV-3 --agent dev --text "$LONGJ" >/dev/null 2>&1 \
+  && ok "ctx summary writes an agent slot" || bad "ctx summary failed"
+SLOTLEN="$(python3 -I -c '
+import json,sys
+print(len(((json.load(open(sys.argv[1])).get("summary") or {}).get("per_agent") or {}).get("dev") or ""))
+' "$CTXD/DEV-3.json" 2>/dev/null || echo 0)"
+if [ "$SLOTLEN" -le 80 ] && [ "$SLOTLEN" -gt 0 ]; then
+  ok "ctx summary slot is capped at 80 chars (got $SLOTLEN)"
+else
+  bad "ctx summary slot not capped (got $SLOTLEN)"
+fi
+
+# recent: human rows outlive agent rows, and the window itself is bounded.
+i=0
+while [ $i -lt 12 ]; do
+  "$CTX" recent DEV-3 --author agent-$i --text "agent row $i" >/dev/null 2>&1
+  i=$((i + 1))
+done
+"$CTX" recent DEV-3 --author human --human --text "human said keep going" >/dev/null 2>&1
+RC="$(python3 -I -c '
+import json,sys
+rows=((json.load(open(sys.argv[1])).get("recent_comments") or {}).get("comments") or [])
+humans=sum(1 for r in rows if r.get("human"))
+print(len(rows), humans)
+' "$CTXD/DEV-3.json" 2>/dev/null || echo "0 0")"
+set -- $RC
+if [ "$1" -le 8 ] && [ "$2" -eq 1 ]; then
+  ok "ctx recent window is bounded and keeps the human row (rows=$1 humans=$2)"
+else
+  bad "ctx recent window wrong: rows=$1 humans=$2 (want <=8 rows and the human kept)"
+fi
+
+# brief: the condensed view a wake should read instead of the comment history.
+if "$CTX" brief DEV-3 >/dev/null 2>&1; then
+  ok "ctx brief renders the condensed view"
+else
+  bad "ctx brief failed"
+fi
+
+# Notes roll too: 14 notes in, 10 out. A section that only grows is the bug.
+i=0
+while [ $i -lt 14 ]; do
+  "$CTX" note DEV-3 --agent dev --text "note number $i" >/dev/null 2>&1
+  i=$((i + 1))
+done
+NNOTES="$(python3 -I -c '
+import json,sys
+print(len(((json.load(open(sys.argv[1])).get("agents") or {}).get("dev") or {}).get("notes") or []))
+' "$CTXD/DEV-3.json" 2>/dev/null || echo 0)"
+if [ "$NNOTES" -eq 10 ]; then
+  ok "ctx notes roll to 10 per agent (got $NNOTES)"
+else
+  bad "ctx notes did not roll (got $NNOTES, want 10)"
+fi
+
+# The caps are schema-valid: a document they touched still validates.
+if "$CTX" validate DEV-3 >/dev/null 2>&1; then
+  ok "ctx still validates after the caps applied"
+else
+  bad "ctx validate rejects a capped document"
+  "$CTX" validate DEV-3 2>&1 | while read -r l; do note "$l"; done
+fi
+
 unset QUANT_CONTEXT_DIR
 
 # ── 12. Delegation fan-out, /note, hook trace ─────────────────────────
