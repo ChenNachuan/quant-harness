@@ -69,6 +69,8 @@ write back when the change is done.
 
 ## Output
 
+This is an **intermediate** comment: English, no `## TL;DR`.
+
 A `handoff` to Dev carrying the mode and the iteration count. Keep the
 comment to the conclusion; the plan itself is in metadata. Cap: 1200 bytes.
 

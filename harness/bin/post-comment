@@ -73,6 +73,7 @@ ROLE=""
 LOG=1
 NOTE=0
 DELEGATE=""
+TERMINAL=0
 FORCE=0
 DRYRUN=0
 
@@ -101,6 +102,8 @@ while [ $# -gt 0 ]; do
     --delegate)
       [ $# -ge 2 ] || die "--delegate needs an agent name"
       DELEGATE="$2"; shift 2 ;;
+    --terminal)
+      TERMINAL=1; shift ;;
     --note)
       NOTE=1; shift ;;
     --force)
@@ -152,37 +155,73 @@ fi
 # cached roster catches real names; the name-shape heuristic catches the rest.
 "$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
 
-# ── gate 1b: a comment asking a human to decide is written in Chinese ────────
-# Language is a property of the carrier. `blocked` and `escalated` are the two
-# actions that hand a decision to a person, and that person judges faster in
-# Chinese. Everything else is English: it costs fewer tokens, decodes faster
-# and makes fewer tool-call mistakes. Keyed on the action, not on a guess
-# about what the agent "meant" — and not on the issue's language, which would
-# make every comment expensive.
+# ── gate 1b/1c: the reader decides the language and the shape ───────────────
+# There are exactly two kinds of comment and they are not interchangeable.
+#
+#   intermediate  agent -> agent. The next agent is the reader. English, short,
+#                 and NO TL;DR — a heading that summarises a three-line
+#                 handoff is noise, and putting one on every comment is what
+#                 made the whole stream unreadable.
+#   terminal      agent -> human. The person reading it has to decide
+#                 something: accept the work, approve an override, unblock a
+#                 direction. Chinese, and it opens with `## TL;DR` because
+#                 this is the one comment they will actually read.
+#
+# `blocked` and `escalated` are terminal by definition. `--terminal` marks the
+# rest — the close-out, the request for acceptance.
 #
 # POSIX grep has no \p{Han}, and this must work on BSD grep too.
 case "$ACTION" in
-  blocked|escalated)
-    if ! printf '%s' "$BODY" | python3 -I -c '
+  blocked|escalated) TERMINAL=1 ;;
+esac
+
+# Role comes from the agent name. It used to be a separate optional flag that
+# the documented examples omitted, so every comment fell through to the dev
+# cap regardless of who was speaking — a reviewer's eight findings were
+# truncated and a test run was allowed to ramble.
+if [ -z "$ROLE" ]; then
+  ROLE="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+fi
+
+if [ "$NOTE" -eq 0 ]; then
+  HAS_CJK=0
+  if printf '%s' "$BODY" | python3 -I -c '
 import re, sys
 sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
 ' 2>/dev/null; then
-      die "a $ACTION comment is for a human to judge, so it must be in Chinese (中文). It carries no Chinese at all."
-    fi
-    ;;
-esac
+    HAS_CJK=1
+  fi
 
-# ── gate 1c: results, not process ────────────────────────────────────────────
-# A comment is for a peer. Command output belongs in task/*.log and the trace
-# event's log_path. The caps are per role because the legitimate shape of a
-# conclusion is not the same for every role: eight findings from a reviewer is
-# a long conclusion, an all-green test run is one sentence. A single global
-# cap would cut the first and let the second ramble.
-#
-# --note is exempt: a record is not addressed to anyone and nobody has to
-# read it quickly.
-if [ "$NOTE" -eq 0 ]; then
-  # shellcheck disable=SC2086
+  if [ "$TERMINAL" -eq 1 ]; then
+    if [ "$HAS_CJK" -eq 0 ]; then
+      die "this is a terminal comment — the human who reads it has to judge it, and their reasoning is faster in Chinese. It carries no Chinese at all (中文)."
+    fi
+  else
+    if [ "$HAS_CJK" -eq 1 ]; then
+      die "this comment goes to another agent, so it is English. It carries Chinese — use --terminal for the one addressed to the human."
+    fi
+  fi
+
+  FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
+  HAS_TLDR=0
+  printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*TL;DR' && HAS_TLDR=1
+
+  if [ "$TERMINAL" -eq 1 ]; then
+    if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
+      die "a terminal comment opens with \`## TL;DR\` — it is the one comment the human reads. Use --force if this genuinely is not that."
+    fi
+    if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: terminal comment without a TL;DR; --force overrides and the override is recorded" >&2
+    fi
+  else
+    if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
+      die "a \`## TL;DR\` belongs on the terminal comment only. This one goes to another agent — drop the heading and lead with the fact. Use --force if this really is the close-out."
+    fi
+    if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: TL;DR on a non-terminal comment; --force overrides and the override is recorded" >&2
+    fi
+  fi
+
   case "${ROLE:-}" in
     review|second-review) LIMIT=2000 ;;
     test)                 LIMIT=600  ;;
@@ -191,31 +230,23 @@ if [ "$NOTE" -eq 0 ]; then
     dev|dev-debug|"")     LIMIT=1200 ;;
     *)                    LIMIT=1200 ;;
   esac
+  # A delegation is "this job is yours". The job is in the issue description
+  # and in plan's metadata; a 4KB handoff is the job spec pasted into a
+  # comment, which is exactly what made dispatches unreadable.
+  [ -n "$DELEGATE" ] && LIMIT=400
+
   SIZE=$(printf '%s' "$BODY" | wc -c | tr -d ' ')
   if [ "$SIZE" -gt "$LIMIT" ]; then
     if [ "$FORCE" -eq 1 ]; then
-      echo "post-comment: body is ${SIZE}B over the ${ROLE:-dev} cap of ${LIMIT}B; --force overrides and the override is recorded" >&2
+      echo "post-comment: body is ${SIZE}B over the ${ROLE} cap of ${LIMIT}B; --force overrides and the override is recorded" >&2
     else
-      die "body is ${SIZE}B and the ${ROLE:-dev} cap is ${LIMIT}B. Command output belongs in task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
+      die "body is ${SIZE}B and the ${ROLE} cap is ${LIMIT}B. Command output belongs in task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
     fi
   fi
 
-  # A conclusion long enough to bury has to lead with it. Below this nobody
-  # has room to hide anything; above it the first line is all a reader gets
-  # from a --roots-only --summary scan, so it must carry the verdict.
-  LEAD_OK=0
-  case "${ROLE:-}" in
-    review|second-review) LEAD_OK=1 ;;   # findings-first is their shape
-  esac
-  if [ "$LEAD_OK" -eq 0 ] && [ "$SIZE" -gt 400 ]; then
-    FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
-    if printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*TL;DR' \
-       || printf '%s' "$FIRSTLINE" | grep -qiE '^(pass|fail|approved|needs_changes|blocked|escalated|done|verdict)'; then
-      :
-    elif [ "$FORCE" -eq 1 ]; then
-      echo "post-comment: ${SIZE}B body without a leading conclusion; --force overrides and the override is recorded" >&2
-    else
-      die "body is ${SIZE}B but the first line is not a conclusion. Lead with \`## TL;DR\` or a verdict word (pass/fail/approved/…) — a conclusion buried in paragraph three is one nobody reads. Use --force if this is genuinely different."
+  if [ -n "$DELEGATE" ] && [ "$FORCE" -eq 0 ]; then
+    if printf '%s' "$BODY" | grep -q '^```'; then
+      die "a delegation carries no code block. The brief is in the issue description and in plan's metadata; say which and go. Use --force if this is not a delegation."
     fi
   fi
 fi

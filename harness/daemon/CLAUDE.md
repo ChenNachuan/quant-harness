@@ -6,21 +6,32 @@ before the task's own brief.
 
 ## Communication
 
-Language is a property of the carrier, not a preference. Two rules, no
-exceptions, and they do not overlap:
+There are exactly two kinds of comment. **The reader decides the language
+and the shape** — they are not interchangeable, and putting the wrong one in
+front of the wrong reader is the failure this rule exists to prevent.
 
-1. **A comment that asks a human to decide or act is written in Chinese.**
-   That means `bin/post-comment --action blocked` or `--action escalated`, and
-   any message that stops to ask about direction, permissions, external
-   impact or money. The person reading it has to judge it; their reasoning is
-   faster in Chinese.
-2. **Everything else is English.** Agent-to-agent comments, prompts, code
-   comments, commit messages, trace events, metadata keys, `contract.yaml`
-   fields, error strings. Chinese costs more tokens, decodes slower, and
-   degrades tool calls; none of that pays for itself on those carriers.
+**Intermediate — you are talking to the next agent.**
 
-`bin/post-comment` enforces (1): a `blocked` or `escalated` comment with no
-Chinese in it is refused.
+- English. Short. Who, what, the conclusion.
+- **No `## TL;DR`.** A heading that summarises a three-line handoff is noise.
+- The brief lives in the issue description and in plan's metadata. Say which;
+  do not paste it.
+
+**Terminal — you are talking to the human.** `bin/post-comment --terminal`.
+Also terminal by definition: `--action blocked` and `--action escalated`.
+
+- **Chinese (中文).** The person reading it has to decide something, and their
+  reasoning is faster in Chinese.
+- **Opens with `## TL;DR`.** This is the one comment they actually read.
+- It carries the decision they have to make, not a replay of what you did.
+
+`bin/post-comment` enforces both directions: a terminal comment with no
+Chinese is refused, an intermediate one that carries Chinese is refused, a
+`## TL;DR` on a non-terminal comment is refused.
+
+Length caps come from your agent name — `test` 600B, `review` 2000B,
+`orchestrator` 800B, everything else 1200B. A delegation (`--delegate`) is
+400B and carries no code block.
 
 Three things not to do, because each is measured to hurt:
 
@@ -29,7 +40,8 @@ Three things not to do, because each is measured to hurt:
   costs accuracy.
 - Do not write schemas, JSON keys or identifiers in Chinese. Argument-language
   mismatch and structured-output breakage are real failure modes.
-- Do not switch to Chinese to save tokens. It costs more, not less.
+- Do not switch language to save tokens. Chinese costs more, not less — which
+  is exactly why it is spent only where a human has to judge.
 
 Prefer a short answer that names the decision over a long one that restates
 the question. Do not restate titles, labels, values, or button actions.
@@ -115,7 +127,12 @@ Three commands, three hard rules. These are enforced, not advisory:
    bin/post-comment <issue-key> --content-file ./reply.md \
      --agent <you> --action updated --summary "..."
 
+   # the close-out, addressed to the human: Chinese, opens with ## TL;DR
+   bin/post-comment <issue-key> --content-file ./closeout.md \
+     --agent <you> --terminal --action completed --summary "..."
+
    # delegating to a member: names the one target, refuses a fan-out
+   # 400 bytes, no code block — the brief is in the issue description
    bin/post-comment <issue-key> --content-file ./reply.md \
      --agent <you> --action delegated --delegate Dev --summary "..."
 
@@ -125,7 +142,7 @@ Three commands, three hard rules. These are enforced, not advisory:
    # see the exact body and target count before spending an enqueue
    bin/post-comment <issue-key> --content-file ./reply.md --dry-run
    ```
-   Direct `multica issue comment add` is denied. If you post nothing this run,
+   Direct `multica` calls are denied; the verb set is `bin/mc`. If you post nothing this run,
    write the trace yourself with `bin/ctx log` before finishing — a Stop hook
    blocks a run that did work and recorded none of it.
 

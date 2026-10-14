@@ -28,6 +28,8 @@ context; the diff and the tests are the evidence.
 
 ## Output
 
+This is an **intermediate** comment: English, no `## TL;DR`.
+
 Verdict first: **pass** or **fail**.
 
 - **pass** — one sentence. Not a case table. "All 41 pass" is the whole

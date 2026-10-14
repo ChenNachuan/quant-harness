@@ -768,10 +768,9 @@ else
   bad "post-comment refused a well-formed single delegation"
 fi
 
-# Language is a property of the carrier. A comment handing a decision to a
-# human (blocked / escalated) must be in Chinese; everything else is English,
-# because Chinese costs more tokens and mis-fires tool calls more often.
-# Keyed on --action, so the agent cannot get it wrong by "meaning well".
+# Language follows the reader. `blocked` and `escalated` are terminal by
+# definition — a human judges them — so they are Chinese and open with a
+# TL;DR. Everything addressed to another agent is English.
 printf 'Please approve writing to the production store.\n' > "$GT/zh-absent.md"
 if "$PC" DEV-X --content-file "$GT/zh-absent.md" --agent probe --action escalated --dry-run >/dev/null 2>&1; then
   bad "post-comment accepted an English escalated comment"
@@ -779,14 +778,14 @@ else
   ok "post-comment refuses an escalated comment with no Chinese"
 fi
 
-printf '请批准写入生产数据存储。\n' > "$GT/zh-present.md"
+printf '## TL;DR\n请批准写入生产数据存储。\n' > "$GT/zh-present.md"
 if "$PC" DEV-X --content-file "$GT/zh-present.md" --agent probe --action escalated --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a Chinese escalated comment"
 else
   bad "post-comment refused a Chinese escalated comment"
 fi
 
-printf '请先确认方向：是缩小范围重派，还是拆子 issue？\n' > "$GT/zh-blocked.md"
+printf '## TL;DR\n请先确认方向：是缩小范围重派，还是拆子 issue？\n' > "$GT/zh-blocked.md"
 if "$PC" DEV-X --content-file "$GT/zh-blocked.md" --agent probe --action blocked --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a Chinese blocked comment"
 else
@@ -794,19 +793,27 @@ else
 fi
 
 # A mixed body still counts: this is a language requirement, not a purity one.
-printf 'backfill 卡住：生产库回刷失败，请确认是否降级。\n' > "$GT/zh-mixed.md"
+printf '## TL;DR\nbackfill 卡住：生产库回刷失败，请确认是否降级。\n' > "$GT/zh-mixed.md"
 if "$PC" DEV-X --content-file "$GT/zh-mixed.md" --agent probe --action blocked --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a mixed blocked comment"
 else
   bad "post-comment refused a mixed blocked comment"
 fi
 
-# Non-adjudication actions stay English and must NOT be forced into Chinese.
+# The same action is intermediate or terminal depending on who reads it, and
+# the language flips with it. `completed` without --terminal goes to the next
+# agent and is English; with --terminal it goes to the human and is Chinese.
 printf 'Verdict: pass. All 15 scalars match.\n' > "$GT/en-result.md"
 if "$PC" DEV-X --content-file "$GT/en-result.md" --agent probe --action completed --dry-run >/dev/null 2>&1; then
-  ok "post-comment accepts an English result comment"
+  ok "post-comment accepts an English intermediate comment"
 else
-  bad "post-comment forced an English result comment into Chinese"
+  bad "post-comment forced an English intermediate comment into Chinese"
+fi
+printf '## TL;DR\n全部 15 项标量对拍通过，待人工验收。\n' > "$GT/zh-closeout.md"
+if "$PC" DEV-X --content-file "$GT/zh-closeout.md" --agent probe --action completed --terminal --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a Chinese terminal close-out"
+else
+  bad "post-comment refused a Chinese terminal close-out"
 fi
 
 # Every gate must work with no multica on PATH at all. It used to reach for a
@@ -834,70 +841,107 @@ rm -rf "$NOCLI_DIR"
 # Results, not process. The caps are per role because the legitimate shape of
 # a conclusion is not the same for every role: eight findings from a reviewer
 # is a long conclusion, an all-green test run is one sentence.
-echo "comment length gate"
-python3 -I -c 'print("## TL;DR"); print("pass: all green"); print("x" * 900)' > "$GT/long-test.md"
-if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role test --dry-run >/dev/null 2>&1; then
-  bad "post-comment let a 900B test report through a 600B cap"
+echo "comment model"
+# The reader decides the language and the shape. These two comments are not
+# interchangeable, and getting it wrong is what made the stream unreadable:
+# a TL;DR on every line, 4KB dispatches restating the issue, and human
+# acceptance notes in English.
+
+# intermediate: English, short, no TL;DR
+printf 'Verdict: pass. All 44 green.\n' > "$GT/i.md"
+if "$PC" DEV-X --content-file "$GT/i.md" --agent Test --dry-run >/dev/null 2>&1; then
+  ok "an intermediate comment posts"
 else
-  ok "post-comment refuses a test report over the test cap"
+  bad "post-comment refused a plain intermediate comment"
 fi
 
-# the same body is legitimate from a reviewer
-if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role review --dry-run >/dev/null 2>&1; then
-  ok "post-comment lets a long review through the review cap"
+# terminal: Chinese, opens with ## TL;DR
+printf '## TL;DR\n待人工验收：PR #14 全绿。\n' > "$GT/t.md"
+if "$PC" DEV-X --content-file "$GT/t.md" --agent Finalize --terminal --dry-run >/dev/null 2>&1; then
+  ok "a terminal comment posts"
 else
-  bad "post-comment cut a review at the test cap — one-size-fits-all truncates real conclusions"
+  bad "post-comment refused a well-formed terminal comment"
 fi
 
-# --force overrides and says so
-if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role test --force --dry-run >/dev/null 2>&1; then
-  ok "post-comment --force overrides the length cap"
+# a TL;DR on a non-terminal comment is the exact bug this replaces
+printf '## TL;DR\nDispatching S3-T3 to [@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8).\n' > "$GT/tldr.md"
+if "$PC" DEV-X --content-file "$GT/tldr.md" --agent Orchestrator --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a TL;DR on a dispatch comment"
 else
-  bad "post-comment --force did not override the length cap"
+  ok "a TL;DR is refused outside the terminal comment"
 fi
 
-# --note is a record, not a message; nobody has to read it quickly
-if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role test --note --dry-run >/dev/null 2>&1; then
-  ok "post-comment --note is exempt from the length cap"
+# and the terminal one must open with it
+printf '待人工验收：PR #14 全绿，请合并。\n' > "$GT/notldr.md"
+if "$PC" DEV-X --content-file "$GT/notldr.md" --agent Finalize --terminal --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a terminal comment with no TL;DR"
+else
+  ok "a terminal comment must open with a TL;DR"
+fi
+
+# language is bidirectional: Chinese where a human judges, English where an
+# agent reads. A mixed stream is one neither reader can scan.
+printf 'Verdict: pass. All green.\n' > "$GT/en.md"
+if "$PC" DEV-X --content-file "$GT/en.md" --agent Finalize --terminal --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted an English terminal comment"
+else
+  ok "a terminal comment with no Chinese is refused"
+fi
+printf '[@Test](mention://agent/2ddfc130-348a-4d96-b05f-83b124779a6d) 请验证 PR #14\n' > "$GT/zh.md"
+if "$PC" DEV-X --content-file "$GT/zh.md" --agent Orchestrator --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted Chinese in an intermediate comment"
+else
+  ok "an intermediate comment with Chinese is refused"
+fi
+
+# role comes from the agent name now; the old optional --role was omitted by
+# the documented examples, so everyone posted at the dev cap.
+python3 -I -c 'print("## TL;DR"); print("待验收。"); print("x" * 700)' > "$GT/role.md"
+if "$PC" DEV-X --content-file "$GT/role.md" --agent Test --terminal --dry-run >/dev/null 2>&1; then
+  bad "post-comment let 722B through the test cap of 600B"
+else
+  ok "the role is derived from the agent name (test -> 600B)"
+fi
+if "$PC" DEV-X --content-file "$GT/role.md" --agent Review --terminal --dry-run >/dev/null 2>&1; then
+  ok "the same body is a legitimate long review"
+else
+  bad "post-comment cut a review at the test cap"
+fi
+
+# a delegation is "this job is yours" — the job is in the issue description
+python3 -I -c 'print("Work is yours. " + "The brief is the issue description. " * 12); print("[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8)")' > "$GT/long-del.md"
+if "$PC" DEV-X --content-file "$GT/long-del.md" --agent Orchestrator --delegate Dev --dry-run >/dev/null 2>&1; then
+  bad "post-comment let a 460B delegation through the 400B cap"
+else
+  ok "a delegation is capped at 400B"
+fi
+printf '```python\nx = 1\n```\n[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8)\n' > "$GT/del-code.md"
+if "$PC" DEV-X --content-file "$GT/del-code.md" --agent Orchestrator --delegate Dev --dry-run >/dev/null 2>&1; then
+  bad "post-comment let a code block ride along on a delegation"
+else
+  ok "a delegation carries no code block"
+fi
+
+# --force overrides and records; --note is a record nobody reads quickly
+if "$PC" DEV-X --content-file "$GT/role.md" --agent Test --terminal --force --dry-run >/dev/null 2>&1; then
+  ok "post-comment --force overrides the caps"
+else
+  bad "post-comment --force did not override"
+fi
+if "$PC" DEV-X --content-file "$GT/role.md" --agent Test --note --dry-run >/dev/null 2>&1; then
+  ok "post-comment --note is exempt"
 else
   bad "post-comment capped a --note record"
 fi
 
-# a conclusion long enough to bury has to lead with it
-python3 -I - "$GT/buried.md" <<'PY'
-import sys
-body = ("We tried several approaches before landing on an answer. First we "
-        "looked at the parser and its token stream. Then we looked at the "
-        "schema and the validators attached to it. Then we looked at the "
-        "runner and the way it schedules work. Then we added logging and ran "
-        "the suite a few hundred times. Eventually it turned out to be a race "
-        "in the writer, and the fix was a lock around the replace call, which "
-        "we verified by running the suite a few hundred more times.")
-assert len(body) > 400, f"fixture must exceed the lead threshold, got {len(body)}"
-open(sys.argv[1], "w").write(body + "\n")
-PY
-if "$PC" DEV-X --content-file "$GT/buried.md" --agent probe --role dev --dry-run >/dev/null 2>&1; then
-  bad "post-comment accepted a 400B+ body with its conclusion buried"
-else
-  ok "post-comment refuses a long body that does not lead with its conclusion"
-fi
-
-python3 -I -c 'print("## TL;DR"); print("fail: race in the writer"); print("detail " * 80)' > "$GT/leads.md"
-if "$PC" DEV-X --content-file "$GT/leads.md" --agent probe --role dev --dry-run >/dev/null 2>&1; then
-  ok "post-comment accepts a long body that leads with a TL;DR"
-else
-  bad "post-comment refused a body that led with its conclusion"
-fi
-
+# the old length gate is gone: a short result needs no heading and no padding
 printf 'pass: all green\n' > "$GT/tiny.md"
-if "$PC" DEV-X --content-file "$GT/tiny.md" --agent probe --role test --dry-run >/dev/null 2>&1; then
-  ok "post-comment accepts a one-sentence result"
+if "$PC" DEV-X --content-file "$GT/tiny.md" --agent Test --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts the one-sentence form"
 else
   bad "post-comment refused the short form it asked for"
 fi
 
-# The trace is the only way to tell a hook that allowed from a hook that never
-# ran. Assert it records both verdicts.
 # The CLI lockdown. `bin/mc` is an allow-list: an agent that can call `multica`
 # directly can invent any action the CLI offers. The matcher is its own file
 # with its own fixtures because this is the single point the lockdown rests on.
@@ -977,6 +1021,8 @@ for want in issue-get comment-list status assign metadata activity runs; do
     || bad "mc's closed set is missing '$want'"
 done
 
+# The trace is the only way to tell a hook that allowed from a hook that
+# never ran. Assert it records both verdicts.
 echo "hook trace"
 TRACE_LOG="$QUANT_CONTEXT_DIR/.hook-trace.log"
 rm -f "$TRACE_LOG"

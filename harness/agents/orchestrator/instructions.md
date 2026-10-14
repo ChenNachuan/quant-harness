@@ -42,6 +42,8 @@ everyone else gets work through a mention from you.
 
 ## Output
 
+This is an **intermediate** comment: English, no `## TL;DR`.
+
 Who you assigned and why, one or two lines. Cap: 800 bytes.
 
 **`no_action` means silence.** Call `bin/mc activity <issue-id>

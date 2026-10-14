@@ -19,6 +19,8 @@ and a fix that survives — not a patch that makes the symptom disappear.
 
 ## Report
 
+This is an **intermediate** comment: English, no `## TL;DR`.
+
 Root cause in one line, the fix in one line, the command that verifies it and
 its exit code. Not the trail you followed to find it — a peer needs the cause
 and the proof, not the search. If it turns out to be a data or configuration

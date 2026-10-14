@@ -29,17 +29,11 @@ trace event exists.
    context file.
 2. Never write `@Name` by hand. `bin/mention` produces the only form that
    wakes anyone.
-3. Post every comment through `bin/post-comment`. Direct `multica issue
-   comment add` is denied.
+3. Post every comment through `bin/post-comment`. Direct `multica` calls are
+   denied; the verb set is `bin/mc`.
 
 One delegation per comment. `--note` posts a record that triggers nobody.
-
-**Language is a property of the carrier.** A comment that asks a human to
-decide or act — `--action blocked` or `--action escalated` — is written in
-**Chinese**. Everything else is English: prompts, code comments, commit
-messages, trace events, metadata keys, agent-to-agent comments. Do not tell
-the model to think in Chinese, do not write schema keys in Chinese, and do
-not switch language to save tokens — Chinese costs more, not less.
+Language and shape are below.
 
 ## Stop and ask
 
@@ -53,18 +47,25 @@ Six operations are irreversible and need a recorded human approval
 whether one is in force; without it, stop and ask. Approval written after
 the fact is not permission, and G18 will say so.
 
-## Report the conclusion, not the terminal
+## Two kinds of comment
 
-A comment is for a peer. Command output is evidence, and evidence belongs in
-`task/*.log` and the trace event's `log_path` — not in a comment. **Write what
-you concluded and how to check it, never a replay of your screen.**
+The reader decides the language and the shape. They are not interchangeable,
+and putting the wrong one in front of the wrong reader is the failure this
+whole section exists to prevent.
 
-A comment that outgrows ~400 bytes must lead with a `## TL;DR` line whose
-first word is the verdict. A conclusion buried in paragraph three is a
-conclusion nobody reads, and `post-comment` will refuse a body that buries it.
-Length caps are per role — `review` may list findings, `test` reports `pass`
-in one sentence when everything is green. If a step was skipped, say which and
-why; that is a conclusion too.
+**Intermediate** — to the next agent. English, short, who/what/conclusion,
+and **no `## TL;DR`**. The brief is in the issue description and in plan's
+metadata; say which, do not paste it.
+
+**Terminal** — to the human. `--terminal` (or `--action blocked|escalated`,
+which imply it). **Chinese (中文)**, and it **opens with `## TL;DR`**: this is
+the one comment they actually read. It carries the decision they have to
+make, not a replay of what you did.
+
+Evidence is not a comment — command output belongs in `task/*.log` and the
+trace's `log_path`. Caps come from your agent name: `test` 600B, `review`
+2000B, `orchestrator` 800B, otherwise 1200B. A delegation is 400B and carries
+no code block.
 
 ## The gates are executable, and they are the grade
 

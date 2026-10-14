@@ -524,43 +524,62 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 
 ---
 
-## 十一、comment 治理：重结论、轻过程
+## 十一、comment 治理：读者决定语言和形状
 
-不靠一句"请简洁点"，而是**载体分流**：过程进 trace/metadata/MR，结论进 comment。
+不靠一句"请简洁点"，而是**先分读者**。只有两种 comment，它们不可互换：
 
-### 11.1 TL;DR 优先的结构化模板
+| | **中间评论**（agent→agent） | **终局评论**（agent→human） |
+|---|---|---|
+| 读者 | 下一个 agent | 要做决定的人 |
+| 语言 | 英文 | **中文** |
+| `## TL;DR` | **禁止** | **必填** |
+| 内容 | 谁 / 什么 / 结论，一两行 | 人要做的那个决定 |
+| 触发 | 默认 | `--terminal`；`blocked`/`escalated` 隐含 |
+
+**实测病因**（QUANT-13/14/17）：派单 4309B 复述整个 issue、test 判定 9517B、**每条**评论都带 `## TL;DR`、给人工验收的结论是英文。根因是三条：
+
+1. 派单装的是**任务说明书**——说明书本来就在 issue description 和 plan 的 metadata 里
+2. 上一版规则"超 400B 必须以 `## TL;DR` 开头"让 TL;DR 长到了每条上
+3. 语言门只认 `blocked|escalated`，`completed`（人工验收）没被覆盖
+
+### 11.1 两种形状
+
+**中间评论**——给下一个 agent：
+
+```
+[@Test](mention://agent/…) — verify PR #14 against the DoD rows.
+```
+
+一两行。不复述 issue、不贴日志、不加 `## TL;DR`。
+
+**终局评论**——给做决定的人：
 
 ```markdown
 ## TL;DR
-<verdict>: <一句话结论，含关键数值/状态/产物路径>
+待人工验收：S3-T3 已完成，PR #14 → develop，DoD 六项全绿。
 
-## 结论
-<1-2 句话展开，orchestrator Gate 判定用>
+## 要你决定的
+接受并合并，或指出哪一项不接受。
 
 ## 关键证据
-<表格，最多 5 行 + 汇总统计，不贴 raw 全量数据>
-
-## 过程摘要
-<编号列表，可略读>
-
-## 变更
-<文件列表 + MR 链接>
+| 项 | 结果 |
+|---|---|
+| 回归 | 44 passed |
+| 复权对拍 | 1e-6 内 |
+| ruff | 458 = 基线 |
 ```
 
-三条硬格式要求：**第一个词必须是 verdict**（pass/fail/APPROVED/MUST_FIX…）；冒号后一句话，含关键参数；**TL;DR 不超过 100 字**。关键证据"最多 5 行 + 汇总统计，不贴 raw 全量数据"——直接禁止"把一屏日志糊进 comment"。
+第一行必须是 verdict，冒号后一句话，`TL;DR` 不超过 100 字。
 
-**顺序本身就是治理手段**：结论在最前，过程被挤到倒数第二段并明确标注"可略读"。
-
-### 11.2 四个机制叠加
+### 11.2 机制叠加
 
 | 机制 | 做什么 |
-| --- | --- |
-| **结构化模板** | TL;DR 强制首段，verdict 开头，证据限量 |
-| **过程分流到 trace** | verdict 由 `gates/verdict.py` 从 trace 推导，**comment 不承担举证职责**——从源头消除 agent 在 comment 里长篇自证清白的动机 |
-| **handoff 一行** | `<verdict>: <结论> | mr=<url> | indcodes=<list> | deployment=<name>`，管道符 key=value，下游起手即可，不必回溯过程 |
-| **compact 扫描倒逼** | 下游 agent 用 `--roots-only --summary --compact` 只扫首段；**结论埋在第三段就扫不到，等于没写** |
-
-配套降噪：**运维事件只落本地 log，不发通知**（reconcile 错误、stuck-scan 触发写 `reconcile_errors.log` 而非 comment）。
+|---|---|
+| **读者分流** | terminal 必中文 / 中间必不含中文；terminal 必 `## TL;DR` / 中间必无。双向都拦 |
+| **长度按角色** | `test` 600 / `review` 2000 / `orchestrator` 800 / 其余 1200 B；`--delegate` **400B 且禁代码块** |
+| **role 从 agent 推导** | 不再是可选 flag——`CLAUDE.md` 的示例以前把它省了，导致所有人都落到默认 cap |
+| **过程分流到 trace** | verdict 由 `gate/verdict.py` 从 trace 推导，comment 不承担举证职责 |
+| **compact 扫描倒逼** | 下游用 `--roots-only --summary --compact` 只扫首段；结论埋在第三段等于没写 |
 
 ### 11.3 载体分流总表
 
@@ -575,12 +594,14 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 
 > **长度门已落地（按角色分档 + 结构必填）**：`test` 600 B / `review` 2000 B / `orchestrator` 800 B / `plan`·`dev`·`dev-debug` 1200 B。review 列 8 条 findings 是合法长结论，不会被砍；test 全绿就一句话，不会被放长。**超过 400 B 必须以结论开头**（`## TL;DR` 或 verdict 首词）——`--roots-only --summary --compact` 只扫首段，结论埋在第三段等于没写。`--note` 两条都免（记录不是给人读的）；`--force` 可覆盖但会写 `comment_gate_override` 留痕。
 
-### 11.4 语言：按载体分，不是双语
+### 11.4 语言：按读者分，不是按位置分
 
-语言是载体的属性，不是偏好，也不是每个 agent 自己的选择。**两条规则，互不重叠：**
+语言由**读者**决定，不是偏好，也不是每个 agent 自己的选择。**两条规则，互不重叠：**
 
-1. **要人裁断/行动的 comment 用中文。** 即 `bin/post-comment --action blocked` 或 `--action escalated`，以及任何停下来问方向、权限、外部影响、钱的消息。读它的人要作判断，他的推理在中文里更快。
-2. **其余一律英文。** prompt、源码注释、commit message、trace 事件、metadata key、`contract.yaml` 字段、错误串、agent 之间的 comment。
+1. **给做决定的人看的，用中文。** 终局评论（`--terminal`）、`blocked`、`escalated`，以及任何停下来问方向、权限、外部影响、钱的消息。读它的人要作判断，他的推理在中文里更快。
+2. **给下一个 agent 看的，用英文。** 中间评论、prompt、源码注释、commit message、trace 事件、metadata key、`contract.yaml` 字段、错误串。
+
+**上一版按 `--action` 分（只认 `blocked|escalated`），实测漏了**：`Awaiting human acceptance`、`Merged. Issue set to done` 这类给人工验收/收口的结论走 `completed`，没被覆盖，于是全英文。现在按**读者**判，`--terminal` 显式标记，`blocked`/`escalated` 隐含。
 
 **为什么其余用英文不是风格选择**（同一语义实测）：
 
