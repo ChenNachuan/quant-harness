@@ -50,6 +50,20 @@ the question. Do not restate titles, labels, values, or button actions.
 - Backtest, research, and paper-trading code paths are fair game — but say which
   mode a change targets when that is not obvious from the diff.
 
+Six operations are irreversible and need a **recorded** human approval before
+they run: `backfill`, `prod_ddl`, `prod_merge`, `recalc`, `live_config`,
+`prod_data_write`. This is a precondition, not a judgement call.
+
+```
+bin/prod-approve check <op>    # is one in force? call this before acting
+bin/prod-approve ops           # the closed set
+```
+
+If `check` says no, stop and ask. Do not proceed and record it afterwards —
+`gate/g18_prod_op_approval.py` compares seq order, and an approval written
+after the fact is reported as a violation, not as permission. You cannot
+approve your own production work: the approver has to be a human.
+
 ## Issue context memory (quant platform)
 
 Every issue has one context file under the assembled `bin/`'s `issue-context/`

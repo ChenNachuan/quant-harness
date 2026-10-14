@@ -47,6 +47,12 @@ Direction, permissions, external impact, money, or anything touching
 live-trading configuration: stop and ask the human and wait. Those are not
 yours to decide.
 
+Six operations are irreversible and need a recorded human approval
+**before** they run — `backfill`, `prod_ddl`, `prod_merge`, `recalc`,
+`live_config`, `prod_data_write`. `bin/prod-approve check <op>` tells you
+whether one is in force; without it, stop and ask. Approval written after
+the fact is not permission, and G18 will say so.
+
 ## Report what ran
 
 Name the command and paste its output. A check asserted without its output did
@@ -76,6 +82,7 @@ python3 gate/g14_test_authenticity.py --workspace .
 python3 gate/g15_finalize_hard.py --workspace .
 python3 gate/g16_plan_feasibility.py --workspace .
 python3 gate/g17_ctx_coverage.py --workspace .
+python3 gate/g18_prod_op_approval.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```

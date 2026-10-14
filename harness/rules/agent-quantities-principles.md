@@ -1,10 +1,10 @@
-# Agent quantities principles — the 17 hard gates
+# Agent quantities principles — the 18 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gate/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all seventeen:
+Two design facts sit above all eighteen:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
@@ -50,6 +50,7 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G15 | `gate/g15_finalize_hard.py` | a close-out any of the five objective checks would refuse | all five |
 | G16 | `gate/g16_plan_feasibility.py` | an infeasible plan, or one that files a mode it did not recommend | plan, orchestrator, dev, dev-debug |
 | G17 | `gate/g17_ctx_coverage.py` | a run that did work and left nothing the next agent could learn from | plan, dev, dev-debug, test, review, orchestrator |
+| G18 | `gate/g18_prod_op_approval.py` | an irreversible production side effect that nobody authorised | orchestrator, dev, dev-debug, finalize |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -502,6 +503,46 @@ decided), and never turns the close-out green by itself.
 
 A bypass is for a human who has diagnosed the problem. An agent that wants one
 has not finished investigating.
+
+## G18 — a production operation ran because a person said it could
+
+**拦什么.** A production operation with no matching human approval · one
+approved only after it ran · one approved by an agent · one whose approval has
+expired · one approved for a different operation · one whose operation is not
+in the closed set at all.
+
+**怎么实现.** G10 keeps a pull request off `main`. It says nothing about the
+operations that are worse than a bad merge. Six are enumerated, and the enum is
+closed — an operation nobody enumerated is exactly the one that needs asking
+about, not the one that slips through:
+
+`backfill` · `prod_ddl` · `prod_merge` · `recalc` · `live_config` ·
+`prod_data_write`
+
+Two trace events, and their order is the point:
+
+```
+prod_op_approved[operation, by, reason, ticket, expires_at]   # human, first
+prod_op_executed[operation, target, exit_code]                # whoever, after
+```
+
+Approval is a **precondition**, not an override — which is why it is not
+`gate_bypass`. An override lets a *failure* through; an approval lets an
+*action* through. An approval written after the fact is a cover-up, not a
+permission, and the gate checks the seq order to say which one it was. The
+approver must be a `human`: an agent that approves its own production work has
+approved nothing. A failed attempt still needs approval — the risk is in the
+trying.
+
+`bin/prod-approve` is the door: `grant` records the approval (trace plus the
+issue's `archery_approvals` metadata), and `check <op>` is the pre-flight call
+the thing that runs the operation makes first. Both read `approval_for` from
+G18 itself, so "approved" cannot mean one thing at the door and another in the
+audit.
+
+**对应文件.** `gate/g18_prod_op_approval.py` (`approval_for`, `PROD_OPS`) ·
+`bin/prod-approve` · `tools/trace_writer.py` (`prod_op_approved`,
+`prod_op_executed`) · `prompts/_prefix.core.md` (the stop-and-ask rule).
 
 ## Adding a gate
 

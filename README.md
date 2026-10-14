@@ -43,6 +43,7 @@ harness/
 │   ├── post-comment              # 唯一合法的评论路径
 │   ├── orch-reconcile            # 无状态对账：扫-判-动（见 §十三）
 │   ├── gate-bypass               # 人工逃生舱：override 一道门，记案 + 限期
+│   ├── prod-approve              # 高危生产操作：grant / check 人工审批
 │   └── mc  ->  mc.py             # 封闭子命令的 multica 门面（v3 ⑩，未落地）
 ├── hooks/
 │   ├── guard-mention.sh          # PreToolUse/Bash：拒裸 multica、拒裸 @Name
@@ -53,12 +54,12 @@ harness/
 │   └── trace_writer.py           # execution_trace.jsonl 的唯一写入口
 ├── gate/
 │   ├── _lib.py                   # GateResult / Case / trace 读取 / CLI 契约
-│   ├── g01_task_type.py … g17_ctx_coverage.py   # 17 个，G01..G17 连续
+│   ├── g01_task_type.py … g18_prod_op_approval.py   # 18 个，G01..G18 连续
 │   ├── verdict.py                # 从 trace 推导单轮 verdict
 │   ├── finalize.py               # 整体验收：七道硬门 + AC 主判入口
 │   └── contract.py               # 开工前置 / 收尾契约校验（v3 ⑪，未落地）
 └── rules/
-    └── agent-quantities-principles.md   # G1–G17 规范，可执行优先
+    └── agent-quantities-principles.md   # G1–G18 规范，可执行优先
 
 scripts/
 ├── sync-agents.py                # harness 模板 -> 线上 Multica 记录（只 update 不 create）
@@ -114,13 +115,13 @@ scripts/
 
 **6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。actor 闭集含 `orchestrator` / `plan` / `dev` / `dev-debug` / `test` / `review` / `finalize` / `second-review` / `human`。
 
-**7. 可执行硬门（`gate/gNN_*.py`）** —— 17 个门，`G01..G17` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
+**7. 可执行硬门（`gate/gNN_*.py`）** —— 18 个门，`G01..G18` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
 
 **8. verdict 与 finalize** —— `gate/verdict.py` 从 trace **反推** task_type（不读 agent 声明的字段），查该类型的 `must_have_actions`，缺一条即否决。`gate/finalize.py` 做整体验收，机械、不问 LLM。
 
 **9. 规范（`rules/agent-quantities-principles.md`）** —— 每道门拦什么、怎么实现、对应哪个文件。**文档与 gate 打架时，gate 是对的。**
 
-**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（17 个自检 + id 连续性 + G11/G12 真树）、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
+**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（18 个自检 + id 连续性 + G11/G12 真树）、bounce 路由契约、人工逃生舱、高危生产审批、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
 
 **11. 线上队伍** —— Multica 服务端 squad `dev-team`：`orchestrator`（leader）→ `dev` → `test` → `review`，失败进 `dev-debug`。
 
@@ -750,10 +751,24 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 
 **附带修了一个真缺陷**：`trace_writer.ALLOWED_ACTORS` 漏了 `plan` / `finalize` / `second-review`，导致 plan agent 连自己的 `plan_finalized` 都发不出来。已补进闭集。
 
-### 待落地（按优先级）
+**⑥ ✅ 领域安全：高危生产操作的人工审批**
+量化交易平台的 harness 必须有生产写操作的审批门。G10 挡住了 PR 指向 main，但写生产数据 / merge 到生产分支 / 触发重算这类不可逆外部副作用没有门。
+→ **已落地**：**G18 `prod_op_approval`** + `bin/prod-approve`。六个操作进闭集——**枚举外的操作本身就是该被问的那个，不是该溜过去的那个**：
 
-**⑥ 领域安全：高危生产操作的人工审批**
-量化交易平台的 harness 必须有生产写操作的审批门。→ 加一类"高危操作需 metadata 里有人工 approve 记录才放行"的门（backfill 回刷必须人工 approve、生产 DDL 必须 `archery_approvals` 留痕）。G10 挡住了 PR 指向 main，但写生产数据 / merge 到生产分支 / 触发重算这类不可逆外部副作用没有门。
+`backfill` · `prod_ddl` · `prod_merge` · `recalc` · `live_config` · `prod_data_write`
+
+两个 trace 事件，**顺序就是重点**：
+
+| 事件 | 谁 | 何时 |
+| --- | --- | --- |
+| `prod_op_approved[operation, by, reason, ticket, expires_at]` | **必须 `human`** | 先 |
+| `prod_op_executed[operation, target, exit_code]` | 执行者 | 后 |
+
+**审批是前置条件，不是 override**——这就是它和 `gate-bypass` 分开的理由：override 放行一次*失败*，approval 放行一次*动作*。事后补写的审批是遮掩不是许可，G18 按 seq 顺序分辨是哪一种。agent 自批自己的生产操作等于没批。**失败的尝试同样要审批**——风险在尝试本身。
+
+`bin/prod-approve` 是那道门：`grant` 记审批（trace + issue 的 `archery_approvals` metadata），`check <op>` 是执行前的预检。两者都读 G18 自己的 `approval_for`，所以"已审批"在门口和在审计里不可能是两个意思。
+
+### 待落地（按优先级）
 
 **⑦ finalize 补齐**
 H6 `kb_writeback_complete`、H7 `terminal_intent_consistency`（反洗单）；两种模式 + 三级 `verification_level`（**伪填 `full` 等于销毁审计线索**）；AC 主判 `unclear = reject`。打回路由已在 ④ 落地，这里只需给 H6/H7 补上 `HARD_GATE_TO_BOUNCE` 行。

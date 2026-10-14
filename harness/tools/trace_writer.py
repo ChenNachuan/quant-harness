@@ -81,6 +81,11 @@ ACTION_SCHEMA = {
     # `expires_at` is required: a person has to say when it stops being true.
     "gate_bypass_set": ["gate", "reason", "by", "evidence", "expires_at"],
     "gate_bypass_cleared": ["gate", "by"],
+    # high-risk production operations. An approval is a precondition, not an
+    # override: it has to exist *before* the operation runs, so the two events
+    # are separate and G18 checks their order.
+    "prod_op_approved": ["operation", "by", "reason", "ticket", "expires_at"],
+    "prod_op_executed": ["operation", "target", "exit_code"],
     # close-out
     "hard_gates_run": ["all_passed", "verification_level"],
 }

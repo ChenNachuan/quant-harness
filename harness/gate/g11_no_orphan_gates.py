@@ -50,8 +50,12 @@ BOUNCE_TARGET = "human"
 # Deliberate, time-boxed exceptions. Without an expiry a whitelist becomes a
 # junk drawer and the gate stops meaning anything.
 _ALLOWED_ORPHAN_OWNERS: list[dict] = [
-    # {"gate": "Gxx", "owner": "test", "issue_id": "QUANT-n",
-    #  "expires_at": "2026-12-31", "reason": "…"},
+    {"gate": "G18", "owner": "finalize", "issue_id": "v3-⑦",
+     "expires_at": "2026-12-31",
+     "reason": "the finalize agent does not exist yet (v3 item ⑦). G18 "
+               "declares it as an owner on purpose: production approvals are "
+               "exactly what a close-out must check, and dropping the owner "
+               "now would mean nobody has to wire it later."},
 ]
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -80,13 +84,17 @@ def find_orphans(gate_specs: list[dict], prompts: dict[str, str],
         gid = spec["gate_id"]
         mod = spec["module"]
         for owner in spec["owners"]:
+            # The allowance covers both shapes of "not wired yet": an agent
+            # whose prompt does not mention the gate, and an agent that does
+            # not exist yet. Both are the same debt — someone has to wire it —
+            # and both have to expire rather than sit in a whitelist forever.
+            if (gid, owner) in allowed:
+                continue
             text = prompts.get(owner)
             if text is None:
                 out.append({"gate": gid, "owner": owner, "why": "owner has no prompt"})
                 continue
             if _cited(text, gid, mod):
-                continue
-            if (gid, owner) in allowed:
                 continue
             out.append({"gate": gid, "owner": owner, "why": "never cited by this owner"})
     return out
@@ -207,7 +215,27 @@ def self_test() -> list[Case]:
         _bounce_case("bounce-named", "dev", True),
         _bounce_case("bounce-missing", None, False),
         _bounce_case("bounce-off-enum", "the-void", False),
+        # An allowance covers an agent that does not exist yet, not only one
+        # whose prompt forgot to mention the gate. Same debt, same expiry.
+        _missing_prompt_case("missing-owner-allowed",
+                             [{"gate": "G7", "owner": "ghost", "issue_id": "Q-1",
+                               "expires_at": "2099-01-01", "reason": "x"}], True),
+        _missing_prompt_case("missing-owner-no-allowance", [], False),
     ]
+
+
+def _missing_prompt_case(label: str, whitelist: list[dict], expect_pass: bool) -> Case:
+    """A declared owner with no assembled prompt at all."""
+
+    def probe(_events, _ws, _w=whitelist):
+        orphans = find_orphans(
+            [{"gate_id": "G7", "module": "gate.g07_verdict_external",
+              "owners": ("ghost",)}],
+            {}, _w, "2026-01-01")
+        return GateResult(gate=GATE_ID, passed=not orphans,
+                          evidence="; ".join(o["why"] for o in orphans) or "covered")
+
+    return Case(label, [], expect_pass, check_fn=probe)
 
 
 def _bounce_case(label: str, target, expect_pass: bool) -> Case:

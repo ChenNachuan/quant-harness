@@ -204,7 +204,7 @@ fi
 # Quant platform tooling must land where the hooks resolve it.
 for f in \
   "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
-  "$WS/bin/gate-bypass" \
+  "$WS/bin/gate-bypass" "$WS/bin/prod-approve" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
   "$WS/schemas/issue-context.schema.json" \
   "$WS/quant-context.env"
@@ -241,7 +241,7 @@ else
 fi
 
 for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
-         "$WS/bin/gate-bypass" \
+         "$WS/bin/gate-bypass" "$WS/bin/prod-approve" \
          "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
          "$WS/tools/trace_writer.py"; do
   [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
@@ -316,7 +316,7 @@ else
 fi
 
 for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
-         harness/bin/orch-reconcile harness/bin/gate-bypass \
+         harness/bin/orch-reconcile harness/bin/gate-bypass harness/bin/prod-approve \
          harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
     if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
@@ -1148,6 +1148,72 @@ if printf '%s' "$FJSON" | grep -q '"live_bypasses"' && printf '%s' "$FJSON" | gr
   ok "finalize surfaces a live bypass with who and why"
 else
   bad "finalize hid a live bypass: $(printf '%s' "$FJSON" | tr -d '\n' | head -c 200)"
+fi
+rm -rf "$BT"
+
+# High-risk production operations. G10 keeps a PR off main; it says nothing
+# about backfill, a production DDL, a merge to a release branch, a recalc,
+# live-trading config, or a write to a production store. Those need a person
+# to have said yes first — and the approval has to come before the action.
+BT="$(mktemp -d)"
+PA=harness/bin/prod-approve
+
+if bash "$PA" check backfill --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "prod-approve check passed with no approval on record"
+else
+  ok "prod-approve check refuses an unapproved operation"
+fi
+
+if bash "$PA" grant QUANT-1 --operation drop_all --by nachuan --reason "x" \
+     --ticket HUM-1 --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "prod-approve accepted an operation outside the closed set"
+else
+  ok "prod-approve refuses an unenumerated operation"
+fi
+
+if bash "$PA" grant QUANT-1 --operation backfill --by nachuan --reason "x" \
+     --ticket HUM-1 --expires-at 2000-01-01 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "prod-approve accepted an approval already expired"
+else
+  ok "prod-approve refuses a stale expiry"
+fi
+
+bash "$PA" grant QUANT-1 --operation backfill --by nachuan \
+    --reason "rerun of the 2026-10-01 window" --ticket HUM-4 \
+    --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1 \
+  && ok "prod-approve grants a recorded approval" || bad "prod-approve grant failed"
+
+if bash "$PA" check backfill --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  ok "prod-approve check passes a granted approval"
+else
+  bad "prod-approve check did not see the approval it just granted"
+fi
+
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
+  --action prod_op_executed --data '{"operation":"backfill","target":"positions/x","exit_code":0}' >/dev/null 2>&1
+if python3 -I harness/gate/g18_prod_op_approval.py --workspace "$BT" >/dev/null 2>&1; then
+  ok "G18 accepts a pre-authorised production operation"
+else
+  bad "G18 refused an operation that was approved first"
+fi
+
+# The order is the point: permission written after the fact is not permission.
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
+  --action prod_op_executed --data '{"operation":"prod_ddl","target":"public.orders","exit_code":0}' >/dev/null 2>&1
+G18="$(python3 -I harness/gate/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
+if printf '%s' "$G18" | grep -q "prod_ddl ran with no human approval"; then
+  ok "G18 refuses a production operation nobody approved"
+else
+  bad "G18 let an unapproved production operation through"
+fi
+
+bash "$PA" grant QUANT-1 --operation prod_ddl --by nachuan --reason "late" \
+    --ticket HUM-5 --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+G18="$(python3 -I harness/gate/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
+if printf '%s' "$G18" | grep -q "before its approval"; then
+  ok "G18 refuses an approval written after the operation"
+else
+  bad "G18 accepted a retroactive approval: $(printf '%s' "$G18" | tr -d '\n' | head -c 160)"
 fi
 rm -rf "$BT"
 
