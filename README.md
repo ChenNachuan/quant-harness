@@ -1,538 +1,735 @@
 # Quant Platform Harness
 
-The team harness for the quant trading platform. A harness is a git repository
-that turns a bare agent runtime into an execution unit carrying the team's
-skills, plugins, knowledge, and behavior rules. The Multica daemon clones it,
-runs its fixed entrypoint, and points agent runs at the assembled output.
+量化交易平台的多 agent 编排 harness。它回答一件事：**怎么让一队 agent 真的把活干对，而不是把活说圆。**
 
-**Current scope: the assembly layer only.** `_COMPONENTS` is empty on purpose —
-the skeleton is here and verified; capabilities get added as component repos
-exist. `agents/`, `squads/`, `skills/`, and `gates/` are later phases and are
-not in this tree yet.
+核心工程思想只有一句：**不信任 agent 的自我声明，用可执行的门禁把质量约束机械化。**
+agent 说"测试通过"不算证据，`execution_trace.jsonl` 里那条 `test_run` 才算；agent 说自己 review 过了不算，两个独立来源的 `review_verdict` 才算；只有 `finalize` 有权写 `done`。
 
-## Layout
+harness 分两侧：
 
-```text
-harness/
-  setup.sh                  fixed entrypoint — the daemon calls this by path
-  daemon/
-    daemon-harness.sh       assembles _COMPONENTS into the workspaces root
-    CLAUDE.md               global rules injected into the isolated config dir
-    settings.json           copied beside CLAUDE.md (see note below)
-    env                     team env exports (convention for your own wrappers)
-    _COMPONENTS             component rows — currently header only
-    _COMPONENTS.example     format sample
-  agents/<name>/            agent shape + instructions        (later phase)
-  squads/<name>.yaml        agent groupings                   (later phase)
-  skills/<name>/SKILL.md    team skills                       (later phase)
-scripts/
-  claude-wrapper.sh         portable reference; Multica does not use it
-```
-
-The daemon runs `<clone-root>/harness/setup.sh`, so the repository root holds a
-`harness/` directory. Keep that path lowercase — Linux clones are
-case-sensitive.
-
-`settings.json` is not in the upstream Multica template. This harness copies it
-into `claude-config/` alongside `CLAUDE.md`, because the daemon points
-`CLAUDE_CONFIG_DIR` at that directory and Claude reads both from there. It
-currently sets `includeCoAuthoredBy: false` only.
-
-## The contract
-
-The daemon prepares a checkout under
-`<WorkspacesRoot>/harness-src/versions/<sha>/`, then executes
-`harness/setup.sh` with:
-
-| Variable | Value |
-| --- | --- |
-| `MULTICA_WORKSPACE_DIR` | the profile workspaces root; assembly output goes here |
-| `MULTICA_HARNESS_REPO` | the harness repo URL |
-| `MULTICA_HARNESS_REF` | the ref being prepared (default `feature`) |
-| `MULTICA_HARNESS_DIR` | this checkout's root |
-
-Configure the daemon with three knobs (env vars or `multica config set`):
-
-| Knob | Env | Default |
+| 侧 | 干什么 | 入口 |
 | --- | --- | --- |
-| harness repo | `MULTICA_HARNESS_REPO` | (unset = disabled) |
-| harness ref | `MULTICA_HARNESS_REF` | `feature` |
-| setup interpreter | `MULTICA_HARNESS_RUNNER` | `bash` |
-
-This harness uses branch `main`, so set the ref explicitly everywhere — the
-default `feature` will not resolve.
-
-## Component rows
-
-`_COMPONENTS` holds one row per team component:
-
-```text
-name|repo|ref|plugin-subpath|build-cmd
-```
-
-A `-` field means empty. `build-cmd` is the remainder after the fourth
-separator, so it may itself contain `|`. A row whose `plugin-subpath` names an
-existing directory contributes that directory to `plugins.conf`, which the
-daemon forwards to Claude as `--plugin-dir`.
-
-Each row is assembled under `<WorkspacesRoot>/harness/` (distinct from the
-harness-repo tree at `<WorkspacesRoot>/harness-src/`):
-
-```text
-harness/
-  <name> -> .versions/<name>/<sha>/    the live symlink
-  .versions/<name>/<sha>/              one shallow clone per resolved commit
-```
-
-The script resolves `<sha>` with `git ls-remote` (first field of the first data
-line, same rule as the daemon's own harness sync), then:
-
-- **already assembled at that SHA** — skip clone and build entirely; only the
-  live symlink is re-asserted. This is the idempotent no-op path.
-- **new SHA** — shallow clone into `.versions/<name>/<sha>/`, run `build-cmd`
-  only on that fresh checkout, then switch the symlink atomically.
-
-Old version directories are kept for rollback, but not forever: after each
-assembly pass the script keeps the live target plus the 3 most recent others
-per component by directory mtime and deletes the rest. `keep_versions` at the
-top of `daemon-harness.sh` sets that number; the live target and in-progress
-`*.tmp` clones are never removed. Expect at most `keep_versions + 1` directories
-per component.
-
-A failed build removes the version directory it just created, so "directory
-exists" always means "fully assembled" and the next sync retries. Assembly must
-stay **idempotent** (re-running is a no-op) and **additive** (one failing
-component is a warning, not a fatal error). The `daemon-harness.sh` here already
-behaves that way; keep it that way when you extend it.
-
-## What the daemon does with the output
-
-| Output | Consumed as |
-| --- | --- |
-| `<WorkspacesRoot>/plugins.conf` | `--plugin-dir` entries on Claude launches; paths point through `harness/<name>/<plugin-subpath>` so a SHA switch is picked up without rewriting the file |
-| `<WorkspacesRoot>/harness-components.json` | per-component assembly results, folded into `harness-status.json`'s `components` field and onto the server |
-| `<WorkspacesRoot>/claude-config/` | `CLAUDE_CONFIG_DIR` for Claude launches (isolated from `~/.claude`) |
-| `<WorkspacesRoot>/harness/<name>` | the live component symlink (`-> .versions/<name>/<sha>/`) |
-| `harness-src/current` | the active harness-repo checkout symlink; switched only while the daemon is idle |
-
-Prepare always runs (it is additive). The `current` symlink is switched only
-when no task is running, so a sync never interrupts a live run.
-
-## Claude plugin injection
-
-Multica injects `--plugin-dir` on the Go side (`buildClaudeArgs` in
-`server/pkg/agent/claude.go`). `scripts/claude-wrapper.sh` is a portable
-reference for launching Claude outside Multica; it is deliberately not on the
-Multica path so there is exactly one injection mechanism.
-
-## Local bring-up
-
-Point a daemon at this repo on disk before pushing anything. The daemon accepts
-a `file://` URL, so the whole path is offline.
-
-```bash
-# 1. One-time assembly smoke, no daemon involved
-WS=~/multica_workspaces_harness-smoke && rm -rf "$WS" && mkdir -p "$WS"
-MULTICA_WORKSPACE_DIR="$WS" \
-MULTICA_HARNESS_REPO="file:///Users/nachuan/Documents/harness" \
-MULTICA_HARNESS_REF="main" \
-MULTICA_HARNESS_DIR="$HOME/Documents/harness" \
-bash ~/Documents/harness/harness/setup.sh
-
-# 2. Point a daemon at it and start it in the foreground
-#    Use a throwaway profile so the running daemons are untouched.
-MULTICA_HARNESS_REPO="file:///Users/nachuan/Documents/harness" \
-MULTICA_HARNESS_REF="main" \
-multica --profile harness-bringup daemon start --foreground
-```
-
-`file://` needs three slashes and an absolute path. The ref is set explicitly
-here because the daemon default is `feature`, not `main`. The daemon clones the
-repo rather than reading the working tree, so a commit has to exist first.
-
-The first sync runs about **20 seconds** after the daemon starts, then repeats
-every **30 minutes**. There is no force-sync command: after editing this repo,
-restart the daemon or wait for the next tick.
-
-### Verification
-
-With `<root>` standing for the workspaces root (`MULTICA_WORKSPACES_ROOT`,
-default `~/multica_workspaces`):
-
-```bash
-# 1. Sync status — expect sync_status "ok" and the resolved commit
-cat <root>/harness-status.json
-
-# 2. Plugin directories — one path per component, through the component symlink
-cat <root>/plugins.conf
-
-# 3. Component links — one relative symlink per assembled component
-ls -la <root>/harness/
-
-# 4. Injected team rules
-cat <root>/claude-config/CLAUDE.md
-
-# 5. The daemon's report, as the server stores it
-multica runtime list
-
-# 6. Per-component results
-cat <root>/harness-components.json
-```
-
-Expected shapes:
-
-| # | Check | Healthy output |
-| --- | --- | --- |
-| 1 | `harness-status.json` | `{"sync_status":"ok","current_commit":"<sha>","repo":"...","ref":"main","components":[...]}` |
-| 2 | `plugins.conf` | `# Generated by harness setup...` then `<root>/harness/<name>/<plugin-subpath>` per component |
-| 3 | `harness/` | `<name> -> .versions/<name>/<sha>/` |
-| 4 | `claude-config/CLAUDE.md` | the `harness/daemon/CLAUDE.md` you shipped |
-| 5 | `multica runtime list` | the `HARNESS` column shows `ok` |
-| 6 | `harness-components.json` | one object per `_COMPONENTS` row: `{"name","sync_status","sha"?, "plugin"?, "error"?}` |
-
-With `_COMPONENTS` empty, checks 2, 3 and 6 are healthy when they show no
-component entries at all: `plugins.conf` is the header line with no paths,
-`harness/` holds no symlinks, and `harness-components.json` is `[]`.
-
-Check 3 is the component tree the assembly script builds. The harness repo's
-own checkouts live separately under `<root>/harness-src/versions/<sha>/` with a
-`current` symlink that only moves while the daemon is idle.
-
-`sync_status` values beyond `ok` are `degraded` (the `error` field says what
-broke), `preparing` (clone or setup still running), and `disabled` (no
-`MULTICA_HARNESS_REPO` configured).
-
-### Troubleshooting
-
-| Symptom | What to check |
-| --- | --- |
-| `sync_status` is `disabled` | `MULTICA_HARNESS_REPO` is unset for this profile. `multica config show` lists the resolved knobs. |
-| `sync_status` is `degraded` | Read `error` in `harness-status.json`. `cannot resolve` means the component repo or ref is wrong; `clone failed` is usually a URL or auth problem; `setup failed` prints the script's own output. |
-| `sync_status` is `preparing` | Still working, or `harness/setup.sh` is slow. First sync includes a clone. |
-| `plugins.conf` has no entries | Every `_COMPONENTS` row warned and skipped. Run the daemon in the foreground and read the `[harness] warn:` lines — each names the row and the reason. With no rows at all this is expected. |
-| Which component failed, and why | `cat <root>/harness-components.json` — one row per `_COMPONENTS` entry with its `sync_status`, `sha`, and `error`. This is the machine-readable form of the `[harness] warn:` lines. |
-| `harness/` has no component links | `_COMPONENTS` is missing from the harness repo, or every row failed before the link step. |
-| A component link points at an old SHA | The new SHA's build failed and its version directory was removed for retry; the link intentionally keeps the last good one. The warn line names it. |
-| `HARNESS` column shows `-` | The daemon has not reported yet (give it the first 20s), or it is running a build too old to report harness status. |
-| `CLAUDE.md` is missing under `claude-config/` | The harness repo has no `harness/daemon/CLAUDE.md`, so nothing is copied. Not an error. |
-
-Component plugins are read at Claude launch. A live run keeps the plugin
-directories it started with; a SHA switch takes effect on the next task.
+| **daemon 侧** | 把组件、配置、工具装进 workspaces 根 | `harness/setup.sh` → `harness/daemon/daemon-harness.sh` |
+| **agent 侧** | agent 真正读的 prompt、用的工具、过的门 | `harness/{agents,prompts,bin,hooks,gate,tools,rules}` |
 
 ---
 
-## Harness — project structure
+## 一、目录结构
 
 ```
 harness/
-├── setup.sh                      # entrypoint the daemon runs by exact path
+├── setup.sh                      # daemon 按精确路径执行的入口
 ├── daemon/
-│   ├── daemon-harness.sh         # assembly: clones, copies, materialises config
+│   ├── daemon-harness.sh         # 装配：clone、copy、物化配置
 │   ├── _COMPONENTS(.example)     # name|repo|ref|plugin-subpath|build-cmd
-│   ├── CLAUDE.md                 # team rules, copied to claude-config/
-│   ├── settings.json             # hook wiring; @HOOKS_DIR@ substituted at assembly
-│   └── env                       # convention for wrappers; copied to harness-env.sh
+│   ├── CLAUDE.md                 # 团队规则，拷进 claude-config/
+│   ├── settings.json             # hook 接线；@HOOKS_DIR@ 装配时替换
+│   └── env                       # wrapper 约定；拷成 harness-env.sh
 ├── agents/<name>/
-│   ├── agent.yaml                # name, description, multica server_name/squad/role,
-│   │                             #   AGENT_PREFIX_TIERS, skills
-│   └── instructions.md           # the agent's own prompt (appended after the prefixes)
+│   ├── agent.yaml                # name、description、multica server_name/squad/role、
+│   │                             #   AGENT_PREFIX_TIERS、skills
+│   ├── instructions.md           # 该 agent 自己的 prompt（拼在 prefix 之后）
+│   └── contract.yaml             # inputs_required / produces_required / hand_off_to
 ├── squads/
 │   ├── dev-team.yaml             # leader + members + roles
-│   └── dev-team.md               # how the squad divides work
+│   └── dev-team.md               # 这个 squad 怎么分工
 ├── prompts/
-│   ├── _prefix.core.md           # tier 1: evidence discipline, three tool rules
-│   ├── _prefix.worker.md         # tier 2: one task, evidence, own ctx section
-│   └── _prefix.dev.md            # tier 3: coding role, PR lifecycle, test authenticity
+│   ├── _prefix.core.md           # tier 1：证据纪律、三条工具硬规则、门禁索引
+│   ├── _prefix.worker.md         # tier 2：一次一件、证据即命令、写自己的 ctx 段
+│   └── _prefix.dev.md            # tier 3：写码角色、PR 生命周期、单测反作弊
 ├── bin/
-│   ├── ctx  ->  ctx.py           # issue-context memory (no multica calls)
-│   ├── mention  ->  mention.py   # mention markdown + bare-@ gate
-│   └── post-comment              # the only sanctioned comment path
+│   ├── ctx  ->  ctx.py           # issue 上下文记忆（不调 multica）
+│   ├── mention  ->  mention.py   # mention markdown + 裸 @ 门
+│   ├── post-comment              # 唯一合法的评论路径
+│   └── mc  ->  mc.py             # 封闭子命令的 multica 门面（v3）
 ├── hooks/
-│   ├── guard-mention.sh          # PreToolUse/Bash: denies direct comment writes
-│   └── require-context.sh        # Stop: blocks a run that recorded nothing
+│   ├── guard-mention.sh          # PreToolUse/Bash：拒裸 multica、拒裸 @Name
+│   └── require-context.sh        # Stop：没留记录不许收工
 ├── schemas/
-│   └── issue-context.schema.json # the shape bin/ctx enforces
+│   └── issue-context.schema.json # bin/ctx 强制的形状
 ├── tools/
-│   └── trace_writer.py           # sole write path for execution_trace.jsonl
+│   └── trace_writer.py           # execution_trace.jsonl 的唯一写入口
 ├── gate/
-│   ├── _lib.py                   # GateResult / Case / trace access / CLI contract
-│   ├── g01_task_type.py … g15_finalize_hard.py
-│   ├── verdict.py                # derives a verdict from the trace
-│   └── finalize.py               # five objective checks, consults nobody
+│   ├── _lib.py                   # GateResult / Case / trace 读取 / CLI 契约
+│   ├── g01_task_type.py … g20_*.py
+│   ├── verdict.py                # 从 trace 推导单轮 verdict
+│   ├── finalize.py               # 整体验收：七道硬门 + AC 主判入口
+│   └── contract.py               # 开工前置 / 收尾契约校验
 └── rules/
-    └── agent-quantities-principles.md   # G1–G15, normative
+    └── agent-quantities-principles.md   # G1–G20 规范，可执行优先
 
 scripts/
-├── sync-agents.py                # harness templates -> live Multica records
-├── verify.sh                     # the contract CI enforces (15 sections)
-└── claude-wrapper.sh             # portable reference launch; not on the Multica path
+├── sync-agents.py                # harness 模板 -> 线上 Multica 记录（只 update 不 create）
+├── verify.sh                     # CI 强制的契约
+└── claude-wrapper.sh             # 便携参考启动；不在 Multica 路径上
 ```
 
-`harness/agents/` and `harness/squads/` are **templates**. Multica does not read
-them; `scripts/sync-agents.py` pushes the assembled prompt to the live records.
+`harness/agents/` 与 `harness/squads/` 是**模板**。Multica 不读它们；`scripts/sync-agents.py` 把拼好的 prompt 推到线上记录。
 
-## What is implemented today
+---
 
-**1. Assembly (`setup.sh` → `daemon-harness.sh`).** Reads `_COMPONENTS`, does a
-shallow clone per resolved commit into `.versions/<name>/<sha>/`, points a live
-symlink at it, keeps the newest 3 plus the live one. Copies `bin/ hooks/ schemas/
-prompts/ tools/ gate/ rules/` into the workspaces root (copied, not symlinked —
-a harness update must not pull the rug out from under a mid-flight run), drops
-`__pycache__`, and writes `plugins.conf`, `harness-components.json`,
-`quant-context.env` and `claude-config/{CLAUDE.md,settings.json}`. Writes are
-atomic (`atomic_write`), the whole thing is idempotent and additive.
+## 二、装配契约（daemon 侧）
 
-**2. Issue-context memory (`bin/ctx`).** One JSON document per issue under
-`issue-context/<key>.json`, validated against `schemas/issue-context.schema.json`.
-Shape: `issue` identity, `shared` (goal / acceptance / constraints / decisions /
-artifacts), a private `agents.<name>` section per agent, and a `log[]`. Every
-traceable entry carries a `comment` pointer; log entries also carry `task_id`.
-Writes go through `mktemp` + `os.replace` under `fcntl.flock`, so concurrent
-writers never tear the file. Subcommands: `init get set note decision artifact
-state log validate has-log path dir`. `index.json` and `roster.json` are
-reserved tool state and excluded from `validate`.
+**装配只做磁盘装配，绝不创建 skill / agent / squad。** `daemon-harness.sh` 全文唯一的 `multica` 用法是 `command -v`（给 `quant-context.env` 写二进制路径）。`sync-agents.py` 只 update 已存在的记录，缺记录就 `SyncError("create it first")`——**这条是契约不是巧合**，`scripts/verify.sh` 静态 grep 兜底，改一行就红。
 
-**3. Mention gate (`bin/mention` + `guard-mention.sh`).** A bare `@Name` posts as
-text and wakes nobody; the only working form is
-`[@Name](mention://agent/<uuid>)`. `bin/mention` generates it and `check` /
-`targets` inspect a body. The PreToolUse hook denies direct
-`multica issue comment add|update` and re-checks any `post-comment` body for
-bare mentions. The stdin read is bounded (a hook that hangs with
-`onFailure:"block"` would deny every Bash call), and every verdict is appended
-to `.hook-trace.log` so a hook that allowed is distinguishable from one that
-never ran.
+装配产物：
 
-**4. Comment path (`bin/post-comment`).** The single route to a comment. Before
-posting it refuses: a bare mention; more than one agent/squad mention (Multica's
-pending-task dedup is thread-scoped, so two mentions in one comment run two
-agents in parallel); a `--delegate` that does not match the body's single
-mention; a `--delegate` onto a target already `in_progress` (unless `--force`).
-`--note` prepends `/note`, which Multica treats as human-only — no triggers,
-mentions included. After posting it writes the `ctx log` entry carrying the new
-comment id, and dual-writes a `writeback` trace event (a comment reaching the
-issue and leaving the evidence the gates read are one action). `--dry-run` shows
-the body and target count without spending an enqueue. Every gate runs offline;
-`multica` is resolved only at the moment a comment is actually posted.
+| 产物 | 消费方 |
+| --- | --- |
+| `<root>/plugins.conf` | Claude 启动的 `--plugin-dir`；路径穿过组件软链，SHA 切换不必重写 |
+| `<root>/harness-components.json` | 每个组件的装配结果 |
+| `<root>/claude-config/{CLAUDE.md,settings.json}` | `CLAUDE_CONFIG_DIR`（与 `~/.claude` 隔离） |
+| `<root>/{bin,hooks,schemas,prompts,tools,gate,rules}` | **copy 不是 symlink**——harness 更新不能从在跑的 run 脚下抽地毯 |
+| `<root>/quant-context.env` | `QUANT_{BIN,HOOKS,SCHEMA,TOOLS,GATE,PROMPTS,RULES}` 路径 |
 
-**5. Stop gate (`hooks/require-context.sh`).** A Multica issue run cannot end
-without a `ctx log` entry for its `task_id`. Blocks with the exact command to
-run; `MAX_BLOCKS=5` circuit-breaks so a wedged run cannot loop forever; internal
-errors fail open.
+组件按 resolved commit 浅 clone 到 `.versions/<name>/<sha>/`，活软链指过去，保留最近 3 个 + 活的那个。写入一律 `atomic_write`（`mktemp` + `rename`），整体**幂等**（重跑是 no-op）且**增量**（一个组件失败是警告不是致命）。`__pycache__` 装配时删掉，不随包分发。
 
-**6. Prompt tiers.** Each agent declares `AGENT_PREFIX_TIERS` as an ordered
-list. The prompt Multica receives is `_prefix.core.md` + `_prefix.worker.md` +
-`_prefix.dev.md` (as declared) + `agents/<name>/instructions.md`. Today:
-orchestrator `[core]`; test / review `[core, worker]`; dev / dev-debug
-`[core, worker, dev]`. Assembled prompts are 5.3–7.1 KB. One edit to a prefix
-reaches every agent that loads it, and `sync-agents.py --check-only` asserts the
-concatenation begins with the first prefix and ends with the agent's own body.
+---
 
-**7. Execution trace (`tools/trace_writer.py`).** Sole write path for
-`task/execution_trace.jsonl`. Append-only (`O_APPEND`, no update path); actions
-are a closed enum of 18, each naming its required data keys in `ACTION_SCHEMA`
-(missing field ⇒ `exit 2`); `seq` is assigned by the writer and `--seq` is
-accepted and ignored, so an agent cannot reorder history; the path is pinned to
-`<workspace>/task/`. Subcommands: `emit test-run writeback read check actions`.
-This is a different artefact from `bin/ctx`: the trace is per-run evidence and
-feeds the gates, the issue context is cross-run memory and feeds handoff.
+## 三、Agent 侧：已实现能力
 
-**8. Fifteen hard gates (`gate/gNN_*.py`).** Each is a standalone Python file
-with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`, `GATE_STOPS`, `check(events,
-workspace) -> GateResult` and `self_test()`. CLI contract: `exit 0` pass,
-`1` fail, `2` refused, `--self-test` runs the built-in fixtures.
+**1. Issue 上下文记忆（`bin/ctx`）** —— 每个 issue 一个 JSON，`issue-context/<key>.json`，按 `schemas/issue-context.schema.json` 校验。形状：`issue` 身份 + `shared`（goal/acceptance/constraints/decisions/artifacts）+ 每个 agent 一份私有 `agents.<name>` 段 + `log[]`。可追溯条目带 `comment` 指针，log 条目另带 `task_id`。写入走 `mktemp` + `os.replace` + `fcntl.flock`，并发写不撕文件。
 
-| # | Stops |
-|---|---|
-| G1 | a run whose declared task_type contradicts its events |
-| G2 | done right after opening a PR, or a merge sha before the merge |
-| G3 | delivering work that never reaches the issue record |
-| G4 | marking a phase done when it contains no work |
-| G5 | the same operation failing over and over without escalating |
-| G6 | handing over work that covers only part of the acceptance criteria |
-| G7 | an agent grading its own work and calling it a pass |
-| G8 | entering a phase the previous one never earned |
-| G9 | a plan that says one thing and a diff that does another |
-| G10 | a pull request aimed at main |
-| G11 | a gate defined but never wired into the prompt that should call it |
-| G12 | a gate described in prose but never invoked |
-| G13 | blocked as a way out rather than a finding |
-| G14 | a test that cannot fail |
-| G15 | a close-out any of the five objective checks would refuse |
+**2. Mention 门（`bin/mention` + `guard-mention.sh`）** —— 裸 `@Name` 会当纯文本发出去、谁也唤不醒；唯一有效形态是 `[@Name](mention://agent/<uuid>)`。PreToolUse 拒裸 `multica` 调用、拒裸 @Name，并重检 `post-comment` 的正文。stdin 读有界（`onFailure:"block"` 下挂住的 hook 会 deny 掉整个 session 的 Bash）；每个判决落 `.hook-trace.log`，能区分"放行"与"根本没跑"。
 
-G11 and G12 guard the wiring itself: a gate that is defined and never called is
-not a gate (PAS-848/850). `prompts/_prefix.core.md` carries a real invocation
-for all fifteen, which is what makes both pass on the real tree.
+**3. 唯一评论路径（`bin/post-comment`）** —— 发之前拒：裸 mention；多于一个 agent/squad mention（Multica 的 pending-task dedup 是 thread 级的，一条评论两个 mention 就是两个并行 run）；`--delegate` 与正文不匹配；`--delegate` 打到 `in_progress` 的目标。`--note` 加 `/note` 前缀，Multica 视为 human-only。发之后写 `ctx log`（带新 comment id）+ 双写一条 `writeback` trace——**回写 issue 和留下证据是同一个动作**。
 
-**9. Verdict and finalize.** `gate/verdict.py` infers `task_type` from the
-events (never from a field the agent set) and checks that type's
-`must_have_actions`; any one missing is a veto. `VETO_GATES = G1 G2 G6 G7 G14`.
-`gate/finalize.py` runs five objective checks and consults nobody: H1 PR status,
-H2 review verdict, H3 metadata written back, H4 no open block, H5 iteration
-rounds ≤ 3. H1 reaches GitHub through `gh` when it can and reports `UNVERIFIED`
-offline rather than passing on nothing.
+**4. Stop 门（`require-context.sh`）** —— Multica issue run 不留 `ctx log` 不许结束；`MAX_BLOCKS=5` 熔断，内部错误 fail-open。
 
-**10. Rules (`rules/agent-quantities-principles.md`).** The normative statement
-of what each gate refuses, how it implements that, and which file carries it.
-Where the document and a gate disagree, the gate is right.
+**5. Prompt 分层** —— `AGENT_PREFIX_TIERS` 是有序列表，最终 prompt = `_prefix.core.md` + `_prefix.worker.md` + `_prefix.dev.md`（按声明）+ `instructions.md`。今天：orchestrator `[core]`；test / review `[core, worker]`；dev / dev-debug `[core, worker, dev]`。
 
-**11. Verification (`scripts/verify.sh`, 15 sections).** Contract paths,
-executable bits, shell syntax + shellcheck, JSON payloads, `_COMPONENTS` rows,
-no committed secrets, assembly smoke (including that the four v2 directories
-land and the gates run in place), idempotency via `cksum`, the tooling
-contract, the mention gate against real PreToolUse payloads, context-memory
-behaviour under concurrency, the delegation fan-out / `/note` / hook-trace
-suite, prompt tier assembly, the four trace-writer properties, and the gate
-suite. Every gate ships fixtures, so the suite runs without a multica login.
+**6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。
 
-**12. Live team.** Five agents on the Multica server under squad `dev-team`:
-`orchestrator` (leader) → `dev` → `test` → `review`, with `dev-debug` on
-failure. `sync-agents.py` is the rollout mechanism: it updates records that must
-already exist and refuses to create one ("create it first").
+**7. 可执行硬门（`gate/gNN_*.py`）** —— 每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。
 
-## Harness v3 — plan
+**8. verdict 与 finalize** —— `gate/verdict.py` 从 trace **反推** task_type（不读 agent 声明的字段），查该类型的 `must_have_actions`，缺一条即否决。`gate/finalize.py` 做整体验收，机械、不问 LLM。
 
-Six things the running system exposes. The engineering principle is unchanged:
-**do not trust an agent's claim about itself; mechanise the quality constraints
-as executable gates.** The increment this round is that the space *between*
-roles becomes mechanical too.
+**9. 规范（`rules/agent-quantities-principles.md`）** —— 每道门拦什么、怎么实现、对应哪个文件。**文档与 gate 打架时，gate 是对的。**
 
-**1. Freeze the assembly boundary.** `daemon-harness.sh` already does pure disk
-assembly (its only `multica` use is `command -v`), and `sync-agents.py` already
-refuses to create a record. That is a fact, not a constraint. Make it one:
-`verify.sh` fails if `setup.sh` or `daemon-harness.sh` ever contains
-`multica <agent|squad|skill|create>`, and item 2 below makes it impossible for
-an agent to create a record at all.
+**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件。每个门都带夹具，套件不需要 multica 登录就能跑。
 
-**2. One wrapped CLI surface (`bin/mc`), deny the raw one.** Today
-`guard-mention.sh` only refuses `issue comment add|update`; `issue status`,
-`issue assign`, `issue metadata set` and `squad activity` all fall through, and
-every agent still holds the `multica-cli` skill. Add `bin/mc` — a closed
-subcommand enum (`issue-get comment-list status assign metadata activity runs`),
-out-of-set ⇒ `exit 2`, in the same style as `trace_writer.ACTION_SCHEMA`. Then
-make `guard-mention.sh` refuse `multica <verb>` in command position, wrapping
-`squad activity` too (Multica's injected Squad Operating Protocol requires that
-call, which is exactly why it must be wrapped rather than excepted). The matcher
-must tell `multica issue status` (deny) from `grep multica README.md` (allow).
-Drop the `multica-cli` skill from all five agents.
+**11. 线上队伍** —— Multica 服务端 squad `dev-team`：`orchestrator`（leader）→ `dev` → `test` → `review`，失败进 `dev-debug`。
 
-**3. Enforce ctx coverage and put a byte budget on prompts.** Agents are told to
-write their own ctx section and do not. A prompt checkbox is not enforcement
-(Claude treats checkboxes as context). Add `g16_ctx_coverage.py`: a run that
-left no section for its own agent fails. Keep the prompt addition to one example
-line. Add `g17_prompt_budget.py` — prefixes ≤ 4096 B, an agent's own
-instructions ≤ 2560 B, the assembled prompt ≤ 10240 B — so "mind the file size"
-is also mechanised.
+---
 
-**4. Make comments carry results, not process.** The root cause is a
-contradiction: `_prefix.core.md` says "name the command and paste its output",
-which trains every agent to dump its terminal into a comment. Change it: the
-command and its output belong in `task/*.log` and the trace's `log_path`; **the
-comment is the conclusion for a peer.** Then give each role a fixed output
-shape — `test` reports `pass`/`fail` and lists only the failing cases (all-green
-is one sentence), `review`/`second-review` list findings and a verdict and never
-restate the diff, `dev`/`dev-debug` give what changed plus the verifying command
-and its exit code, `orchestrator` gives who was assigned and why. Back it with a
-`post-comment` length gate (over 1200 B refused; `--force` overrides but is
-recorded in the trace; `--note` exempt).
+## 四、信息载体：四类记录，各管一件事
 
-**5. Second review, then a finalising role.**
+同一次执行产生的信息，按「谁要看、看多细」分流到四个载体。**它们互不替代。**
+
+| 载体 | 记什么 | 性质 | 谁消费 |
+| --- | --- | --- | --- |
+| `execution_trace.jsonl` | agent 做过的事实事件流 | append-only、不可改 | gate（机器读） |
+| `issue metadata`（Multica） | 关键结论的静态快照 | 可覆盖的 key-value | orchestrator / gate / 下游 agent |
+| `issue comment` | 给人/下游看的结论摘要 | TL;DR 结构化 | human + 下游 agent |
+| `workspace task/` 产物 | 原始证据/日志 | 文件 | gate 取证、human 排查 |
+
+**关键区分**：trace 是"过程事实"，metadata 是"结论快照"，comment 是"人读摘要"，`task/` 文件是"原始证据"。
+
+**trace 写入侧四道强制校验**：action 不在枚举 → `exit 2`；data 缺该 action 必填字段 → `exit 2`；写入路径不在 `{workspace}/task/` → `exit 2`；`seq` 内部分配 / `ts` 自动填，agent 不能自选。append-only 意味着错了不能删，只能让 gate 看到 `retry_attempt` 后紧跟一条成功事件——**不可篡改 + 可回放**。
+
+**metadata 记什么**：`task_type`、`mr_url`、`merge_commit_sha`、`bug_blocking`、`bug_root`、`root_cause`、`fix_solution`、`test_plan`、`mr_iteration_plan`、`mr_entries`、逃生舱标记（`test_bypass` / `reconcile_skip` / `archery_approvals`）。
+
+**数据流闭环**：
 
 ```
-Dev → Test → Review → second-review
-                        ├─ needs_changes → Dev-Debug / Dev → back into the sequence
-                        └─ approved ─────→ finalize
-                                             ├─ gate/verdict.py
-                                             ├─ gate/finalize.py
-                                             ├─ gate/contract.py --phase post
-                                             ├─ gh pr merge
-                                             └─ pr_merged + issue done
+agent 执行
+  ├─ 原始输出      ──→  task/*.log, result.json     （证据层）
+  ├─ trace_writer  ──→  execution_trace.jsonl       （事实层，受校验/append-only）
+  ├─ writeback     ──→  issue metadata              （结论快照）
+  └─ TL;DR comment ──→  issue comment (+@mention)   （人读摘要/唤醒）
+         ↓                    ↓                          ↓
+   gates/*.py 读 trace    orchestrator reconcile     human/下游 agent
+   推导 verdict/checklist  读 metadata 幂等派单        读 TL;DR / 按指针取证
+   （机器，不信自评）      （compute_next_iteration）   （--compact）
 ```
 
-`second-review` is a new agent with its own context: it sees the diff, the
-acceptance criteria and the first reviewer's findings, and nothing about how the
-work was done. Its muscle is the external `ocr` reviewer already installed
-locally; it judges the output itself. `finalize` is the **only** role allowed to
-merge or to write `done` — enforced by `g18_finalize_monopoly.py`, not by
-politeness. `finalize.py`'s H2 now requires **two** `review_verdict` events, both
-in `{approved, approved_with_caveats}`.
+---
 
-**6. Contract-ise the orchestration.** Each agent gets a `contract.yaml` beside
-its `agent.yaml`:
+## 五、内存与成本：trace / ctx / comment 的体积治理
 
-```yaml
-name: test
-inputs_required:
-  - key: pr_url
-    kind: trace_event        # trace_event | ctx_field | artifact
-    from: dev
-produces_required:
-  - key: test_run
-    kind: trace_event
-  - key: agents.test.state
-    kind: ctx_field
-hand_off_to: [review]
+三者面临的不是同一种"内存问题"，要分开治。
+
+| | trace | ctx | comment |
+| --- | --- | --- | --- |
+| 增长 | append-only，随 phase 线性 | 固定三层，原地覆盖/滚动，体积恒定 | **无界累积（真正的炸弹）** |
+| 存哪 | `{workspace}/task/*.jsonl` | `issue-context/<key>.json` | Multica 平台 |
+| 生命 | 随 workspace（单任务/单 worktree） | 随 issue（跨多次唤醒） | 随 issue |
+| 治法 | **生命周期隔离**（不轮转） | **三层结构性封顶** | 用 ctx 蒸馏替代全量回放 |
+
+**trace 不设轮转，是因为它压根活不到需要轮转**：作用域被 workspace 框死，任务结束 workspace 回收，trace 随之消失。读取侧全量 load 是安全的——单文件几百条 JSON 行，gate 是短命进程。
+
+**comment 才是内存炸弹**：实测一个 issue 192 条 comment，每次唤醒重读 ~10M tokens，166 次唤醒烧 1.65B tokens 全花在反复读几乎相同的内容上。`cache_read` 占总费用 40–50%。
+
+**ctx 的三层结构性封顶**（这是成本的真正杠杆）：
+
+| 层 | 内容 | 更新方式 | LLM 开销 |
+| --- | --- | --- | --- |
+| `structured` | phase / verdict_history / mr_url / iteration_count | **从 metadata + trace 机械提取** | 零 |
+| `summary` | global 概况 + per_agent 分角色记忆 + human_decisions | 廉价模型增量摘要，定长 | ~$0.003/次 |
+| `recent_comments` | 最近 N 条原文，按 agent 分组 | 滚动淘汰 + 单条截断 | 零 |
+
+体积硬天花板 = structured 定长 + summary(agent 数 × 80 字) + recent(8 × 500 字) ≈ 恒定几 KB，与 issue 存活时长、comment 总数**完全解耦**。健壮性设计：human comment 全文永远保留在 recent；`human_decisions` 专门抽取人工决策/约束全量保留；summary prompt 死命令"只从 input 提取、不推测不补充"；更新失败 fallback 到 structured + recent 并标 `stale:true`，agent 看到就自动补读最近 10 条原文。**issue_context 是 SSOT**——session resume 了也以它为准。
+
+> **注**：`g17`（prompt 字节预算）的价值是**可维护性/可读性**，不是成本杠杆。实测 prompt 体积对费用几乎没影响（Anthropic cache 已高效去重），真正的大头是重读累积 comment。别把 g17 当省钱手段。
+
+---
+
+## 六、Hook 与 Gate 的分工
+
+| 维度 | Hook | Gate |
+| --- | --- | --- |
+| 触发 | 被动——runtime 生命周期事件自动触发 | 主动——被 prompt/checklist/skill 显式调用 |
+| 表达力 | 二选一：放行/阻断 | 丰富：`code` + `repair_hint` + suggestions |
+| 粒度 | 粗（整个 session 停止这一刻） | 细（某个 phase、某个字段、某条依赖） |
+| 可测性 | 差——只能端到端模拟 | 好——纯函数 + CLI 入口，可单测 |
+| 可发现性 | 低——藏在 settings.json | 高——静态扫描孤儿 gate（G11） |
+| 判定内容 | 只能判"有没有" | 能判"对不对" |
+
+**一句话：Gate 管"你交的对不对"（细、能测、能指路，但你要主动调）；Hook 管"你到底交没交、能不能溜"（粗、不能指路，但你躲不掉）。** 互补不是竞争。
+
+**为什么 gate 为主、hook 为辅**：质量控制需要细粒度 + 自愈信息 + 可测 + 可路由，全是 gate 的强项、hook 的短板 → G1–G20 全是 gate。但 gate 有个结构性软肋：它是主动门，防不住"agent 根本不调用它就跑路"。这个唯一的缺口，正是 hook 的唯一长处（强制触发）能补的 → 用一个 Stop hook 守住"没产出就不许退出"的最后一道闸。
+
+hook 只配一份逻辑、三份配置（plugin / 本地 settings / codex runtime），保证 agent 在哪个 runtime 被拉起都挂着同一道守卫。
+
+**容易误认成 hook 的东西**：`tools/*_hooks.py` 是 orchestrator 唤醒时跑的预处理脚本（普通 Python CLI，不是事件钩子）；webhook 是平台集成；`.git/hooks/` 是 git 原生；`gate/*.py` 是主动调用的门。
+
+---
+
+## 七、Issue 创建规范
+
+### 7.1 入口与三类来源
+
+统一走 `multica issue create`。legacy 的 `./passn` / pnf CLI、GitLab issue 控制面已归档，**不许恢复**。
+
+| 来源 | 路径 |
+| --- | --- |
+| 人工 | 直接 `multica issue create` |
+| 告警自动 | `scripts/nebula_alert_intake.py` 从 Nebula 拉告警建单 |
+| Autopilot 定时 | `multica autopilot create --mode create_issue` + cron |
+
+### 7.2 Title 前缀决定后续行为（不只是美观）
+
+| 前缀 | 来源 | 关键约束 |
+| --- | --- | --- |
+| `[Alert][<market>] <task> <content>` | alert intake | **不再创建子 issue**，直接处理 + done |
+| `[Autopilot]` / `[autopilot] … {{date}}` | autopilot 模板 | **才允许创建子 issue，最多 2 层** |
+
+这个区分是 PAS-37→40→42 三层嵌套事故固化出来的。
+
+### 7.3 Scoped Label 体系（闭合词表，不许手搓）
+
+全部 `scope::value` 形式：
+
+```
+status::    todo | doing | review | done | cancelled
+priority::  p0 | p1 | p2 | p3
+cluster::   BM | PL | SM | GX | TEST
+source::    human | agent | alert | patrol | e2e | test
+domain::    stock | bond | futures | nav | dqc | interest_fee
+agent::     orchestrator | dev | dev-debug | test | review | finalize
 ```
 
-`gate/contract.py --agent <name> --phase pre|post` checks it. Pre-flight: every
-`inputs_required` must be satisfied by the named producer's trace events and ctx
-fields; a missing input emits `escalate_request[reason_code=contract_input_missing]`
-and the work does not start. Post-flight: every `produces_required` must be
-present, or the handoff is refused; and `handoff_enqueued.next_agent` must be in
-the producer's `hand_off_to`. `g19_contract_wired.py` wraps it into the gate set
-so G11/G12 force every agent to actually call it.
+**红线**：不许创建旧形式 label、不许手搓字符串过滤。
 
-**Also:** `ALLOWED_ACTORS` gains `second-review` and `finalize`;
-`g13.BLOCKED_REASONS` gains `contract_input_missing`; `verify.sh` grows sections
-for the assembly boundary, the `bin/mc` enum, the length gate, the contracts and
-the four new gates.
+### 7.4 Metadata 扩展字段
 
-## Open questions
+走 `multica issue metadata set`（非 label）。关键是 **`task_type`，它直接决定 issue 的合法终态**（这正是 G1 硬门的输入）：
 
-Five decisions the design tree branches on. They are independent of each other,
-so they are asked in one round. **Each recommendation is the default that will
-be implemented**; say which one to change.
+| task_type | 含义 | 终态 |
+| --- | --- | --- |
+| `analysis` | 排查/审查，无代码交付 | → `cancelled` |
+| `development` | 有代码交付，必须有 MR | → `done` |
+| `operation` | 运维操作（回刷/测试），无代码 | → `cancelled` |
 
-**Q1 — How far does the CLI lockdown go?**
-(a) Deny every `multica <verb>` in Bash; every action becomes a closed-enum
-wrapper under `bin/`. (b) Deny writes only, leave reads as raw calls. (c) Deny
-only `agent|squad|skill create|update` plus comment writes.
-→ **(a), including `squad activity`.** One rule, no exceptions. (b) leaves a
-hole that widens; (c) is where we already are. The cost is a handful of
-wrappers; the benefit is that "an agent cannot invent a Multica action" becomes
-true.
+其他字段：`bug_blocking` / `bug_root` / `mr_url` / `merge_commit_sha` / `impl_plan` / `root_cause` / `test_plan`（评分证据源）。
 
-**Q2 — Where does the second review's independence come from?**
-(a) A new in-squad agent `second-review` with its own context. (b) An external
-tool call — the locally installed `ocr` reviewer. (c) The same `review` agent
-running twice.
-→ **(a) as the skeleton, (b) as the muscle.** Independence is a property of the
-context, not of the tool: `second-review` must not see the development
-transcript. (c) is the PAS-848 failure in a new costume — a reviewer that can
-see its own earlier reasoning will not overturn it.
+### 7.5 Description 内容质量
 
-**Q3 — Who maintains the issue context?**
-(a) The harness derives it from the trace and agents stop writing ctx.
-(b) Agents still write it, but a gate fails a run that left its section empty.
-(c) A prompt checkbox.
-→ **(b).** (a) demotes ctx to a log: its value is the agent's *judgement*
-(decisions, findings), which the trace does not carry. (c) is context, not
-enforcement. (b) costs one gate and one example line.
+- 要做什么 —— 明确交付项（不是口号）
+- 怎么做 —— 具体步骤/公式/数据源（不是"参考 XXX"）
+- 怎么验 —— 可量化标准
+- 长度 > 50 字才算"有内容"，纯链接不算
+- 外链必须内联关键结论；链接不可达 = 视为未填
+- KB-first 场景：不用业务口语（"返息"要写成 IndCode + 触发条件）、公式参数全写清（T 怎么取、计息基数、天数基数 360/365/252、节假日 fallback）
 
-**Q4 — Where does `gate/contract.py` read "input present" from?**
-(a) Both ctx and the trace. (b) The trace only. (c) The upstream handoff comment
-only.
-→ **(a).** Facts live in the trace, judgements live in the ctx; both are what
-"upstream delivered" means. (b) misses judgement-shaped inputs such as a review
-verdict's meaning. (c) is prose again.
+### 7.6 建单红线
 
-**Q5 — Where is "results, not process" enforced?**
-(a) A prompt rule plus a length gate. (b) A prompt rule only. (c) A prompt rule,
-a length gate, per-role output templates, **and** relocating the evidence into
-`task/*.log` / `log_path` so the "paste its output" contradiction goes away.
-→ **(c).** The contradiction is the root cause; a length gate alone would just
-truncate evidence that has nowhere else to go.
+**#17（最重要）：agent 建 issue 不能带 `--assignee`** —— agent 的 task-scoped token 没有 assign 权限，会报 permission denied。
 
-**Round two** (asked once these are answered, asking now would mean guessing):
-after Q1(a), which subcommands does `bin/mc` actually carry? After Q2, does
-`second-review` join the `dev-team` squad or stay outside it? After Q5, what is
-the length limit and does `--force` stay?
+```
+multica issue create --title "..."        # ① 先建，不带 assignee
+multica issue assign <id> --to <name>     # ② 再单独 assign
+```
+
+人工建单可以直接 `--assignee`；**agent 自己建单给别人派活必须分两步**。
+
+其他：建子 issue 前先 `multica issue children <parent>` 查重，重复项改 `cancelled`；分配前 `multica agent list` 确认目标 `status=available`。
+
+---
+
+## 八、编排：派单、依赖调度与 reconcile
+
+### 8.1 心智模型
+
+父 issue 是链路总指挥台，sub-issue 是派给单个 agent 的一次具体工作。**所有派单动作走 `bin/mc`，不让 agent 手写 multica 命令。**
+
+**铁律：父 issue 的 assignee 必须恒为 orchestrator。** 因为 stage barrier 唤醒的是父 assignee——停在 dev/test 身上，barrier 触发时会唤醒错人，链路死锁或做错事。orchestrator 每次醒来第一件事（环境自愈之后）校验并修正。唯一临时例外：派 plan 时可临时改，完成后必须交还。
+
+### 8.2 什么时候拆（机械判定，不拍脑袋）
+
+用 `capability-matrix.yaml` 的分流阈值。满足任一即必须先派 plan：
+
+1. `target_indcodes > 3`
+2. `job_scripts > 1`（多 Job）
+3. `submodules_impacted` 非空
+4. `markets > 2`
+5. `clusters > 1`
+
+全不满足 → 直派 dev（小任务不走 plan，避免官僚开销）。
+
+命中阈值时 **`delivery_mode` 由 plan agent 算，orchestrator 只能消费，不许自行决定**：
+
+| delivery_mode | 处理 |
+| --- | --- |
+| `complete_single_turn` | 单 turn 可行 → 直派 dev，1 个 issue 搞定 |
+| `split_by_project` / `split_by_ac` / `split_by_layer` | 读 plan 的 `child_issue_specs` / `mr_iteration_plan`，按依赖拓扑展开 |
+
+决策树：`complete_single_turn` 可行则推荐（最省 handoff）→ 有 submodule 依赖推荐 `split_by_project` → 否则 `split_by_ac`；`split_by_layer` 是下策（层间 handoff 太频繁）。90 分钟是 `single_turn` 硬预算，**plan 判定阈值和 gate 校验阈值必须一致**，否则 plan 自认为过了但 gate 拦下。
+
+### 8.3 架构演进：多子 issue → 单工单迭代
+
+**别被过时文档误导。** 两套模型在代码库里并存：
+
+| | 旧模型（多子 issue） | 新模型（单工单迭代） |
+| --- | --- | --- |
+| 拆分单位 | `child_issue`（真 `--parent`） | `mr_iteration`（同一 issue 内多轮 MR） |
+| 依赖表达 | 子 issue 间 `depends_on` | 迭代间 `depends_on_mr` |
+| 推进屏障 | Multica 原生 stage barrier | orchestrator 的 `compute_next_iteration` |
+| 现状 | 文档还留着 | **已废弃（`child_issue_count=0`）** |
+
+退化成单工单的权衡：handoff 成本（旧模型每个子 issue 都要跨 barrier + 重新 assign，×N）、终态归属清晰度（G1 的落地需求——终态只有一个 issue、只有 finalize 能写 done）、防无限嵌套（PAS-37→40→42）。**代价**：原来平台白送的 barrier 要自己实现，于是需要那么多"拒绝静默失败"的防御性代码。
+
+### 8.4 依赖调度：`compute_next_iteration`
+
+reconciler 不是独立 daemon，是 orchestrator 每次 wake 必跑的预处理，核心是纯函数：
+
+```python
+def compute_next_iteration(iter_plan, mr_entries):
+    approved = {"APPROVED", "APPROVED_WITH_CAVEATS", "APPROVED_WITH_HUMAN_QUESTIONS"}
+    done_iters = {
+        e["iteration"] for e in mr_entries
+        if e.get("iteration") is not None
+        and e.get("review_verdict") in approved   # 条件α：review 过了
+        and e.get("merge_commit_sha")             # 条件β：真的 merge 了
+    }
+    pending = [p for p in iter_plan if p.get("iteration") not in done_iters]
+    if not pending:
+        return None                       # 全 done → 没有下一个
+    for p in pending:
+        dep = p.get("depends_on_mr")
+        if dep is None or dep in done_iters:   # 无依赖 或 依赖已 done
+            return p                    # ← 就是"唤起"的那一个
+    return None                         # 有 pending 但依赖没满足 → 静默等
+```
+
+三个要点：
+- **"done" 是双事实不是自评** —— `review_verdict ∈ APPROVED*` **且** `merge_commit_sha` 非空。"合并了没"从客观字段推出来。
+- **调度是最小可派项，不是全量** —— 算不出就静默返回 `None`。reconciler 不是主动轮询，是每次被唤醒时被动算一次。
+- **submodule_pin 注入** —— 依赖的上游 MR 还没合入时，取上游分支 HEAD sha 注入派单 comment，让 dev 能 pin 住未合并的上游编译（并行加速通道）。
+
+三条 reconcile 轨道：`reconcile-mr-merged`（把已 merged 的 `merge_commit_sha` 回写进 `mr_entries`，给 done_iters 喂事实）→ `maybe-dispatch-next-dev` → `maybe-dispatch-finalize`。闭环：MR merge（外部事实）→ 回写 sha → done_iters 更新 → 发现下游依赖满足 → 派 dev → 全齐 → 派 finalize。
+
+### 8.5 `reconcile-mr-merged` 的幂等与限流
+
+设计目标：在"MR 已 merge"外部事实和"派 finalize"之间，做一个**幂等、限流、绝不静默失败**的桥。它自己不写 done，只负责"把事实摆上桌 + 把 finalize 叫来"。
+
+**三层幂等闩**：
+
+| 闩 | 作用 |
+| --- | --- |
+| α | 只有 `merge_commit_sha` 为空的 issue 才进候选集——第一步回写后，下轮直接不进循环 |
+| β | 比较 `finalize_dispatch_sha` 与当前 sha。**用 sha 而非布尔**，能识别"合了又改又合"的新 merge |
+| γ | 只在 `dispatch-agent` 返回 rc=0 才落 `finalize_dispatch_sha`。**派失败不落幕，下次重试；成功才锁死** |
+
+**限流**：每轮最多派 N 个 finalize（默认 5），剩下的顺延到下次唤醒。**顺延必须留 comment——宁可留痕也不静默。**
+
+**四处拒绝静默失败**：
+
+| 场景 | 处理 |
+| --- | --- |
+| issue list 查询 rc≠0 | 区分"查询失败"vs"查到 0 条"，前者报错，不当"没候选"（B3 事故就是在这里静默 return 0） |
+| PR 说 merged 但取不到 `merge_commit_sha` | 不跳过：写 `reconcile_errors.log` + 留 comment |
+| 派 finalize 失败 | 累加 `finalize_dispatch_attempts` + 留 comment |
+| attempts ≥ 3 | stale-scan 扫出并发汇总告警人工 |
+
+**结构性修复**：派 finalize 前除回写 flat `merge_commit_sha`，还要 upsert 进 `mr_entries` 数组——**喂事实时就喂成 finalize 爱吃的结构**，而不是让 finalize 去兼容两种格式。
+
+### 8.6 派单三段式
+
+**派前（三道必做检查）**：
+1. runtime online check —— 目标 agent 的 runtime offline 就不派，写 `blocked_reason=target_runtime_offline` 并 escalate（否则派单永远 queued）
+2. pre-flight —— `python3 gate/contract.py --phase pre --agent <target>` 校验 required 字段，不齐不派
+3. plan 消费 —— 命中分流阈值的任务必须先 plan
+
+**派中（long-form mention 是唯一触发器）**：派单 comment 首行必须带长格式 mention `[@name](mention://agent/<uuid>) <一句话动作>`。**没有 long-form mention，daemon 就不 wake**——哪怕 assignee 已指对、status 已改成 todo 也没用。短格式 `@name` 不触发，status flip 不能替代。**UUID 必须来自 squad roster**，不是 agent list 名字匹配（LCL-62、PAS-1289 两个真实事故）。建单时 pin `squad_id` metadata + 全部 agent uuid，**含 orchestrator 自己**。
+
+**派后（wake verify 必做）**：读 comment add 返回体的 `trigger_outcomes`——空数组/缺 target = mention 没生效要补 poke；`{target_id, status:"queued"}` = wake 成功。
+
+### 8.7 handoff 与异常熔断
+
+**handoff**：agent 做完不是回 orchestrator 再派下一个，而是用语义动作直接交接——`bin/mc handoff --issue-id <id> --next-agent <agent> --summary "…"`，自动做 assign + 带 mention 的 comment + emit `handoff_enqueued` trace 事件。summary 是一行结构化：`<verdict>: <结论> | mr=<url> | indcodes=<list> | deployment=<name>`。
+
+**异常熔断**：
+- **迭代熔断** —— 派 dev 时若同一 `mr_entry` 已迭代 ≥3 轮，直接 `exit 2` 返回 `dev_iteration_exhausted`。**不许换 uuid / 改 summary 重派绕过**，必须走 `escalate_human`（缩范围重派 / 拆子 issue / 换 agent）。
+- **不许内联豁免 plan 硬约束** —— 收到 test 报 `dynamic_verification_forced_downgrade`，不能用一句 dispatch comment 说"用 py_compile 替代"糊弄过去。唯一合法路径是走 `plan_amendment_request` metadata 交回 plan agent 重新审批；amendment 循环 >2 轮 → `escalate_human`。
+- **终态收尾** —— 所有 iteration 全 merged 后派 `finalize` 跑硬门 + AC 主判。**只有 finalize 有权写 `status=done`。**
+
+---
+
+## 九、收口：finalize 七硬门 + AC 主判
+
+`verdict.py` 判**单轮派单**（消费 trace 事件），`finalize.py` 判**整体验收**（消费 `mr_entries` + comment + description）。单轮 vs 整体的上下层关系。
+
+分两层，顺序严格：**Layer 1 硬门**（纯机械）任一 FAIL → 直接 reject，**不问 LLM**（省 token + 避免 LLM 在客观事实上翻车）；全 PASS 才轮到 **Layer 2 AC 主判**（LLM 按 rubric 逐条判）。
+
+### 9.1 七道硬门
+
+| 门 | 核什么 | FAIL 条件 |
+| --- | --- | --- |
+| H1 `mr_status` | 每个 `mr_entry` 的 MR 合法且已合入 | url 不匹配 / `merge_commit_sha` 为空 |
+| H2 `review_verdict` | 每个 entry 的 `review_verdict ∈ APPROVED*` | 出现显式负面 verdict |
+| H3 `metadata_complete` | 按 `task_type` 查必填字段 | development 缺 `task_type`/`mr_url`/`impl_plan` 任一 |
+| H4 `no_open_blocked` | 每 entry 最新阶段 verdict 非 fail/blocked | dev/test/review 任一 verdict 不在 OK 集 |
+| H5 `loop_iteration` | `dev_iteration_count ≤ 3` | 超过 3 轮（呼应 G5 熔断） |
+| H6 `kb_writeback_complete` | KB 回写待办已完成 | pre_dev/parallel 项的 `actual_path` 未填 |
+| H7 `terminal_intent_consistency` | **反洗单** | 声称"无代码交付"却已有已合入 MR |
+
+关键设计点：
+- **H1 是唯一硬事实，绝不放宽** —— 无论什么模式，有没有真 merge 零妥协。
+- **H2 的核心：缺证据 ≠ 反证据** —— `review_verdict is None`（从未走过 review，人工直接 merge）可接受；但显式负面 verdict 在任何模式下都 FAIL。放行的标 `relaxed=True` + `verification_level=merge_only`，留审计痕。
+- **`task_type` 决定跳过哪些门** —— analysis/operation 在 H1/H2/H4 直接 skipped（它们本来就没 MR），只有 development 全门严格。
+- **H7 堵最后一个绕过口** —— 防"有代码合入却假装无代码交付"从 `contract_terminal_intent=cancelled` 通道溜走、完全跳过 review 和 AC 主判。打回 orchestrator 而非 dev（这是"走错通道"的编排问题）。
+- **短路机制**：跑完所有门才汇总（不是遇 FAIL 即停），但只报 `first_fail`——一次把所有硬门结果算出来留档，对外只用第一个 fail 决定打回路径。
+
+### 9.2 诚实机制：模式 + 证据强度
+
+finalize 不仅判过/不过，还**如实声明这次验收有多硬**：
+
+| 模式 | 判据 |
+| --- | --- |
+| `strict` | 有非空 `iteration_plan`（走过 plan） |
+| `legacy_reconcile` | 无 `iteration_plan`（直派单形态） |
+
+| 证据强度 | 判据 |
+| --- | --- |
+| `full` | review APPROVED + test pass（strict 恒为 full） |
+| `merge_only` | MR 确已合入，但无 review verdict |
+| `description_only` | 连 `ac_checklist` 都没有 |
+
+**放宽不能藏起来——声明成模式 + 把 `verification_level` 写进输出，才能让"这次验收有多硬"可审计。伪填 `full` 等于销毁审计线索。**
+
+### 9.3 AC 主判（Layer 2）
+
+对 `ac_checklist` 每条输出：
+
+```
+ac_id: <id>
+verdict: pass | reject | unclear
+reason: <一句话>
+evidence_ref: <指向 mr_entries[i] / metadata field / comment id>
+```
+
+三档准则：
+- **pass** —— 三条全满足：对应 iteration 的 verifier verdict=pass；`mr_entry` 有具体 evidence；`contract_dev_ac_satisfaction[i].satisfied_after_merge=true`
+- **reject** —— 任一命中：阶段 verdict=fail / `satisfied_after_merge=false` / review 列了相关 `must_fix` 未处理 / 有 comment 写"本 AC 未验证"
+- **unclear** —— 证据不足判任一侧
+
+**最关键的一条：`unclear = reject`。** 打回补证据，不放行不确定项。宁可错杀打回，不可放过存疑——finalize 是写 done 前的最后一道闸。
+
+**legacy 模式下不许空转**：`ac_checklist` 为空时不能因为"没 AC 可判"就轻松放行。须从 description + comments 自行推导可核查项，`evidence_ref` 必须指向真实 comment id 或 `mr_entry`，**禁止写"见上文"**。实在推不出 → 走 `description_only`，仍可 pass，但 report 第一句必须声明"没有 AC 清单、放宽了哪些门、用了什么替代证据"。
+
+### 9.4 打回路由（`HARD_GATE_TO_BOUNCE`）
+
+| 门 FAIL | reject_reason | bounce_to | 为什么 |
+| --- | --- | --- | --- |
+| `mr_status` | `mr_not_merged` | orchestrator | MR 没合入是编排层的事 |
+| `review_verdict` | `review_not_approved` | review | 回去重审 |
+| `metadata_complete` | `metadata_missing` | dev | dev 补字段 |
+| `no_open_blocked` | `mr_violation` | dev | dev 修 |
+| `loop_iteration` | `loop_exhausted` | orchestrator | 熔断，编排层决策 |
+| `terminal_intent` | `other` | orchestrator | 走错通道是编排问题 |
+
+AC 主判的 reject 按 AC 类别映射（数据覆盖→test / 代码合规→review / 拆分不清→plan / 代码 bug→dev），LLM 可 override 但必须在 report 里写 override reason。
+
+---
+
+## 十、二审：ocr 确定性门（不是 agent）
+
+**结论：就"独立性"这个理由而言，不需要新 agent。**
+
+ocr 本身就是一个独立上下文的进程——它读 git diff、起自己的 sub-agent、isolated context，天然看不到 dev 的对话也看不到一审查的推理。**独立性要的是"新上下文"，不是"新座位"。** PAS-848 的教训（能看见自己先前推理的 reviewer 不会推翻自己）对 ocr 不成立：它的判断来源是 diff，不是任何 agent 的回放推理。
+
+**但要分清：ocr 覆盖的是"缺陷"，不是"验收"。**
+
+| 第二道审要做的事 | ocr | 说明 |
+| --- | --- | --- |
+| **缺陷审**：这段 diff 代码对不对/安不安全/有没有 bug | ✅ 强项 | 高 precision、行级定位、独立上下文 |
+| **验收审**：有没有满足 AC、一审查 findings 改了没、approve 还是打回 | ✗ 做不了 | 不知道 AC、不读 findings、不做编排决策；**故意低 recall**，天生不是"覆盖度"的判官 |
+
+低 recall 是 deliberate trade-off：ocr 会漏报是为了少误报。所以"功能做漏了 / 漏做了 AC 某一条"这类问题，ocr 结构上就不负责抓。
+
+**推荐架构：ocr 当确定性门，不当 agent。**
+
+```
+Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃两个 verdict
+```
+
+1. **独立缺陷审 = 一个确定性步骤（gate/wrapper）跑 ocr**，不是 agent：
+   ```
+   ocr review --from <base> --to <pr-branch> --format json --output result.json
+     → 解析 findings，按 severity 阈值映射成 verdict
+     → emit 第二个 review_verdict trace 事件（来源独立）
+     → 有高严重 finding → 打回 dev，否则放行 finalize
+   ```
+   没有外层 LLM。让一个 LLM agent 去调一个本身就是 agent 的工具是两层 LLM，外层只是转发就是纯冗余。
+2. **验收审（AC 覆盖）保留为 gate**，不是 agent。
+3. **一审查 verdict #1** = 现有 `review` agent（判 AC + 缺陷，带 issue 上下文）；**verdict #2** = ocr 门。finalize H2 要求两个 `review_verdict` 都 approved——两个来源天然独立，PAS-848 不复发。
+
+**三个 ocr 专属的坑**：
+1. **一定用 default 模式，别用 delegation 模式**。delegation 模式是"宿主 agent 用自己的 LLM 跑审查"，会让审查回到 agent 自己的上下文里，独立性当场丧失。
+2. **低 recall 决定了 ocr 不能独自当关**，必须配 AC 覆盖门兜底。
+3. **severity → verdict 的阈值和打回目标要显式定义**，并进 trace 留痕。
+
+**什么时候才值得建新 agent**：只有一种——想要一个自然语言的"整体验收官"（读 `{diff + AC + 一审查 findings}`，在隔离上下文里推理"整体满足需求意图了吗"），且希望它占一个独立编排座位。即便如此，ctx 只给 `{diff, AC, 一审查 findings}`，绝不给 `agents.dev.*` 和 dev 的 trace。对大多数场景这层可折进 finalize——它本来就有 issue 上下文、是 merge 垄断者、有 bounce 路由。
+
+---
+
+## 十一、comment 治理：重结论、轻过程
+
+不靠一句"请简洁点"，而是**载体分流**：过程进 trace/metadata/MR，结论进 comment。
+
+### 11.1 TL;DR 优先的结构化模板
+
+```markdown
+## TL;DR
+<verdict>: <一句话结论，含关键数值/状态/产物路径>
+
+## 结论
+<1-2 句话展开，orchestrator Gate 判定用>
+
+## 关键证据
+<表格，最多 5 行 + 汇总统计，不贴 raw 全量数据>
+
+## 过程摘要
+<编号列表，可略读>
+
+## 变更
+<文件列表 + MR 链接>
+```
+
+三条硬格式要求：**第一个词必须是 verdict**（pass/fail/APPROVED/MUST_FIX…）；冒号后一句话，含关键参数；**TL;DR 不超过 100 字**。关键证据"最多 5 行 + 汇总统计，不贴 raw 全量数据"——直接禁止"把一屏日志糊进 comment"。
+
+**顺序本身就是治理手段**：结论在最前，过程被挤到倒数第二段并明确标注"可略读"。
+
+### 11.2 四个机制叠加
+
+| 机制 | 做什么 |
+| --- | --- |
+| **结构化模板** | TL;DR 强制首段，verdict 开头，证据限量 |
+| **过程分流到 trace** | verdict 由 `gates/verdict.py` 从 trace 推导，**comment 不承担举证职责**——从源头消除 agent 在 comment 里长篇自证清白的动机 |
+| **handoff 一行** | `<verdict>: <结论> | mr=<url> | indcodes=<list> | deployment=<name>`，管道符 key=value，下游起手即可，不必回溯过程 |
+| **compact 扫描倒逼** | 下游 agent 用 `--roots-only --summary --compact` 只扫首段；**结论埋在第三段就扫不到，等于没写** |
+
+配套降噪：**运维事件只落本地 log，不发通知**（reconcile 错误、stuck-scan 触发写 `reconcile_errors.log` 而非 comment）。
+
+### 11.3 载体分流总表
+
+| 信息类型 | 载体 | 为什么 |
+| --- | --- | --- |
+| 结论 / verdict | comment 的 TL;DR（≤100 字） | 人和 orchestrator 判定用 |
+| 关键证据 | comment 表格（≤5 行，禁 raw） | 支撑结论，但限量 |
+| 中间过程 / 事实 | `execution_trace.jsonl` | 机器判 verdict 用 |
+| 阶段产出 | `issue metadata`（`contract_*`） | 契约门校验 + 下游消费 |
+| agent 间交接 | handoff summary 一行 | 下游起手用 |
+| 运维事件 | 本地 log 文件 | 排障用，不骚扰人 |
+
+> **长度门的注意**：硬字节上限要小心"一刀切断"。review 列 8 条 findings 是合法长结论，会被 1200 B 砍掉。建议**按角色分档**（review 高于 test），或"字节软上限 + 结构必填"，别让结论因为字数被迫阉割。
+
+---
+
+## 十二、Agent 团队设计
+
+### 12.1 现状与目标 roster
+
+| | 角色 | 数 |
+| --- | --- | --- |
+| **已实现** | orchestrator(leader) → dev → test → review，dev-debug(on failure) | 5 |
+| **目标** | orchestrator(兼 intake) → **plan** → dev → test → review(verdict #1) → **ocr 门**(verdict #2) → **finalize** [+ backfill] | 7 + 门 |
+
+对照 passn 的 8 角色（orchestrator / plan / dev / debug / test / review / backfill / finalize），我们缺的是 **plan** 和 **backfill**，外加一个 helper 性质的角色。
+
+### 12.2 逐个角色判断
+
+**`finalize` ✅ 必须有。** `g18_finalize_monopoly`（唯一能 merge / 写 done）+ H2 要两个 verdict，这套对的，保留。
+
+**`plan` ✅ 最该补，优先级最高。** 我们现在从 orchestrator 直接到 dev，中间没有"把需求拆成可执行迭代 + 判可行性"的相。对量化平台这是硬伤：
+
+- 一个指标开发常跨 orion 主仓 + 多 submodule 联动，能不能单轮做完、要不要拆、拆成几个 MR、谁依赖谁——这正是 plan agent 算 `delivery_mode` 在干的事。
+- 这个判断**不该压给 orchestrator**（它该管调度不该管方案），也**不该压给 dev**（它边写边发现要拆，成本最高）。
+- plan 还承载 **KB-first 的起点**：量化指标的公式/口径在 KB，plan 阶段先 pin `kb_snapshot`、列 `knowledge_audit` + `kb_writeback_todo`，dev 才有干净的知识基线。
+- 它产 `delivery_mode` + 迭代计划 + AC + KB 快照，**正好是 dev 的 `inputs_required`**——契约化编排（Q6）的天然咬合点。
+
+**`intake` ⚠️ 不单设 agent，折进 orchestrator。** 需求受理/分诊（解析意图、定 `task_type`、定优先级、决定派给谁）该做，但不配占独立座位：它本质是调度决策，就是 orchestrator 本职；单独拆会多一次 handoff、多一个 mention 唤醒、多一层 token，却没带来独立上下文的价值。**它真正值得机械化的部分是一个契约门**——`task_type` 是否明确、AC 是否可量化、描述是否 >50 字有实质内容。做成 orchestrator 的 pre-flight gate，比做成 agent 强。
+
+**`helper` ⚠️ 不设。** 对"每个角色单一职责 + 契约化交接"的设计，职责模糊的 helper 是反模式：违反 `_prefix.worker.md` 的 one-task 原则；契约化编排最怕"万能 agent"（inputs/produces 没法声明，G11/G12 的 wiring 检查也挂不住）。碎活归到最相关的专职角色，或做成 skill/工具被调用。**唯一例外**：若指环境自愈/诊断（env_heal 那类），那是 skill 不是 agent。
+
+**`backfill` ? 取决于平台做不做生产数据回刷。** 量化平台回刷历史清算数据是高危、不可逆、要人工 approve。有这类操作就该有专职角色（且必须配高危审批门）；只做指标代码开发可先记路线图。
+
+**`debug / dev-debug` ✅ 够用。** on-failure 挂着就行。若平台有"纯排查、不出代码"的任务（走 `cancelled` 不走 `done`），再考虑升格独立 `debug`。
+
+### 12.3 目标 roster
+
+```
+orchestrator (leader，兼 intake + 需求完整性门)
+  → plan          ← 新增，最高优先级（delivery_mode + AC + KB 快照）
+  → dev           (dev-debug on failure)
+  → test
+  → review        verdict #1
+  → [ocr 门]      verdict #2（不单设 second-review agent）
+  → finalize      （唯一 merge / 写 done）
+  [+ backfill]    仅当平台做生产数据回刷
+```
+
+---
+
+## 十三、调度实现：无状态对账 CLI + 降智判据
+
+### 13.1 调度层长什么样
+
+passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，是 orchestrator 每次被唤醒后手动跑的一个**无状态 CLI**——把 prompt 附录里几十行内嵌 bash 的"每次醒来必做的事"抽成可测的 Python 子命令。orchestrator 的 LLM 只负责"按既定顺序调这几个子命令"，**调度决策全在代码里**。
+
+核心设计原则：Python 只读数据 + 执行动作，**不做 LLM 判定**；失败降级落 log 不抛异常；`--dry-run` 只打印。
+
+**调度不是"主循环"，而是五个独立的"扫描-判定-动作"子命令。** 没有 `while` 去 schedule。模型是**事件驱动 + 每次唤醒重新对账（reconcile）**：每次醒来把子命令跑一遍，每个子命令自己扫当前状态、算出"现在该干什么"、做掉、退出。状态持久化在 issue metadata，不在进程内存——所以它能无状态、能幂等、能随时重启。
+
+| 子命令 | 干什么 |
+| --- | --- |
+| `reconcile-mr-merged` | **调度主力**。拉 in_review 单 → 过滤"有 mr_url 但 merge_commit_sha 空"（这过滤条件本身就是幂等门）→ 只认 `state="merged"` → sha 另走 GitLab API 取 → 回写 + upsert `mr_entry` + 派 finalize |
+| `maybe-dispatch-next-dev` | 按依赖拓扑派下一个 dev（`compute_next_iteration`） |
+| `maybe-dispatch-finalize` | 全齐就收尾，三轨判定（`all_iterations_merged` / `legacy_mr_merged` / `terminal_intent`） |
+| `stuck-scan` | 扫 `in_progress` 里 >30 分钟没动的单，补一条带 long-form mention 的 poke 唤醒 |
+| `finalize-stale-scan` | 扫 `finalize_dispatch_attempts >= 3` 的单，告警人工——把静默变可见 |
+
+### 13.2 三个工程硬点（这才是和"LLM 调度"的本质区别）
+
+1. **幂等靠 metadata 过滤 + 独立闩。** `merge_commit_sha` 空/非空是主过滤；额外记"针对哪个 sha 派过"，防"写 sha 成功、派单失败后 human 清 sha 重跑"的重复派单。
+2. **拒绝静默失败，至少四处。** 查询失败 rc≠0 要报错不能当"0 候选"（B3 事故就死在这）；PR 说 merged 但取不到 sha 要留 comment + log；派单失败要累加 attempts；attempts 超阈值要告警人工。
+3. **多 workspace agent 解析收敛。** agent 名要先和 squad roster 求交，否则同名后缀会把别人 squad 的 agent 拉进来（PAS-1289）。指派优先精确 uuid 而非 fuzzy 名字匹配。
+
+### 13.3 三个可直接抄的结构
+
+- **调度 = 无状态对账 CLI，不是 LLM 推理。** `bin/orch-reconcile` 只要实现 `compute_next_iteration` 这种纯函数：读 contract/entries → 算 next-action → 幂等派单 → 返回 None 表示静默等。
+- **纯计算函数和 subprocess 彻底分离。** 这是它敢声称"可测"的根基——我们的 harness 已有 `trace_writer` 的四校验思路，把调度判定也这么拆。
+- **每个"自动化动作"都要配一个"反静默兜底扫描"。** 降智/自动化引入的新失效模式必须有对应的可观测兜底，否则只是把静默从一个位面挪到另一个位面。
+
+### 13.4 orchestrator 能不能换 9B 小模型
+
+**结论：现在不行；先把调度确定性化，之后可以甚至推荐。**
+
+风险不在它干的活复杂，而在它处在一个**错误会放大、且 gate 体系恰好管不到**的位置：
+
+1. **它的输出是"决策"，而我们的门管的是"产物"。** G1–G20 + finalize 盯的都是 dev/test/review 的交付物（diff、`test_run`、`review_verdict`、PR status）。orchestrator 的产出是派给谁、为什么派、要不要推进、谁卡住要不要 poke——几乎没有门在校验。**模型质量和 gate 覆盖率要匹配：gate 覆盖最薄的角色，最吃模型质量。**
+2. **它是 leader，错误会扇出。** 派错 agent、漏发 mention、把该拆的单当单轮派下去——不是局部的，是整条链的起点。9B 在"多步调度 + 状态跟踪"的典型失败模式正是：mention 漏发（我们 harness 里 mention 是唯一唤醒机制，漏发 = 链路静默停摆）、多 mention 并发、reconcile 推进算错。
+3. **它要读的上下文最杂。** dev 看 `{需求 + 代码}`，focus 窄；orchestrator 要读 issue 全局 + 各 agent verdict + ctx + 谁在跑谁卡住。我们给它的 prompt 薄（`[core]` 一层），恰恰意味着它靠推理能力补这些——对小模型更不利。
+
+**判据：**
+
+| orchestrator 的调度逻辑在哪 | 9B 能不能用 |
+| --- | --- |
+| 在模型的推理里（现在的设计） | ✗ 不行，错误无门兜底、会扇出 |
+| 在确定性代码里（reconcile / next-action 做成 gate/CLI，模型只执行） | ✓ 可以，甚至推荐（省钱） |
+
+**顺序别反——先确定性化，再降智：**
+
+1. 别现在直接换。
+2. 先把调度逻辑确定性化：做 `bin/orch-reconcile`（算 next-action + 幂等 + stuck 检测），orchestrator 只消费它的输出。**这件事无论换不换模型都该做**——它就是 §十二①的头号鲁棒性缺口。
+3. 做完第 2 步再换 9B，并加一道 **mention 正确性门**：校验每条派单 comment 有且只有一个 long-form mention 且 target 在 `hand_off_to` 里。有了这道门，9B 的 fan-out 风险就被摁住。
+4. **真要省钱，优先换的不是 orchestrator。** 它调用频次高但单次输出短；真正烧钱的是 dev/review 的长上下文。且实测省钱大头是 ctx 替代 comment 回放，不是换小模型。换错模型省的那点，可能还不够赔 9B 调度出错重跑的成本。
+
+**一句话：orchestrator 能不能用 9B，取决于"调度逻辑在模型脑子里还是在代码里"。现在在脑子里 → 别换；先确定性化 + 加 mention 正确性门，让 orchestrator 退化成"照着执行"，那时候 9B 不但能用，还是对的省钱方向。**
+
+---
+
+## 十四、Harness v3 计划
+
+已落地：① 装配边界锁死（`verify.sh` 静态 grep + `sync-agents.py` 契约注释，变异测试验过）；② README 中文化与规范成文。
+
+### 待落地（按优先级）
+
+**① 运行期鲁棒性层：调度确定性化 + reconcile / stuck-scan / 幂等**（头号缺口）
+我们现在的编排是 `Dev→Test→Review→finalize` 链条 + `gh pr merge` 塞在 finalize 里，靠"每一步都正常交接"。但 run 会静默卡死、mention 没发出去、中途 agent 死掉。
+→ 做 `bin/orch-reconcile`（无状态对账 CLI，见 §十三）：`reconcile-mr-merged` 幂等检测"已合 MR / 已完成前置"并推进；`maybe-dispatch-next-dev` 按依赖拓扑派下一个；`stuck-scan` 对超时无进展的 run 用带 long-form mention 的 poke 重新唤醒；`finalize-stale-scan` 把派单失败变可见。把 `gh pr merge` 从 agent 手里的"顺手 merge"改成"检测到人工合入 sha → 派 finalize"的客观触发。**这一步做完，才谈得上给 orchestrator 降智。**
+
+**② `plan` agent（角色缺口里最该补的一个）**
+插在 orchestrator 和 dev 之间。产 `delivery_mode`（`complete_single_turn` / `split_by_project` / `split_by_ac` / `split_by_layer`）+ 迭代计划 + AC 清单 + KB 快照，喂给 dev 的 `inputs_required`。承载 KB-first 起点：pin `kb_snapshot`、列 `knowledge_audit` + `kb_writeback_todo`。`plan_feasibility` 门校验：mode 非四枚举值 FAIL、选了 `single_turn` 但 total > 90min FAIL、`final_delivery_mode ≠ recommended_mode` 且无 override_reason FAIL。
+
+**③ ctx 的成本 + 体积封顶**（Q3 的延伸）
+`bin/ctx` 保存了判断（好），但没有 (i) 机械推导事实层、(ii) 三层体积硬上限、(iii) 替代 comment-history 读取的降本角色。
+→ 直接搬三层模型：`structured` 机械 / `summary` 定长 / `recent` 滚动截断。**真正的成本杠杆在这里，不在 prompt 字节。**
+
+**④ 门失败的打回路由（`HARD_GATE_TO_BOUNCE`）**
+15 个门 + finalize 都有 `GATE_STOPS`，但没看到"stop 之后回哪"的映射。→ 给每个门声明 `bounce_target`，否则失败只会停在原地等人。
+
+**⑤ 给人类的逃生舱（escape hatch）**
+机械化程度越高，越需要"记录在案的人工 override"。我们只有 comment 层的 `--force`。→ 加 issue 级的 gate bypass 标记（写进 metadata + trace），finalize 能看到是谁、为什么绕的。否则某个门误判时整条 issue 会死锁。
+
+**⑥ 领域安全：高危生产操作的人工审批**
+量化交易平台的 harness 必须有生产写操作的审批门。→ 加一类"高危操作需 metadata 里有人工 approve 记录才放行"的门（backfill 回刷必须人工 approve、生产 DDL 必须 `archery_approvals` 留痕）。G10 挡住了 PR 指向 main，但写生产数据 / merge 到生产分支 / 触发重算这类不可逆外部副作用没有门。
+
+**⑦ finalize 补齐**
+H6 `kb_writeback_complete`、H7 `terminal_intent_consistency`（反洗单）；两种模式 + 三级 `verification_level`（**伪填 `full` 等于销毁审计线索**）；AC 主判 `unclear = reject`；`HARD_GATE_TO_BOUNCE` 表。
+
+**⑧ 二审落成确定性门**（见第十节）
+`gate/gNN_thirdparty_review.py` 包 ocr，作为 finalize 的第 8 道硬门；配 `HARD_GATE_TO_BOUNCE` 打回 dev；severity→verdict 阈值显式定义并进 trace。**不建 second-review agent。** 三个坑：用 ocr default 模式（delegation 模式会让审查回到 agent 自己上下文，独立性丧失）；低 recall 决定了它不能独自当关，必须配 AC 覆盖门兜底。
+
+**⑨ comment TL;DR 模板 + 载体分流**（见第十一节）
+长度门**按角色分档**（review 高于 test，别一刀切断合法长结论）；`_prefix.core.md` 的"paste its output"改成"证据进 log/trace，comment 只写结论"。
+
+**⑩ orchestrator 降智（仅在 ① 之后）**
+调度确定性化后，orchestrator 退化成"读算好的 next-action，照着发一条 mention"，此时可换 9B 并加一道 mention 正确性门。**顺序别反：先确定性化，再降智。**
+
+**⑪ 契约语义加富**
+现有 `contract.yaml`（`inputs_required` / `produces_required` / `hand_off_to`）是基础版。可加：`cross_field_constraints`（跨字段硬约束，防"description 说严格实际零校验"）、`any_of` OR 语义、nested schema 子校验、`blocked_reason` 绑定结构化 `human_options`。
+
+**⑫ `backfill` 角色 + KB-first**（later phase）
+仅当平台做生产数据回刷时加 `backfill` 角色（必配高危审批门）。KB-first：改代码前 `kb lock`、`knowledge_audit`、`kb_writeback_todo`。对量化指标开发是刚需，记路线图。
+
+### 明确不适用
+
+**per-run venv** —— Cowork 的 run 不跑 Python、不建 per-run venv。隔离是 `git worktree` + env-root 复用 + GC + 并发上限（`MULTICA_DAEMON_MAX_CONCURRENT_TASKS`，1–50）。Python 依赖是每 profile 共享一份（显式禁用 user site-packages 防冲突）。真内存风险是长命 Go daemon 的堆（`GOMEMLIMIT` + `memstats` 采样），不是 run 的 venv。**NOT APPLICABLE。**
+
+---
+
+## 十五、开放问题与决策
+
+五个设计决策的裁决。**已定的就照做，改哪个说哪个。**
+
+| # | 问题 | 决策 | 理由 |
+| --- | --- | --- | --- |
+| Q1 | multica 调用封到哪层 | **全封**，所有动作落 `bin/mc` 封闭子命令，含 `squad activity` | 口径"agent 只认 `bin/`"，一个例外都没有。passn 走的是声明式权限，出过 B3 事故（agent 手写无 mention 评论导致链路静默停摆）；机械 deny 不给自觉留空间 |
+| Q2 | 二审独立性从哪来 | **不建 agent**。ocr 做独立缺陷门 + AC 覆盖门，一审查 agent 出 verdict #1，finalize H2 吃两个 verdict | 见第十节。独立性是上下文的属性，ocr 自带新上下文 |
+| Q3 | ctx 谁维护 | **混合**：`structured` 机械推导（零 LLM）+ `summary/判断` agent 写 + gate 强制覆盖 + 三层体积封顶 | 纯 (b) 让 agent 填 trace 已知的事实是浪费且不一致；且完全没碰成本维度 |
+| Q4 | `gate/contract.py` 从哪读"输入齐了没" | **ctx + trace 双源** | 事实进 trace、判断进 ctx，合起来才是"上游交付了什么"。(b) 漏判断型输入，(c) 回到散文 |
+| Q5 | "重结论轻过程"压在哪 | **载体分流**：TL;DR 模板 + 长度门（按角色分档）+ 分角色模板 + 证据外移 | 根因是 `_prefix.core.md` 的"paste its output"与"结论优先"自相矛盾。只加长度门是把无处可去的证据掐掉 |
+
+**Q1 的唯一风险点**：命令位 matcher 要能扛住 `FOO=bar multica …`、`$(multica …)`、管道、`;`/`&&` 复合命令，并区分 `multica issue status`（deny）与 `grep multica README.md`（allow）。**建议把 matcher 单独做成带 fixture 的测试项**，否则它会是整个锁定的单点薄弱处。
+
+---
+
+## 十六、待办（更远）
+
+1. `gates/checklist.py` 从 trace 自动核验 checklist（G4 完整形态）
+2. `harness_audit.py` 自审 + 知识飞轮
+3. 研究/数据/运维/风控 squad（复用 `_prefix` 加档 + `contract.yaml`）
+4. `ad-*` skill 绑定
+5. 云端 Orbit Pod
