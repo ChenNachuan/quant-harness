@@ -376,6 +376,41 @@ faster in Chinese. The cost lands exactly where it buys something.
 decided by what the comment *is*, not by what the agent meant. A `blocked` or
 `escalated` comment with no Chinese in it is refused.
 
+## Results, not process
+
+A comment is for a peer. Command output is **evidence**, and evidence belongs
+in `task/*.log` and the trace event's `log_path` — the comment is the
+conclusion. An agent that pastes its terminal into a comment is not being
+thorough; it is making the next reader do the reading it should have done.
+
+The root cause was a contradiction in `_prefix.core.md`: *"Name the command and
+paste its output"*. That one line trained every agent to dump its screen. It
+now says the opposite, and `bin/post-comment` backs it up.
+
+**Per-role byte caps**, because the legitimate shape of a conclusion is not
+the same for every role:
+
+| Role | Cap | Why |
+|---|---|---|
+| `test` | 600 B | all-green is one sentence; a case table of things that worked is noise |
+| `review` | 2000 B | eight findings is a legitimate long conclusion and must not be cut |
+| `orchestrator` | 800 B | who and why; not a restatement of the plan |
+| `plan` / `dev` / `dev-debug` | 1200 B | what changed, the verifying command, its exit code |
+
+A single global cap would truncate the reviewer and let the test run ramble.
+
+**A body over 400 bytes must lead with its conclusion** — a `## TL;DR` line or
+a first word that is a verdict. This is what `--roots-only --summary --compact`
+scans, so a conclusion in paragraph three is a conclusion nobody reads. Below
+400 bytes nobody has room to hide anything.
+
+`--note` is exempt from both: a record is not addressed to anyone. `--force`
+overrides, and the override is **recorded** as a `comment_gate_override`
+writeback — a silent override is how a gate becomes decoration.
+
+**对应文件.** `bin/post-comment` (gate 1c) · `prompts/_prefix.core.md` ·
+`agents/*/instructions.md` (each role's output shape).
+
 Three things that are measured to hurt, and are therefore forbidden:
 
 - Telling the model to think in Chinese. Constrain the **output** language if

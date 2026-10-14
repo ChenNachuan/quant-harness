@@ -826,6 +826,71 @@ else
 fi
 rm -rf "$NOCLI_DIR"
 
+# Results, not process. The caps are per role because the legitimate shape of
+# a conclusion is not the same for every role: eight findings from a reviewer
+# is a long conclusion, an all-green test run is one sentence.
+echo "comment length gate"
+python3 -I -c 'print("## TL;DR"); print("pass: all green"); print("x" * 900)' > "$GT/long-test.md"
+if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role test --dry-run >/dev/null 2>&1; then
+  bad "post-comment let a 900B test report through a 600B cap"
+else
+  ok "post-comment refuses a test report over the test cap"
+fi
+
+# the same body is legitimate from a reviewer
+if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role review --dry-run >/dev/null 2>&1; then
+  ok "post-comment lets a long review through the review cap"
+else
+  bad "post-comment cut a review at the test cap — one-size-fits-all truncates real conclusions"
+fi
+
+# --force overrides and says so
+if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role test --force --dry-run >/dev/null 2>&1; then
+  ok "post-comment --force overrides the length cap"
+else
+  bad "post-comment --force did not override the length cap"
+fi
+
+# --note is a record, not a message; nobody has to read it quickly
+if "$PC" DEV-X --content-file "$GT/long-test.md" --agent probe --role test --note --dry-run >/dev/null 2>&1; then
+  ok "post-comment --note is exempt from the length cap"
+else
+  bad "post-comment capped a --note record"
+fi
+
+# a conclusion long enough to bury has to lead with it
+python3 -I - "$GT/buried.md" <<'PY'
+import sys
+body = ("We tried several approaches before landing on an answer. First we "
+        "looked at the parser and its token stream. Then we looked at the "
+        "schema and the validators attached to it. Then we looked at the "
+        "runner and the way it schedules work. Then we added logging and ran "
+        "the suite a few hundred times. Eventually it turned out to be a race "
+        "in the writer, and the fix was a lock around the replace call, which "
+        "we verified by running the suite a few hundred more times.")
+assert len(body) > 400, f"fixture must exceed the lead threshold, got {len(body)}"
+open(sys.argv[1], "w").write(body + "\n")
+PY
+if "$PC" DEV-X --content-file "$GT/buried.md" --agent probe --role dev --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a 400B+ body with its conclusion buried"
+else
+  ok "post-comment refuses a long body that does not lead with its conclusion"
+fi
+
+python3 -I -c 'print("## TL;DR"); print("fail: race in the writer"); print("detail " * 80)' > "$GT/leads.md"
+if "$PC" DEV-X --content-file "$GT/leads.md" --agent probe --role dev --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a long body that leads with a TL;DR"
+else
+  bad "post-comment refused a body that led with its conclusion"
+fi
+
+printf 'pass: all green\n' > "$GT/tiny.md"
+if "$PC" DEV-X --content-file "$GT/tiny.md" --agent probe --role test --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a one-sentence result"
+else
+  bad "post-comment refused the short form it asked for"
+fi
+
 # The trace is the only way to tell a hook that allowed from a hook that never
 # ran. Assert it records both verdicts.
 echo "hook trace"

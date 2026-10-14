@@ -172,6 +172,54 @@ sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
     ;;
 esac
 
+# ── gate 1c: results, not process ────────────────────────────────────────────
+# A comment is for a peer. Command output belongs in task/*.log and the trace
+# event's log_path. The caps are per role because the legitimate shape of a
+# conclusion is not the same for every role: eight findings from a reviewer is
+# a long conclusion, an all-green test run is one sentence. A single global
+# cap would cut the first and let the second ramble.
+#
+# --note is exempt: a record is not addressed to anyone and nobody has to
+# read it quickly.
+if [ "$NOTE" -eq 0 ]; then
+  # shellcheck disable=SC2086
+  case "${ROLE:-}" in
+    review|second-review) LIMIT=2000 ;;
+    test)                 LIMIT=600  ;;
+    orchestrator)         LIMIT=800  ;;
+    plan)                 LIMIT=1200 ;;
+    dev|dev-debug|"")     LIMIT=1200 ;;
+    *)                    LIMIT=1200 ;;
+  esac
+  SIZE=$(printf '%s' "$BODY" | wc -c | tr -d ' ')
+  if [ "$SIZE" -gt "$LIMIT" ]; then
+    if [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: body is ${SIZE}B over the ${ROLE:-dev} cap of ${LIMIT}B; --force overrides and the override is recorded" >&2
+    else
+      die "body is ${SIZE}B and the ${ROLE:-dev} cap is ${LIMIT}B. Command output belongs in task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
+    fi
+  fi
+
+  # A conclusion long enough to bury has to lead with it. Below this nobody
+  # has room to hide anything; above it the first line is all a reader gets
+  # from a --roots-only --summary scan, so it must carry the verdict.
+  LEAD_OK=0
+  case "${ROLE:-}" in
+    review|second-review) LEAD_OK=1 ;;   # findings-first is their shape
+  esac
+  if [ "$LEAD_OK" -eq 0 ] && [ "$SIZE" -gt 400 ]; then
+    FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
+    if printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*TL;DR' \
+       || printf '%s' "$FIRSTLINE" | grep -qiE '^(pass|fail|approved|needs_changes|blocked|escalated|done|verdict)'; then
+      :
+    elif [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: ${SIZE}B body without a leading conclusion; --force overrides and the override is recorded" >&2
+    else
+      die "body is ${SIZE}B but the first line is not a conclusion. Lead with \`## TL;DR\` or a verdict word (pass/fail/approved/…) — a conclusion buried in paragraph three is one nobody reads. Use --force if this is genuinely different."
+    fi
+  fi
+fi
+
 # ── gate 2: one delegation per comment ──────────────────────────────────────
 # Multica's pending-task dedup is thread-scoped (issue_id, agent_id,
 # comment_thread_id), so it does NOT stop two mentions in one comment from
@@ -299,7 +347,7 @@ if [ -f "$TW" ]; then
   if [ -n "$WB_VALUE" ]; then
     ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
     case "$ACTOR" in
-      orchestrator|dev|dev-debug|test|review) ;;
+      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
       *) ACTOR="human" ;;
     esac
     python3 -I "$TW" writeback \
@@ -307,6 +355,18 @@ if [ -f "$TW" ]; then
       --field "$WB_FIELD" --value "$WB_VALUE" \
       --issue-id "${ISSUE_KEY:-$ISSUE}" \
       >/dev/null 2>&1 || true
+
+    # A --force override of the length or structure gate is a decision, and
+    # decisions leave a record. Silent overrides are how a gate becomes
+    # decoration.
+    if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
+      python3 -I "$TW" writeback \
+        --workspace . --actor "$ACTOR" \
+        --field "comment_gate_override" \
+        --value "${ROLE:-dev}:${SIZE:-0}B" \
+        --issue-id "${ISSUE_KEY:-$ISSUE}" \
+        >/dev/null 2>&1 || true
+    fi
   fi
 fi
 

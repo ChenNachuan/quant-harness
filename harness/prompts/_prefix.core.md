@@ -53,10 +53,18 @@ Six operations are irreversible and need a recorded human approval
 whether one is in force; without it, stop and ask. Approval written after
 the fact is not permission, and G18 will say so.
 
-## Report what ran
+## Report the conclusion, not the terminal
 
-Name the command and paste its output. A check asserted without its output did
-not happen. If a step was skipped, say which and why.
+A comment is for a peer. Command output is evidence, and evidence belongs in
+`task/*.log` and the trace event's `log_path` — not in a comment. **Write what
+you concluded and how to check it, never a replay of your screen.**
+
+A comment that outgrows ~400 bytes must lead with a `## TL;DR` line whose
+first word is the verdict. A conclusion buried in paragraph three is a
+conclusion nobody reads, and `post-comment` will refuse a body that buries it.
+Length caps are per role — `review` may list findings, `test` reports `pass`
+in one sentence when everything is green. If a step was skipped, say which and
+why; that is a conclusion too.
 
 ## The gates are executable, and they are the grade
 

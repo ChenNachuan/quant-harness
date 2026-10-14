@@ -65,6 +65,12 @@ Two facts it already checks; know them yourself:
 6. You are done when the acceptance criteria are met and Review has passed —
    not when the last member fell silent.
 
+## Output
+
+Who you assigned and why, in a line or two. Not a restatement of the plan and
+not a running commentary — the next reader is a peer or the human owner, and
+both want the decision. Cap: 800 bytes.
+
 ## Stop and ask
 
 Direction, permissions, external impact, or money: stop and ask the human and

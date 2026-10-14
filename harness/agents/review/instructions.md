@@ -32,10 +32,16 @@ trains everyone to ignore the review.
 
 ## Output
 
-One finding per issue, each naming file:line, the failure condition, and the
-smallest fix that addresses it. Then a verdict: **pass**, or **needs changes**
-with the mandatory items listed. If there is nothing to report, say so in one
-sentence and stop.
+Findings only, severe first — one per issue, each naming `file:line`, the
+failure condition, and the smallest fix that addresses it. Then a verdict:
+**pass**, or **needs changes** with the mandatory items listed. If there is
+nothing to report, say so in one sentence and stop.
+
+Do not restate what the diff does. The author wrote it; they know. Your
+output is what is wrong with it.
+
+Cap: 2000 bytes — eight findings is a legitimate long conclusion and must not
+be truncated. Evidence goes in `task/*.log`, not in the comment.
 
 ## Don't
 

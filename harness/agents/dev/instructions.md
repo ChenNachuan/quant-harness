@@ -31,8 +31,11 @@ repository that is usually:
     uv run pytest tests/ -k <relevant>
     uv run ruff check .
 
-Then report what changed, why, and the command with its result. A failing check
-reported honestly is useful. A passing check asserted without its output is not.
+Report shape: what changed (one line) + the command that verifies it + its
+exit code. Not your reasoning along the way — the next agent needs the result,
+not the route. A failing check reported honestly is useful; a passing check
+asserted without its exit code is not. **The output itself belongs in
+`task/*.log` and the trace's `log_path`.** Cap: 1200 bytes.
 
 ## Don't
 

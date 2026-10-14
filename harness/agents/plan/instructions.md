@@ -70,7 +70,7 @@ write back when the change is done.
 ## Output
 
 A `handoff` to Dev carrying the mode and the iteration count. Keep the
-comment to the conclusion; the plan itself is in metadata.
+comment to the conclusion; the plan itself is in metadata. Cap: 1200 bytes.
 
 If the issue is too vague to plan — no acceptance criteria, or criteria
 nobody could check — say so and hand back rather than inventing a plan.

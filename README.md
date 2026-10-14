@@ -572,7 +572,7 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 | agent 间交接 | handoff summary 一行 | 下游起手用 |
 | 运维事件 | 本地 log 文件 | 排障用，不骚扰人 |
 
-> **长度门的注意**：硬字节上限要小心"一刀切断"。review 列 8 条 findings 是合法长结论，会被 1200 B 砍掉。建议**按角色分档**（review 高于 test），或"字节软上限 + 结构必填"，别让结论因为字数被迫阉割。
+> **长度门已落地（按角色分档 + 结构必填）**：`test` 600 B / `review` 2000 B / `orchestrator` 800 B / `plan`·`dev`·`dev-debug` 1200 B。review 列 8 条 findings 是合法长结论，不会被砍；test 全绿就一句话，不会被放长。**超过 400 B 必须以结论开头**（`## TL;DR` 或 verdict 首词）——`--roots-only --summary --compact` 只扫首段，结论埋在第三段等于没写。`--note` 两条都免（记录不是给人读的）；`--force` 可覆盖但会写 `comment_gate_override` 留痕。
 
 ### 11.4 语言：按载体分，不是双语
 
@@ -831,10 +831,20 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 
 **ocr 故意低 recall**（少误报换漏报），所以它是**缺陷审**不是**验收审**。"满足 AC 了吗"不是它的活，`ac_rollup` 才是；**干净的 ocr 不是覆盖度的证据**。
 
-### 待落地（按优先级）
+**⑨ ✅ comment TL;DR 模板 + 载体分流**（见第十一节）
+→ **已落地**。病因是 `_prefix.core.md` 里一句"Name the command and paste its output"——它训练每个 agent 把终端糊进 comment。现在反过来：**证据进 `task/*.log` 与 trace 的 `log_path`，comment 是给同伴看的结论。**
 
-**⑨ comment TL;DR 模板 + 载体分流**（见第十一节）
-长度门**按角色分档**（review 高于 test，别一刀切断合法长结论）；`_prefix.core.md` 的"paste its output"改成"证据进 log/trace，comment 只写结论"。**语言分流已落地**（§11.4）：`blocked`/`escalated` 强制中文、其余英文，按 `--action` 强制，不跟 issue 语言走。
+| 机制 | 落地形态 |
+| --- | --- |
+| 长度门**按角色分档** | `test` 600 / `review` 2000 / `orchestrator` 800 / `plan`·`dev`·`dev-debug` 1200 B。八条 findings 是合法长结论不砍；全绿一句话不放长 |
+| **结构必填** | 超 400 B 必须以结论开头（`## TL;DR` 或 verdict 首词） |
+| 分角色输出模板 | 六个 `instructions.md` 的 Output 节改成固定形状：test 全绿一句话 / review 只列 finding 不复述 diff / dev 给改了什么+验证命令+exit code / orchestrator 只写派给谁 |
+| `--force` 留痕 | 覆盖会写 `comment_gate_override` writeback——静默覆盖是门变装饰的方式 |
+| `--note` 免检 | 记录不是给人读的 |
+
+**语言分流已落地**（§11.4）：`blocked`/`escalated` 强制中文、其余英文，按 `--action` 强制，不跟 issue 语言走。
+
+### 待落地（按优先级）
 
 **⑩ orchestrator 降智（仅在 ① 之后）**
 调度确定性化后，orchestrator 退化成"读算好的 next-action，照着发一条 mention"，此时可换 9B 并加一道 mention 正确性门。**顺序别反：先确定性化，再降智。**

@@ -28,6 +28,13 @@ context; the diff and the tests are the evidence.
 
 ## Output
 
-Verdict first: **pass** or **fail**. Then the cases, each with its result and
-evidence. Then any defect, with the exact condition that triggers it and the
-component it lands in.
+Verdict first: **pass** or **fail**.
+
+- **pass** — one sentence. Not a case table. "All 41 pass" is the whole
+  report; nobody needs the names of the tests that worked.
+- **fail** — the failing cases only, one line each: number, name, one-line
+  reason. Then any defect, with the exact condition that triggers it and the
+  component it lands in.
+
+Cap: 600 bytes. Command output goes in `task/*.log` and the trace's
+`log_path`, never in the comment.
