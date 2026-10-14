@@ -1,0 +1,28 @@
+name: review
+
+inputs_required:
+  - key: pr_url
+    kind: metadata
+    from: dev
+
+produces_required:
+  - key: review_verdict
+    kind: trace_event
+
+hand_off_to:
+  - dev
+  - dev-debug
+  - finalize
+
+# A finding is a reason to bounce; an absence of findings is not a reason to
+# be vague. The verdict has to name what it is.
+cross_field_constraints:
+  - name: needs-changes-has-a-count
+    when:
+      key: review_verdict.verdict
+      kind: trace_field
+      equals: needs_changes
+    then:
+      key: review_verdict.must_fix_count
+      kind: trace_field
+      min: 1

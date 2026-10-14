@@ -207,6 +207,7 @@ for f in \
   "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
   "$WS/schemas/issue-context.schema.json" \
+  "$WS/agents/dev/contract.yaml" \
   "$WS/quant-context.env"
 do
   [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
@@ -1068,7 +1069,7 @@ rm -f /tmp/quant-gate-selftest.$$
 # the real prompts: this is the check that the gate index in
 # prompts/_prefix.core.md is actually wired, and that the prompts stayed small
 # enough to be read.
-for g in g11_no_orphan_gates g12_gates_wired g21_prompt_budget; do
+for g in g11_no_orphan_gates g12_gates_wired g21_prompt_budget g22_contract_wired; do
   if python3 -I -B "harness/gate/${g}.py" --workspace harness >/dev/null 2>&1; then
     ok "$g passes on the real tree"
   else
@@ -1108,6 +1109,58 @@ if [ "$DP" = "ok" ]; then
 else
   bad "dispatch gate: $DP"
 fi
+
+# Contracts: the squad's edges, checked. A missing input stops the work —
+# starting without one is how a run burns its budget re-deriving something
+# upstream already had.
+echo "contracts"
+CT="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash harness/bin/ctx init DEV-1 --id x --title "t" --agent orchestrator >/dev/null 2>&1
+
+if python3 -I harness/gate/contract.py --agent dev --phase pre \
+     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
+  bad "contract pre passed with no acceptance criteria on record"
+else
+  ok "contract pre refuses to start without its input"
+fi
+
+bash harness/bin/ctx set DEV-1 --key acceptance --value "pv0 matches" >/dev/null 2>&1
+if python3 -I harness/gate/contract.py --agent dev --phase pre \
+     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
+  ok "contract pre passes once the input exists"
+else
+  bad "contract pre still refused after its input arrived"
+fi
+
+if python3 -I harness/gate/contract.py --agent test --phase post \
+     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
+  bad "contract post passed with no test_run on record"
+else
+  ok "contract post refuses to hand off without its output"
+fi
+
+# a failed pre escalates rather than starting badly
+python3 -I harness/gate/contract.py --agent review --phase pre --workspace "$CT" >/dev/null 2>&1 || true
+if grep -q 'contract_input_missing' "$CT/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "a missing input emits escalate_request instead of starting anyway"
+else
+  bad "a missing input produced no escalate_request"
+fi
+
+# cross-field constraints only fire when their premise holds
+python3 -I harness/tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
+  --action plan_finalized \
+  --data '{"delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
+if python3 -I harness/gate/contract.py --agent dev --phase post \
+     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
+  bad "contract accepted complete_single_turn with three iterations"
+else
+  ok "contract cross-field constraint caught a single-turn plan with three iterations"
+fi
+unset QUANT_CONTEXT_DIR
+rm -rf "$CT"
 
 # Bounce routing: a gate that stops a run and names nobody parks it. Every
 # gate must declare a BOUNCE_TARGET inside the closed enum, and finalize's

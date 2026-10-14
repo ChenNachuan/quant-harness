@@ -1,0 +1,33 @@
+name: dev
+
+inputs_required:
+  - key: shared.acceptance
+    kind: ctx_field
+    from: orchestrator
+
+produces_required:
+  - key: code_changed
+    kind: trace_event
+  - key: pr_created
+    kind: trace_event
+  - key: writeback
+    kind: trace_event
+
+hand_off_to:
+  - test
+  - dev-debug
+
+# Plan is conditional, so the delivery shape is not a precondition: a small
+# self-contained change reaches Dev with neither an iteration plan nor a
+# `delivery_mode`, and that is the `legacy_reconcile` shape, not a gap. What
+# must hold *when* a mode was declared is below.
+cross_field_constraints:
+  - name: single-turn-is-one-iteration
+    when:
+      key: delivery_mode
+      kind: metadata
+      equals: complete_single_turn
+    then:
+      key: iteration_count
+      kind: metadata
+      max: 1

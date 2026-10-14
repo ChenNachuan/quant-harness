@@ -1,0 +1,16 @@
+name: dev-debug
+
+inputs_required:
+  - key: blocked_set.reason_code
+    kind: trace_field
+    from: dev
+
+produces_required:
+  - key: code_changed
+    kind: trace_event
+  - key: test_run
+    kind: trace_event
+
+hand_off_to:
+  - test
+  - dev

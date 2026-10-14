@@ -68,6 +68,8 @@ why; that is a conclusion too.
 
 ## The gates are executable, and they are the grade
 
+Check your contract around the work: `python3 gate/contract.py --agent <you> --phase pre` before you start, `--phase post` before you hand off. A missing input is an `escalate_request`, not a reason to begin anyway.
+
 `rules/agent-quantities-principles.md` states what each one refuses. They are
 not advice. Run the ones that apply to what you just did, and run the whole set
 before you close out:
@@ -94,6 +96,7 @@ python3 gate/g18_prod_op_approval.py --workspace .
 python3 gate/g19_thirdparty_review.py --workspace .
 python3 gate/g20_dispatch_mention.py --workspace .
 python3 gate/g21_prompt_budget.py --workspace .
+python3 gate/g22_contract_wired.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```

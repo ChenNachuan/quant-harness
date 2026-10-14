@@ -57,6 +57,7 @@ TOOLS_DST="${WORKSPACES_DIR}/tools"
 GATE_SRC="${HARNESS_ROOT}/harness/gate"
 GATE_DST="${WORKSPACES_DIR}/gate"
 RULES_SRC="${HARNESS_ROOT}/harness/rules"
+AGENTS_SRC="${HARNESS_ROOT}/harness/agents"
 RULES_DST="${WORKSPACES_DIR}/rules"
 QUANT_ENV_DST="${WORKSPACES_DIR}/quant-context.env"
 
@@ -366,6 +367,21 @@ copy_tree "$PROMPTS_SRC" "$PROMPTS_DST"
 copy_tree "$TOOLS_SRC" "$TOOLS_DST"
 copy_tree "$GATE_SRC" "$GATE_DST"
 copy_tree "$RULES_SRC" "$RULES_DST"
+
+# `gate/contract.py` resolves agents/<name>/contract.yaml relative to the
+# gate's parent, so the contracts have to travel with the gates. Only the
+# contracts: agent.yaml and instructions.md are templates for sync-agents.py
+# to push, not runtime state, and copying them would leave a second copy of
+# the prompt in the assembled root.
+if [ -d "${AGENTS_SRC}" ]; then
+  mkdir -p "${WORKSPACES_DIR}/agents"
+  for _c in "${AGENTS_SRC}"/*/contract.yaml; do
+    [ -e "$_c" ] || continue
+    _role="$(basename "$(dirname "$_c")")"
+    mkdir -p "${WORKSPACES_DIR}/agents/${_role}"
+    cp "$_c" "${WORKSPACES_DIR}/agents/${_role}/contract.yaml"
+  done
+fi
 chmod +x "$TOOLS_DST"/trace_writer.py "$GATE_DST"/*.py 2>/dev/null || true
 
 # quant-context.env is the single place a tool learns where the issue contexts

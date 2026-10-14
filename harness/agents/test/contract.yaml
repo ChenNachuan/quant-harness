@@ -1,0 +1,27 @@
+name: test
+
+inputs_required:
+  - key: pr_url
+    kind: metadata
+    from: dev
+
+produces_required:
+  - key: test_run
+    kind: trace_event
+  - key: writeback
+    kind: trace_event
+
+hand_off_to:
+  - review
+  - dev-debug
+
+cross_field_constraints:
+  - name: a-pass-has-a-count
+    when:
+      key: test_run.exit_code
+      kind: trace_field
+      equals: 0
+    then:
+      key: test_run.test_count
+      kind: trace_field
+      min: 1

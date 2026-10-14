@@ -1,10 +1,10 @@
-# Agent quantities principles — the 21 hard gates
+# Agent quantities principles — the 22 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gate/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all twenty-one:
+Two design facts sit above all twenty-two:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
@@ -54,6 +54,7 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G19 | `gate/g19_thirdparty_review.py` | a close-out whose second opinion was never taken, or was waved through | review, dev, dev-debug, orchestrator |
 | G20 | `gate/g20_dispatch_mention.py` | a dispatch that named nobody, named someone unreal, or never left | orchestrator |
 | G21 | `gate/g21_prompt_budget.py` | a prompt nobody can read and everyone pays for | orchestrator |
+| G22 | `gate/g22_contract_wired.py` | a contract nobody checks, or a role nobody declared an interface for | orchestrator |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -735,6 +736,47 @@ load-bearing, the narrative around them is not.
 
 **对应文件.** `gate/g21_prompt_budget.py` · `prompts/_prefix.*.md` ·
 `agents/*/instructions.md` · `gate/_lib.assemble_prompt`.
+
+## The contract between roles
+
+Prose says "Dev needs the acceptance criteria" and nobody enforces it, which
+is how a task reaches an agent missing the one input that made it actionable
+and the run spends its whole budget re-deriving something upstream already
+had. So each role declares an interface in `agents/<name>/contract.yaml`, and
+`gate/contract.py` checks it at the edges.
+
+```
+python3 gate/contract.py --agent dev  --phase pre   # before work starts
+python3 gate/contract.py --agent test --phase post  # before handing off
+```
+
+| Field | Meaning |
+|---|---|
+| `inputs_required` | what must exist before the role starts. `pre` that fails emits `escalate_request[reason_code=contract_input_missing]` and exits 1 — **the work does not begin** |
+| `produces_required` | what must exist before the role hands off. `post` that fails refuses the handoff |
+| `hand_off_to` | the only successors a `handoff_enqueued` may name |
+| `any_of` | OR semantics: `at_least` N of the listed alternatives hold |
+| `cross_field_constraints` | `when`/`then` — checked only when the premise holds |
+
+`kind` is `trace_event` | `trace_field` | `ctx_field` | `metadata` | `artifact`.
+
+**Sources are dual, on purpose.** Facts live in the trace; judgements live in
+the issue context. "Upstream delivered" means both. Checking only the trace
+misses judgement-shaped inputs — what a review verdict *meant*; checking only
+comments goes back to prose nobody can verify.
+
+G22 is the PAS-848 protection around it: a contract that is written and never
+checked is `develop.py` wearing a better costume. It refuses a role with no
+contract, a contract missing a required section, a prompt that never calls
+`gate/contract.py`, and a `hand_off_to` naming a role that does not exist.
+The last of these has a time-boxed allowance for a role designed and not yet
+built, so the intent is declared now rather than re-added by hand later — and
+the allowance expires, so it has to be resolved.
+
+**对应文件.** `gate/contract.py` (`check_contract`, `satisfied`,
+`check_any_of`, `check_constraints`) · `gate/g22_contract_wired.py` ·
+`agents/*/contract.yaml` · `scripts/sync-agents.py` (`parse_template`, which
+now reads lists of maps).
 
 ## Adding a gate
 

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -82,6 +83,27 @@ def _is_list_item(body: str) -> bool:
     return body == "-" or body.startswith("- ")
 
 
+_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
+
+
+def _looks_like_map_entry(payload: str) -> bool:
+    """`- key: value` starts a map item; `- see: docs` is a sentence.
+
+    Only a bare identifier before the colon counts as a key. Without that
+    guard a prose list item containing a colon would be half-parsed into a
+    map, which is exactly the silent partial parse this reader exists to
+    refuse.
+    """
+    if ":" not in payload:
+        return False
+    key, _, val = payload.partition(":")
+    key = key.strip()
+    if not _KEY_RE.match(key):
+        return False
+    # A value that looks like a URL or a time is a scalar in prose, not a key.
+    return not key.startswith("http")
+
+
 def parse_template(text: str, path: str) -> dict:
     rows: list[tuple[int, int, str]] = []
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -107,8 +129,31 @@ def parse_template(text: str, path: str) -> dict:
                 lineno, _, body = rows[idx]
                 if not _is_list_item(body):
                     raise SyncError(f"{path}:{lineno}: map entry mixed into a list")
-                out.append(_scalar(body[1:].strip()))
+                payload = body[1:].strip()
                 idx += 1
+                # `- key: value` starts a map item — the shape contract.yaml
+                # uses. The rest of that map is the rows indented past the
+                # dash, and they may nest (when/then, items:). A payload whose
+                # prefix is not an identifier stays a scalar: `- see: docs` is
+                # a sentence, not a key.
+                if _looks_like_map_entry(payload):
+                    key, _, val = payload.partition(":")
+                    item: dict = {key.strip(): _scalar(val)}
+                    if (idx < len(rows) and rows[idx][1] > indent
+                            and not _is_list_item(rows[idx][2])):
+                        rest, idx = parse_run(idx, rows[idx][1])
+                        if not isinstance(rest, dict):
+                            raise SyncError(
+                                f"{path}:{lineno}: a list item's continuation "
+                                f"must be a map")
+                        for k, v in rest.items():
+                            if k in item:
+                                raise SyncError(
+                                    f"{path}:{lineno}: duplicate key {k!r} in a list item")
+                            item[k] = v
+                    out.append(item)
+                else:
+                    out.append(_scalar(payload))
             return out, idx
 
         out_map: dict = {}
