@@ -236,7 +236,8 @@ re-states the self-check the agent already ran is flagged.
 
 ## G15 — the close-out is mechanical too
 
-**拦什么.** Any of the five objective checks failing.
+**拦什么.** Any of the seven objective checks failing, an AC nobody could
+judge, or a close-out that overstates how strong its evidence was.
 
 **怎么实现.** Wraps `gate/finalize.py`, which consults nobody:
 
@@ -247,8 +248,55 @@ re-states the self-check the agent already ran is flagged.
 | H3 | `check_metadata_complete` | development work written back to the issue |
 | H4 | `check_no_open_blocked` | a `blocked_set` with no `blocked_cleared` |
 | H5 | `check_loop_iteration` | more than 3 iteration rounds |
+| H6 | `check_kb_writeback_complete` | a `pre_dev`/`parallel` KB todo with no `actual_path` |
+| H7 | `check_terminal_intent_consistency` | "no code delivered" claimed while a merge is on the books |
 
-**对应文件.** `gate/g15_finalize_hard.py` · `gate/finalize.py`.
+Analysis and operation runs skip H1/H2/H4. They have no MR and never had one,
+and running PR gates against them is noise — noise is what trains people to
+ignore the output. The task type is inferred from the events, never read from
+a field an agent set.
+
+H7 is the anti-wash-trade check, and it is the one that matters most. Closing
+on the "no code was ever meant to be delivered" track is legitimate for an
+analysis or an operation — it skips review and the AC judgement. The moment a
+merge exists, that track is a way around the gates and the two facts cannot
+both be true. When several checks fail at once, H7 routes first, because
+sending a channel contradiction to `review` with "go look again" answers the
+wrong question.
+
+### The honesty declarations
+
+A close-out also states **how hard the evidence is**, and this is derived,
+never asserted:
+
+| | When | What it means |
+|---|---|---|
+| `mode: strict` | the trace shows a plan | a planned delivery |
+| `mode: legacy_reconcile` | no plan on record | a direct dispatch, still has to close |
+| `verification_level: full` | approved review **and** passing test run | the real thing |
+| `verification_level: merge_only` | a merge landed, but one of those is missing | weaker, and it says so |
+| `verification_level: description_only` | neither | the weakest, and it says so |
+
+`full` has to be **earned**. Claiming it without both inputs is the thing that
+destroys the audit trail, so the tool refuses to produce that claim — an
+approved review with no passing test is `merge_only`, not `full`, however much
+anyone would like it to be.
+
+### Layer 2: `unclear = reject`
+
+`ac_rollup` turns per-AC judgements into one verdict. Each carries
+`{ac_id, verdict: pass|reject|unclear, reason, evidence_ref}`. An AC is a pass
+only if the verdict is `pass` **and** `evidence_ref` names something real — a
+missing ref, or one pointing at "见上文" / "see above", is the same failure.
+
+**`unclear` is a reject.** This is the last gate before `done`, and the point
+of a last gate is not to wave through the things nobody could work out. An AC
+that could not be judged either way needs more evidence; it does not need a
+pass.
+
+**对应文件.** `gate/g15_finalize_hard.py` · `gate/finalize.py` (`CHECKS`,
+`mode_of`, `verification_level`, `ac_rollup`, `first_failure`,
+`HARD_GATE_TO_BOUNCE`).
 
 ## The trace contract
 

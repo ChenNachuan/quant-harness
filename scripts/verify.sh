@@ -1217,6 +1217,123 @@ else
 fi
 rm -rf "$BT"
 
+# The close-out's honesty declarations. A finalize that says how hard the
+# evidence is must not be able to lie about it: `full` has to be earned, and
+# an AC nobody could judge is a reject, not a pass.
+HONESTY="$(python3 -I - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "harness")
+from gate import finalize as fin
+
+bad = []
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P6", "seq": seq, "data": data}
+
+# H6: an open pre_dev/parallel item blocks; a closed one and a later-phase
+# item do not.
+open_todo = ev("writeback", "plan", 1, field="kb_writeback_todo",
+               value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+               target="K", issue_id="K")
+if fin.check_kb_writeback_complete([open_todo])["passed"]:
+    bad.append("H6 passed an open KB writeback item")
+closed = ev("writeback", "plan", 1, field="kb_writeback_todo",
+            value='[{"phase":"pre_dev","topic":"vol","actual_path":"docs/vol.md"}]',
+            target="K", issue_id="K")
+if not fin.check_kb_writeback_complete([closed])["passed"]:
+    bad.append("H6 failed a closed KB writeback item")
+later = ev("writeback", "plan", 1, field="kb_writeback_todo",
+           value='[{"phase":"post_dev","topic":"x","actual_path":""}]',
+           target="K", issue_id="K")
+if not fin.check_kb_writeback_complete([later])["passed"]:
+    bad.append("H6 failed a later-phase KB item that is not this close-out's debt")
+
+# H7: the wash-trade. Claiming no delivery while a merge is on the books is
+# two facts that cannot both be true.
+claim = ev("writeback", "orchestrator", 1, field="contract_terminal_intent",
+           value="cancelled", target="K", issue_id="K")
+if not fin.check_terminal_intent_consistency([claim])["passed"]:
+    bad.append("H7 failed a clean terminal intent")
+merge = ev("pr_merged", "dev", 2, url="https://github.com/o/r/pull/9",
+           merge_commit_sha="deadbeef")
+if fin.check_terminal_intent_consistency([claim, merge])["passed"]:
+    bad.append("H7 passed a wash-trade")
+if fin.check_terminal_intent_consistency(
+        [claim, ev("code_changed", "dev", 2, files=["a.py"], diff_stat="x")])["passed"]:
+    bad.append("H7 passed code under a no-delivery claim")
+
+# verification_level is derived, never assumed. A `full` that was not earned
+# destroys the audit trail.
+review = ev("review_verdict", "review", 1, verdict="approved",
+            findings_count=0, must_fix_count=0)
+test = ev("test_run", "test", 2, cmd="pytest", exit_code=0,
+          log_path="l", test_count=1, failed_count=0)
+if fin.verification_level([])[0] != "description_only":
+    bad.append("empty trace is not description_only")
+if fin.verification_level([merge])[0] != "merge_only":
+    bad.append("merge with no review is not merge_only")
+if fin.verification_level([review])[0] == "full":
+    bad.append("an approved review with no passing test was called full")
+if fin.verification_level([review, test])[0] != "full":
+    bad.append("an approved review and a passing test was not called full")
+
+# mode is what the trace shows, not a flag someone sets.
+if fin.mode_of([]) != "legacy_reconcile":
+    bad.append("no plan is not legacy_reconcile")
+if fin.mode_of([ev("plan_finalized", "plan", 1, delivery_mode="complete_single_turn",
+                   recommended_mode="complete_single_turn", total_estimate_min=30,
+                   iteration_count=1)]) != "strict":
+    bad.append("a planned delivery is not strict")
+
+# unclear = reject. An AC nobody could judge needs more evidence, not a pass.
+if fin.ac_rollup([])["passed"]:
+    bad.append("an empty AC set passed")
+if fin.ac_rollup([{"ac_id": "A1", "verdict": "unclear", "reason": "?",
+                   "evidence_ref": "c1"}])["passed"]:
+    bad.append("an unclear AC passed")
+if fin.ac_rollup([{"ac_id": "A1", "verdict": "pass", "reason": "x",
+                   "evidence_ref": "见上文"}])["passed"]:
+    bad.append("an AC with a see-above evidence_ref passed")
+if not fin.ac_rollup([{"ac_id": "A1", "verdict": "pass", "reason": "x",
+                       "evidence_ref": "mr0"}])["passed"]:
+    bad.append("a judged AC with a real evidence_ref did not pass")
+
+# Several failures at once: the routing names the one that explains what went
+# wrong, not merely the first in the list.
+fails = [{"name": "H2", "passed": False}, {"name": "H7", "passed": False}]
+if fin.first_failure(fails)["name"] != "H7":
+    bad.append("a wash-trade routed to the reviewer instead of the orchestrator")
+
+print("ok" if not bad else "; ".join(bad))
+PY
+)"
+if [ "$HONESTY" = "ok" ]; then
+  ok "finalize: H6/H7, derived verification_level, unclear=reject, severity routing"
+else
+  bad "finalize honesty checks: $HONESTY"
+fi
+
+# End to end: a close-out that claims no code delivery while a merge landed is
+# a wash-trade, and it bounces to the orchestrator — not to whoever happens to
+# be next in the list.
+BT="$(mktemp -d)"
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
+  --action task_started --data '{"issue_key":"K","agent":"orchestrator","role":"orchestrator"}' >/dev/null 2>&1
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
+  --action writeback --data '{"field":"contract_terminal_intent","value":"cancelled","target":"K","issue_id":"K"}' >/dev/null 2>&1
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P6 --actor dev \
+  --action pr_merged --data '{"url":"https://github.com/o/r/pull/9","merge_commit_sha":"deadbeef"}' >/dev/null 2>&1
+FJSON="$(python3 -I harness/gate/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$FJSON" | grep -q '"first_fail": *"H7"' && printf '%s' "$FJSON" | grep -q '"bounce_to": *"orchestrator"'; then
+  ok "a wash-trade bounces to the orchestrator as first_fail"
+else
+  bad "wash-trade routing wrong: $(printf '%s' "$FJSON" | tr -d '\n' | head -c 220)"
+fi
+rm -rf "$BT"
+
 # verdict.py / finalize.py against fixture traces. The agent never grades
 # itself: fixture C is an agent that changed code and stopped without
 # running a test, and the verdict must be reject with the missing action

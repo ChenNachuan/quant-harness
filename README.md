@@ -474,7 +474,8 @@ evidence_ref: <指向 mr_entries[i] / metadata field / comment id>
 | `metadata_complete` | `metadata_missing` | dev | dev 补字段 |
 | `no_open_blocked` | `mr_violation` | dev | dev 修 |
 | `loop_iteration` | `loop_exhausted` | orchestrator | 熔断，编排层决策 |
-| `terminal_intent` | `other` | orchestrator | 走错通道是编排问题（H7，未落地） |
+| `kb_writeback_complete` | `kb_writeback_missing` | dev | 该写的知识没写回去，是写的人的事 |
+| `terminal_intent_consistency` | `other` | orchestrator | 走错通道是编排问题（H7，反洗单） |
 
 AC 主判的 reject 按 AC 类别映射（数据覆盖→test / 代码合规→review / 拆分不清→plan / 代码 bug→dev），LLM 可 override 但必须在 report 里写 override reason。
 
@@ -768,10 +769,31 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 
 `bin/prod-approve` 是那道门：`grant` 记审批（trace + issue 的 `archery_approvals` metadata），`check <op>` 是执行前的预检。两者都读 G18 自己的 `approval_for`，所以"已审批"在门口和在审计里不可能是两个意思。
 
-### 待落地（按优先级）
+**⑦ ✅ finalize 补齐**
+→ **已落地**：七道硬门齐了，外加诚实声明与 Layer 2 主判。
 
-**⑦ finalize 补齐**
-H6 `kb_writeback_complete`、H7 `terminal_intent_consistency`（反洗单）；两种模式 + 三级 `verification_level`（**伪填 `full` 等于销毁审计线索**）；AC 主判 `unclear = reject`。打回路由已在 ④ 落地，这里只需给 H6/H7 补上 `HARD_GATE_TO_BOUNCE` 行。
+| 新增 | 拦什么 |
+| --- | --- |
+| H6 `kb_writeback_complete` | `pre_dev` / `parallel` 的 KB 待办 `actual_path` 没填（`post_dev` 是下一轮的债，不算这轮的） |
+| H7 `terminal_intent_consistency` | **反洗单**：声称"无代码交付"却已有已合入 MR / 已改代码——两个事实不可能同时成立 |
+
+**诚实机制（派生，绝不声明）**：
+
+| | 判据 | 含义 |
+| --- | --- | --- |
+| `mode: strict` | trace 里有 plan | 走过计划的交付 |
+| `mode: legacy_reconcile` | 无 plan | 直派单形态，仍要收口 |
+| `verification_level: full` | approved review **且** passing test run | 真货 |
+| `verification_level: merge_only` | 合了，但上面缺一条 | 弱一档，且明说 |
+| `verification_level: description_only` | 两条都没有 | 最弱，也明说 |
+
+**`full` 必须挣来。** 没有两条输入就填 `full` 等于销毁审计线索，所以工具拒绝产生这个声明——"approved review 但没有 passing test" 是 `merge_only` 不是 `full`，不管谁多希望它是。
+
+**Layer 2 `unclear = reject`**：`ac_rollup` 把逐条 AC 判定汇总，`{ac_id, verdict, reason, evidence_ref}`。**`evidence_ref` 缺失或指向"见上文"等同于失败**。`unclear` 一律按 reject 处理——这是写 done 前的最后一道闸，闸的作用不是把没人判得清的东西放过去。判不清的是缺证据，不是该通过。
+
+**多门同挂时的路由按严重度排**，不按列表顺序：H7 排第一，因为"走错通道"不是完整性缺口，把它弹给 review 说"你再看看"是答错了问题。全部 FAIL 仍然都算出来留档，只是对外只交第一个。
+
+### 待落地（按优先级）
 
 **⑧ 二审落成确定性门**（见第十节）
 `gate/gNN_thirdparty_review.py` 包 ocr，作为 finalize 的第 8 道硬门；配 `HARD_GATE_TO_BOUNCE` 打回 dev；severity→verdict 阈值显式定义并进 trace。**不建 second-review agent。** 三个坑：用 ocr default 模式（delegation 模式会让审查回到 agent 自己上下文，独立性丧失）；低 recall 决定了它不能独自当关，必须配 AC 覆盖门兜底。

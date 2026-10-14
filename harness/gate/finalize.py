@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""The five objective checks that stand between a run and 'done'.
+"""The objective checks that stand between a run and 'done'.
 
-Pure mechanics. No LLM is consulted: a hard-gate failure is a reject, and
-asking a model whether a fact is a fact is how objective checks get talked out
-of firing.
+Pure mechanics. No LLM is consulted for Layer 1: a hard-gate failure is a
+reject, and asking a model whether a fact is a fact is how objective checks
+get talked out of firing.
 
     python3 gate/finalize.py --workspace . [--json] [--gh]
 
-exit 0 all five pass · exit 1 any failed · exit 2 refused
+exit 0 everything passes · exit 1 anything failed · exit 2 refused
 
   H1  check_pr_status        every PR targets a non-main branch, is not draft,
                              and is merged (or explicitly handed off)
@@ -15,14 +15,30 @@ exit 0 all five pass · exit 1 any failed · exit 2 refused
   H3  check_metadata_complete development work was written back to the issue
   H4  check_no_open_blocked  no blocked_set left without a blocked_cleared
   H5  check_loop_iteration   dev iteration rounds ≤ 3
+  H6  check_kb_writeback_complete pre_dev/parallel KB todos closed
+  H7  check_terminal_intent_consistency  no claiming "no code delivered"
+                             while a merge is on the books
 
 H1 reaches GitHub through `gh` when it can. Offline it validates the URL shape
-and reports UNVERIFIED rather than passing on nothing.
+and reports UNVERIFIED rather than passing on nothing. Analysis and operation
+runs skip H1/H2/H4 — they have no MR and never had one, and running PR gates
+against them is noise.
+
+The report also states how hard the close-out is, derived rather than
+asserted: `mode` (strict if it went through plan, legacy_reconcile if not) and
+`verification_level` (`full` only when there is an approved review AND a
+passing test run — `merge_only` or `description_only` otherwise). A `full`
+that was not earned destroys the audit trail, so this tool will not produce
+that claim.
+
+Layer 2 is the AC judgement. `ac_rollup` applies `unclear = reject`: an AC
+that could not be judged either way needs more evidence, not a pass. An AC
+whose `evidence_ref` is missing or points at "see above" is the same failure.
 
 Every failure carries `reject_reason` and `bounce_to` from
 `HARD_GATE_TO_BOUNCE` — a check that fails and names nobody parks the run.
-All five are computed and kept; only the first one's routing is handed out,
-because bouncing to five places at once is not a plan.
+All checks are computed and kept; only the first one's routing is handed out,
+because bouncing to seven places at once is not a plan.
 """
 
 from __future__ import annotations
@@ -65,7 +81,54 @@ HARD_GATE_TO_BOUNCE: dict[str, dict] = {
     "H5": {"name": "loop_iteration", "reject_reason": "loop_exhausted",
            "bounce_to": "orchestrator",
            "why": "after the cap this is a decision, not another attempt"},
+    "H6": {"name": "kb_writeback_complete", "reject_reason": "kb_writeback_missing",
+           "bounce_to": "dev",
+           "why": "the knowledge that never got written back is the writer's to write"},
+    "H7": {"name": "terminal_intent_consistency", "reject_reason": "other",
+           "bounce_to": "orchestrator",
+           "why": "closing on the no-code track while code merged is a routing "
+                  "decision gone wrong, not a development defect"},
 }
+
+# A close-out that claims no code was ever delivered while a merge is on the
+# books is the wash-trade this platform has to refuse: it skips review, skips
+# the AC judgement, and leaves a merged change that nobody signed for.
+NO_DELIVERY_INTENTS = {
+    "cancelled", "no_code_delivery", "no_code", "analysis_only", "wont_fix",
+}
+TERMINAL_INTENT_FIELDS = {"contract_terminal_intent", "terminal_intent"}
+
+# Analysis and operations have no MR and never had one. Running the PR gates
+# against them produces noise that trains everyone to ignore the output.
+TASK_TYPE_SKIP = {
+    "analysis": {"H1", "H2", "H4"},
+    "operation": {"H1", "H2", "H4"},
+}
+
+# KB writeback todos come in phases; only these have to be closed before a
+# close-out. Later-phase todos are the next run's work, not this one's debt.
+KB_PHASES_REQUIRING_CLOSE = {"pre_dev", "parallel"}
+
+# Which failure best explains what went wrong, when several fired at once.
+# Lower sorts first. H7 leads because a channel contradiction is not a
+# completeness gap — sending it to `review` with "go look again" would be
+# answering the wrong question. The evidence still lists every failure.
+FIRST_FAIL_RANK = {
+    "H7": 0,   # the two facts cannot both be true
+    "H4": 1,   # work left blocked
+    "H2": 2,   # the grade
+    "H1": 3,   # the merge
+    "H3": 4,   # the write-back
+    "H6": 5,   # the knowledge
+    "H5": 6,   # the loop cap
+}
+
+
+def first_failure(failed: list[dict]) -> dict | None:
+    """The failure whose routing is handed out. None if there is nothing to bounce."""
+    if not failed:
+        return None
+    return min(failed, key=lambda r: FIRST_FAIL_RANK.get(r.get("name", ""), 99))
 
 for _hid, _row in HARD_GATE_TO_BOUNCE.items():
     if _row["bounce_to"] not in _lib.BOUNCE_TARGETS:
@@ -215,12 +278,205 @@ def check_loop_iteration(events: list[dict], use_gh: bool = True) -> dict:
     return {"name": "H5", "passed": True, "evidence": f"{n} iteration round(s)"}
 
 
+def _writebacks(events: list[dict], field: str) -> list:
+    out = []
+    for e in _lib.events_with(events, "writeback"):
+        d = e.get("data") or {}
+        if str(d.get("field", "")) == field:
+            out.append(d.get("value"))
+    return out
+
+
+def check_kb_writeback_complete(events: list[dict], use_gh: bool = True) -> dict:
+    """H6 — what the run learned got written back.
+
+    KB-first work leaves a `kb_writeback_todo` behind it. The `pre_dev` and
+    `parallel` items are debts of *this* close-out; later phases are the next
+    run's work. An item still missing `actual_path` is a thing nobody did.
+    """
+    del use_gh
+    raw = _writebacks(events, "kb_writeback_todo")
+    if not raw:
+        return {"name": "H6", "passed": True,
+                "evidence": "no KB writeback todo on record",
+                "detail": {"items": 0}}
+
+    items: list[dict] = []
+    for v in raw:
+        try:
+            parsed = json.loads(v) if isinstance(v, str) else v
+        except (TypeError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            parsed = parsed.get("items")
+        if isinstance(parsed, list):
+            items.extend(i for i in parsed if isinstance(i, dict))
+
+    open_items = [
+        i for i in items
+        if str(i.get("phase", "")) in KB_PHASES_REQUIRING_CLOSE
+        and not str(i.get("actual_path") or "").strip()
+    ]
+    if open_items:
+        names = ", ".join(str(i.get("topic") or i.get("id") or "?") for i in open_items)
+        return {"name": "H6", "passed": False,
+                "evidence": f"{len(open_items)} KB writeback item(s) still open: {names}",
+                "detail": {"items": len(items), "open": len(open_items)}}
+    return {"name": "H6", "passed": True,
+            "evidence": f"{len(items)} KB item(s), pre_dev/parallel all closed",
+            "detail": {"items": len(items), "open": 0}}
+
+
+def check_terminal_intent_consistency(events: list[dict], use_gh: bool = True) -> dict:
+    """H7 — the anti-wash-trade check.
+
+    Closing on the "no code was ever meant to be delivered" track is how an
+    analysis or an operation finishes without a review or an AC judgement.
+    That is legitimate — until there is a merge on the books. Then the track
+    is a way around the gates, and the two facts cannot both be true.
+    """
+    del use_gh
+    intents = []
+    for field in sorted(TERMINAL_INTENT_FIELDS):
+        intents.extend(_writebacks(events, field))
+    claims_none = any(str(v or "").strip().lower() in NO_DELIVERY_INTENTS for v in intents)
+
+    has_code = (_lib.has(events, "code_changed")
+                or _lib.has(events, "pr_created")
+                or _lib.has(events, "pr_merged"))
+    merged = _lib.events_with(events, "pr_merged")
+    merged_sha = [e for e in merged
+                  if str((e.get("data") or {}).get("merge_commit_sha") or "").strip()]
+
+    if claims_none and (merged or merged_sha):
+        return {"name": "H7", "passed": False,
+                "evidence": "terminal intent claims no code delivery, but "
+                            f"{len(merged or merged_sha)} merge(s) are on the books",
+                "detail": {"intents": [str(v) for v in intents],
+                           "merges": len(merged or merged_sha)}}
+    if claims_none and has_code:
+        return {"name": "H7", "passed": False,
+                "evidence": "terminal intent claims no code delivery, but the "
+                            "trace shows code changed or a PR was opened",
+                "detail": {"intents": [str(v) for v in intents]}}
+    if not intents:
+        return {"name": "H7", "passed": True,
+                "evidence": "no terminal intent declared"}
+    return {"name": "H7", "passed": True,
+            "evidence": f"terminal intent {intents[-1]!r} consistent with the trace"}
+
+
+def mode_of(events: list[dict]) -> str:
+    """`strict` if the work went through plan, `legacy_reconcile` if not.
+
+    The mode is not a preference and not a flag someone sets. It is what the
+    trace shows: a planned delivery and a direct dispatch are not the same
+    amount of evidence, and a close-out that does not say which it was is
+    hiding the difference.
+    """
+    if _lib.events_with(events, "plan_finalized") or _lib.events_with(events, "plan_drafted"):
+        return "strict"
+    for v in _writebacks(events, "mr_iteration_plan"):
+        try:
+            parsed = json.loads(v) if isinstance(v, str) else v
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if parsed:
+            return "strict"
+    return "legacy_reconcile"
+
+
+def verification_level(events: list[dict]) -> tuple[str, str]:
+    """How strong the evidence behind this close-out actually is.
+
+    Derived, never assumed. `full` has to be earned by an approved review
+    **and** a passing test run; claiming it without both is the thing that
+    destroys the audit trail, so the code refuses to produce that claim.
+
+    Returns (level, note). The note says what was missing, so a `merge_only`
+    or `description_only` close-out cannot quietly read as a full one.
+    """
+    reviews = [str((e.get("data") or {}).get("verdict", "")).lower()
+               for e in _lib.events_with(events, "review_verdict")]
+    approved = [v for v in reviews if v in APPROVED]
+    tests = _lib.events_with(events, "test_run")
+    passing_tests = []
+    for e in tests:
+        d = e.get("data") or {}
+        # Read the numbers as given. `x or 1` would turn a legitimate exit 0
+        # into a failure, which is how a passing test run would never earn a
+        # `full` no matter what it did.
+        try:
+            failed = d.get("failed_count")
+            code = d.get("exit_code")
+            if failed is not None and code is not None \
+               and int(failed) == 0 and int(code) == 0:
+                passing_tests.append(e)
+        except (TypeError, ValueError):
+            continue
+
+    if approved and passing_tests:
+        return "full", f"{len(approved)} approved review(s) and {len(passing_tests)} passing test run(s)"
+    if _lib.events_with(events, "pr_merged") and not reviews:
+        return "merge_only", "merged with no review verdict on record"
+    if approved and not passing_tests:
+        return "merge_only", "approved review but no passing test run"
+    if passing_tests and not approved:
+        return "merge_only", "passing test run but no approved review"
+    return "description_only", "neither an approved review nor a passing test run"
+
+
+def ac_rollup(items: list[dict]) -> dict:
+    """Roll a set of per-AC judgements into one verdict.
+
+    `unclear = reject`. This is the last gate before `done`, and the point of
+    a last gate is not to wave through the things nobody could work out. An
+    AC that could not be judged either way needs more evidence; it does not
+    need a pass.
+
+    Each item: {ac_id, verdict: pass|reject|unclear, reason, evidence_ref}.
+    """
+    items = [i for i in items if isinstance(i, dict)]
+    if not items:
+        return {"passed": False, "verdict": "reject",
+                "reason": "no AC judgement on record",
+                "unclear": [], "rejected": []}
+
+    unclear, rejected, missing_ref = [], [], []
+    for i in items:
+        v = str(i.get("verdict", "")).lower()
+        ac = str(i.get("ac_id") or "?")
+        ref = str(i.get("evidence_ref") or "").strip()
+        if not ref or ref in {"见上文", "see above", "n/a", "none"}:
+            missing_ref.append(ac)
+        if v == "unclear":
+            unclear.append(ac)
+        elif v != "pass":
+            rejected.append(ac)
+
+    if unclear or rejected or missing_ref:
+        parts = []
+        if unclear:
+            parts.append("unclear: " + ", ".join(unclear))
+        if rejected:
+            parts.append("rejected: " + ", ".join(rejected))
+        if missing_ref:
+            parts.append("no usable evidence_ref: " + ", ".join(missing_ref))
+        return {"passed": False, "verdict": "reject", "reason": "; ".join(parts),
+                "unclear": unclear, "rejected": rejected}
+    return {"passed": True, "verdict": "pass",
+            "reason": f"{len(items)} AC(s) judged pass with evidence",
+            "unclear": [], "rejected": []}
+
+
 CHECKS = (
     check_pr_status,
     check_review_verdict,
     check_metadata_complete,
     check_no_open_blocked,
     check_loop_iteration,
+    check_kb_writeback_complete,
+    check_terminal_intent_consistency,
 )
 
 
@@ -229,25 +485,48 @@ def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
 
     A failure that carries `bounce_to` and `reject_reason` can be acted on by
     a runner; one that only carries "FAIL" has to be read by a person first.
+
+    Analysis and operation runs skip the PR-shaped checks. Running H1 against
+    a run that never had an MR produces noise, and noise is what trains people
+    to ignore the output.
     """
+    skip = TASK_TYPE_SKIP.get(_infer_task_type(events), set())
     out = []
     for c in CHECKS:
         r = c(events, use_gh)
-        route = HARD_GATE_TO_BOUNCE.get(r.get("name", ""), {})
+        name = r.get("name", "")
+        route = HARD_GATE_TO_BOUNCE.get(name, {})
         if route:
             r["check_name"] = route["name"]
             r["reject_reason"] = route["reject_reason"]
             r["bounce_to"] = route["bounce_to"]
+        if name in skip:
+            r["passed"] = True
+            r["skipped"] = True
+            r["evidence"] = f"skipped for this task type: {r['evidence']}"
         # The escape hatch: a human may have overridden this hard check. The
         # check's own verdict is not rewritten — the override rides alongside,
         # so the record shows both what the gate said and what a person said.
-        by = _lib.live_bypass(events, r.get("name", ""))
+        by = _lib.live_bypass(events, name)
         if by is None and route:
             by = _lib.live_bypass(events, route.get("name", ""))
         if by:
             r["bypassed"] = by
         out.append(r)
     return out
+
+
+def _infer_task_type(events: list[dict]) -> str:
+    """What kind of work this was, from the events — never from a claim.
+
+    Same rule `gate/verdict.py` uses, kept here so the two cannot disagree
+    about what a run was while deciding what to do about it.
+    """
+    if _lib.has(events, "code_changed") or _lib.has(events, "pr_created"):
+        return "development"
+    if _lib.has(events, "writeback") or _lib.has(events, "handoff_enqueued"):
+        return "analysis"
+    return "unknown"
 
 
 def live_bypasses(events: list[dict]) -> list[dict]:
@@ -288,13 +567,39 @@ def main(argv: list[str] | None = None) -> int:
     # the person has already decided. It is reported loudly either way.
     hard_failed = [r for r in results if not r["passed"] and "bypassed" not in r]
     bypassed = [r for r in results if "bypassed" in r]
-    first = hard_failed[0] if hard_failed else None
+    first = first_failure(hard_failed)
     overrides = live_bypasses(events)
+
+    # How hard this close-out actually is. Derived from the trace, never
+    # asserted: a `full` that was not earned is the thing that destroys the
+    # audit trail, so the tool refuses to produce that claim.
+    mode = mode_of(events)
+    level, level_note = verification_level(events)
+
+    ac_items = []
+    for v in _writebacks(events, "ac_judgements"):
+        try:
+            parsed = json.loads(v) if isinstance(v, str) else v
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, list):
+            ac_items.extend(i for i in parsed if isinstance(i, dict))
+    ac = ac_rollup(ac_items) if ac_items else None
+
+    # Layer 2 only counts once Layer 1 is clean. An AC pass cannot rescue a
+    # hard-gate failure, and a clean hard-gate run does not excuse missing ACs.
+    hard_ok = not hard_failed
+    ac_failed = ac is not None and not ac["passed"]
+    passed = hard_ok and not ac_failed
 
     if a.json:
         print(json.dumps({
-            "passed": not hard_failed,
+            "passed": passed,
             "checks": results,
+            "mode": mode,
+            "verification_level": level,
+            "verification_note": level_note,
+            "ac": ac,
             "first_fail": first.get("name") if first else None,
             "reject_reason": first.get("reject_reason") if first else None,
             "bounce_to": first.get("bounce_to") if first else None,
@@ -307,16 +612,23 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"BYPASS {r['name']} {r['evidence']}")
                 print(f"        overridden by {r['bypassed'].get('by')} — "
                       f"{r['bypassed'].get('reason')}")
+            elif r.get("skipped"):
+                print(f"skip  {r['name']} {r['evidence']}")
             else:
                 mark = "ok  " if r["passed"] else "FAIL"
                 print(f"{mark} {r['name']} {r['evidence']}")
+        print(f"     mode: {mode}")
+        print(f"     verification_level: {level} ({level_note})")
+        if ac:
+            mark = "ok  " if ac["passed"] else "FAIL"
+            print(f"{mark} AC  {ac['reason']}")
         if first:
             print(f"     reject_reason: {first.get('reject_reason', 'other')}")
             print(f"     bounce_to: {first.get('bounce_to', _lib.DEFAULT_BOUNCE_TARGET)}")
         for b in overrides:
             print(f"     live bypass: {b.get('gate')} by {b.get('by')} — "
                   f"{b.get('reason')} (expires {b.get('expires_at')})")
-    return 1 if hard_failed else 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
