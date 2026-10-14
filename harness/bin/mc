@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# The only Multica surface an agent may touch. Thin trampoline: see mc.py.
+#
+# A closed verb set, out of set is exit 2. An agent that can call `multica`
+# directly can invent any action the CLI offers; this is allow-listing, not
+# deny-listing, because the deny list grows every time the CLI gains a verb.
+#
+# `python3 -I` keeps a planted json.py in the caller's working directory from
+# shadowing the stdlib.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/mc.py" "$@"

@@ -337,7 +337,8 @@ if [[ -d "$BIN_SRC" ]]; then
   chmod +x "$BIN_DST/ctx" "$BIN_DST/mention" "$BIN_DST/post-comment" \
            "$BIN_DST/orch-reconcile" "$BIN_DST/gate-bypass" \
            "$BIN_DST/prod-approve" \
-           "$BIN_DST/third-party-review" 2>/dev/null || true
+           "$BIN_DST/third-party-review" \
+           "$BIN_DST/mc" 2>/dev/null || true
 fi
 
 if [[ -d "$HOOKS_SRC" ]]; then

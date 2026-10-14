@@ -6,8 +6,11 @@
 # delegation and wakes nobody. CLAUDE.md cannot stop a model from writing one
 # — instructions are context, not enforcement — so this hook is the enforcement.
 #
-# Two rules:
+# Three rules:
 #
+#   0. A raw `multica <verb>` in command position is denied — `bin/mc` is the
+#      allow-list — and so is `gh pr create` aimed at main or with no --base.
+#      The matcher is `guard-command.py`, which has its own fixtures.
 #   1. Direct `multica issue comment add|update` is denied. There is exactly one
 #      path to a comment, bin/post-comment, so there is exactly one place the
 #      mention check has to be right.
@@ -108,6 +111,26 @@ if isinstance(ti, dict):
 if [ -z "$COMMAND" ]; then
   trace allow "no-command"
   allow
+fi
+
+# ── rule 0: command position — raw `multica`, and PRs aimed at main ─────────
+# `bin/mc` is the only verb set an agent gets, and `gh pr create` has to name
+# the integration branch. Both are about what the command *is*, not about the
+# text appearing anywhere: `grep multica README.md` is not a multica call.
+#
+# The matcher lives in its own file with its own fixtures because the whole
+# lockdown rests on it. Fail open on a matcher error: a broken hook that
+# blocks every Bash call is worse than one that is briefly wrong.
+if [ -x "$HERE/guard-command.py" ] || [ -f "$HERE/guard-command.py" ]; then
+  set +e
+  DENY_REASON="$(python3 -I "$HERE/guard-command.py" --check "$COMMAND" 2>&1)"
+  GC_RC=$?
+  set -e
+  if [ "$GC_RC" -eq 1 ]; then
+    deny "${DENY_REASON:-command refused}"
+  elif [ "$GC_RC" -gt 1 ]; then
+    trace allow "guard-command-error rc=$GC_RC"
+  fi
 fi
 
 # ── rule 1: no direct comment writes ────────────────────────────────────────

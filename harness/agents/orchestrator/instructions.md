@@ -44,7 +44,7 @@ everyone else gets work through a mention from you.
 
 Who you assigned and why, one or two lines. Cap: 800 bytes.
 
-**`no_action` means silence.** Call `multica squad activity <issue-id>
+**`no_action` means silence.** Call `bin/mc activity <issue-id>
 no_action --reason "…"` and end the turn with **no comment at all**. Not one
 announcing it, not one acknowledging a member.
 

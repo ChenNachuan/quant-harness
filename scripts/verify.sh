@@ -205,6 +205,7 @@ fi
 for f in \
   "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
   "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
+  "$WS/bin/mc" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
   "$WS/schemas/issue-context.schema.json" \
   "$WS/agents/dev/contract.yaml" \
@@ -243,6 +244,7 @@ fi
 
 for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
          "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
+         "$WS/bin/mc" \
          "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
          "$WS/tools/trace_writer.py"; do
   [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
@@ -318,7 +320,7 @@ fi
 
 for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
          harness/bin/orch-reconcile harness/bin/gate-bypass harness/bin/prod-approve \
-         harness/bin/third-party-review \
+         harness/bin/third-party-review harness/bin/mc \
          harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
     if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
@@ -418,11 +420,13 @@ else
   bad "gate denied an unrelated Bash command: $GATE_OUT"
 fi
 
-GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"multica issue comment list DEV-1"}}')"
+# A read is not a licence. `multica issue comment list` is the same CLI that
+# can create records, so it goes through bin/mc like everything else.
+GATE_OUT="$(gate_run '{"tool_name":"Bash","tool_input":{"command":"bin/mc comment-list DEV-1"}}')"
 if [ -z "$GATE_OUT" ]; then
-  ok "allows a read-only comment list"
+  ok "allows a read-only comment list through bin/mc"
 else
-  bad "gate denied a read-only comment list: $GATE_OUT"
+  bad "gate denied bin/mc comment-list: $GATE_OUT"
 fi
 
 GATE_OUT="$(gate_run 'not json at all')"
@@ -894,6 +898,85 @@ fi
 
 # The trace is the only way to tell a hook that allowed from a hook that never
 # ran. Assert it records both verdicts.
+# The CLI lockdown. `bin/mc` is an allow-list: an agent that can call `multica`
+# directly can invent any action the CLI offers. The matcher is its own file
+# with its own fixtures because this is the single point the lockdown rests on.
+echo "cli lockdown"
+if python3 -I harness/hooks/guard-command.py --self-test >/dev/null 2>&1; then
+  ok "guard-command matcher self-test"
+else
+  bad "guard-command matcher self-test failed"
+  python3 -I harness/hooks/guard-command.py --self-test 2>&1 | while read -r l; do note "$l"; done
+fi
+
+GC=harness/hooks/guard-command.py
+if python3 -I "$GC" --check 'multica issue status QUANT-1 done' >/dev/null 2>&1; then
+  bad "matcher allowed a raw multica call"
+else
+  ok "matcher denies a raw multica call"
+fi
+if python3 -I "$GC" --check 'grep multica README.md' >/dev/null 2>&1; then
+  ok "matcher allows the string in an argument position"
+else
+  bad "matcher denied grep multica README.md — a false positive here wedges every run"
+fi
+if python3 -I "$GC" --check 'gh pr create --title x --base main' >/dev/null 2>&1; then
+  bad "matcher allowed a PR aimed at main"
+else
+  ok "matcher denies a PR aimed at main"
+fi
+if python3 -I "$GC" --check 'gh pr create --base develop --title x' >/dev/null 2>&1; then
+  ok "matcher allows a PR aimed at the integration branch"
+else
+  bad "matcher denied a PR aimed at develop"
+fi
+
+# The hook must actually consult it. A matcher that exists and is not wired is
+# PAS-848 in its purest form. PreToolUse carries its verdict in the JSON
+# payload and exits 0 either way, so the assertion is on the payload.
+HC="$(printf '{"tool_name":"Bash","tool_input":{"command":"multica issue status X done"}}' \
+      | bash harness/hooks/guard-mention.sh 2>&1)"
+if printf '%s' "$HC" | grep -q '"permissionDecision": *"deny"'; then
+  ok "guard-mention denies a raw multica call"
+else
+  bad "guard-mention let a raw multica call through: $(printf '%s' "$HC" | tr -d '\n' | head -c 160)"
+fi
+HC="$(printf '{"tool_name":"Bash","tool_input":{"command":"grep multica README.md"}}' \
+      | bash harness/hooks/guard-mention.sh 2>&1)"
+if printf '%s' "$HC" | grep -q '"permissionDecision": *"deny"'; then
+  bad "guard-mention denied grep multica README.md — a false positive wedges every run"
+else
+  ok "guard-mention still allows unrelated Bash"
+fi
+
+# bin/mc's closed set: out-of-set verbs and flags exit 2 and print the set.
+if bash harness/bin/mc create x >/dev/null 2>&1; then
+  bad "mc accepted an out-of-set verb"
+else
+  ok "mc refuses an out-of-set verb"
+fi
+if bash harness/bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
+  bad "mc accepted an out-of-set flag"
+else
+  ok "mc refuses an out-of-set flag"
+fi
+if bash harness/bin/mc status QUANT-1 frobnicated >/dev/null 2>&1; then
+  bad "mc accepted a status outside the closed set"
+else
+  ok "mc refuses a status outside the closed set"
+fi
+if bash harness/bin/mc issue-get >/dev/null 2>&1; then
+  bad "mc accepted a missing positional"
+else
+  ok "mc refuses a missing positional"
+fi
+MCOUT="$(bash harness/bin/mc 2>&1 || true)"
+for want in issue-get comment-list status assign metadata activity runs; do
+  printf '%s' "$MCOUT" | grep -q "$want" \
+    && ok "mc lists the closed verb '$want'" \
+    || bad "mc's closed set is missing '$want'"
+done
+
 echo "hook trace"
 TRACE_LOG="$QUANT_CONTEXT_DIR/.hook-trace.log"
 rm -f "$TRACE_LOG"

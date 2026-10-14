@@ -13,7 +13,6 @@ multica:
   role: leader
   AGENT_PREFIX_TIERS: [core]
   skills:
-    - multica-cli
     - github-operation
     - code-navigation
     - grill-me
