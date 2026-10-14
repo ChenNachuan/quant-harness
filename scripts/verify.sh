@@ -1281,6 +1281,40 @@ if g23.check([ev("writeback", "plan", 1, field="assignment",
     bad.append("passed a task with no brief_ref")
 print("ok" if not bad else "; ".join(bad))
 ')
+# One role merges and one role writes done. The design has said so since the
+# beginning; without a gate it was a sentence with no consequence and every
+# close-out landed on a human.
+MO=$(python3 -I -c '
+import json, sys
+sys.path.insert(0, "harness")
+from gate import g24_finalize_monopoly as g24
+def ev(a, actor, seq, **d):
+    return {"action": a, "actor": actor, "phase": "P7", "seq": seq, "data": d}
+merged = ev("pr_merged", "finalize", 2,
+            url="https://github.com/o/r/pull/9", merge_commit_sha="abc")
+done = ev("writeback", "finalize", 3, field="status_done", value="done",
+          target="K", issue_id="K")
+bad = []
+if not g24.check([merged, done]).passed:
+    bad.append("refused the closer doing its job")
+if not g24.check([ev("pr_merged", "human", 2,
+                     url="u", merge_commit_sha="s")]).passed:
+    bad.append("refused a human closing by hand")
+if g24.check([ev("pr_merged", "dev", 2,
+                 url="u", merge_commit_sha="s"), done]).passed:
+    bad.append("let dev merge its own work")
+if g24.check([merged, ev("writeback", "orchestrator", 3,
+                         field="status_done", value="done",
+                         target="K", issue_id="K")]).passed:
+    bad.append("let the orchestrator declare done")
+print("ok" if not bad else "; ".join(bad))
+')
+if [ "$MO" = "ok" ]; then
+  ok "G24: only the closer merges and writes done"
+else
+  bad "monopoly gate: $MO"
+fi
+
 if [ "$AG" = "ok" ]; then
   ok "G23: an allocation must be dispatched, and must carry a brief_ref"
 else

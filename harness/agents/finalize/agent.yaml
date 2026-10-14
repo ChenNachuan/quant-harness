@@ -1,0 +1,11 @@
+name: finalize
+description: Closes an issue. The only role that merges and the only one that writes done.
+instructions: instructions.md
+
+multica:
+  server_name: Finalize
+  squad: dev-team
+  role: finalize
+  AGENT_PREFIX_TIERS: [core]
+  skills:
+    - github-operation

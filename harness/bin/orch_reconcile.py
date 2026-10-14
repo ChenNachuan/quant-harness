@@ -624,6 +624,17 @@ def _dispatch_finalize(iss: dict, sha: str) -> bool:
     # placeholder here would be a comment that wakes nobody.
     body = body.replace("__FINALIZE_UUID__", _resolve_agent_uuid("Finalize") or "")
     if not MENTION_RE.search(body):
+        # The mention UUID did not resolve — no server agent named `Finalize`.
+        # Silently returning False is what made every close-out land on a
+        # human: three failed attempts and then a quiet escalation. Say it,
+        # in the language the person reading it judges in.
+        add_escalation(
+            iss.get("id", ""),
+            "## TL;DR\n"
+            "收口派单失败：找不到名为 `Finalize` 的 agent，mention 发不出去。\n\n"
+            "**需要你决定**：在 Multica 建一条 `Finalize` 记录，或由你手工收口。",
+            "finalize dispatch could not resolve a roster uuid",
+        )
         return False
     try:
         add_comment(iss.get("id", ""), body)

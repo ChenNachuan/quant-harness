@@ -99,6 +99,7 @@ python3 gate/g20_dispatch_mention.py --workspace .
 python3 gate/g21_prompt_budget.py --workspace .
 python3 gate/g22_contract_wired.py --workspace .
 python3 gate/g23_assignment_dispatched.py --workspace .
+python3 gate/g24_finalize_monopoly.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```

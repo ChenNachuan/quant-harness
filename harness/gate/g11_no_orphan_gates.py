@@ -49,14 +49,7 @@ BOUNCE_TARGET = "human"
 
 # Deliberate, time-boxed exceptions. Without an expiry a whitelist becomes a
 # junk drawer and the gate stops meaning anything.
-_ALLOWED_ORPHAN_OWNERS: list[dict] = [
-    {"gate": "G18", "owner": "finalize", "issue_id": "v3-⑦",
-     "expires_at": "2026-12-31",
-     "reason": "the finalize agent does not exist yet (v3 item ⑦). G18 "
-               "declares it as an owner on purpose: production approvals are "
-               "exactly what a close-out must check, and dropping the owner "
-               "now would mean nobody has to wire it later."},
-]
+_ALLOWED_ORPHAN_OWNERS: list[dict] = []
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 

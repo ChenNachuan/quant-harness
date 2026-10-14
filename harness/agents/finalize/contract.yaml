@@ -1,0 +1,23 @@
+name: finalize
+
+inputs_required:
+  - key: mr_url
+    kind: metadata
+    from: dev
+  - key: merge_commit_sha
+    kind: metadata
+    from: orchestrator
+  - key: ac_checklist
+    kind: metadata
+    from: plan
+
+produces_required:
+  - key: pr_merged
+    kind: trace_event
+  - key: status_done
+    kind: metadata
+
+# Terminal. There is no next seat: after this the issue is closed. Anything
+# that looks like a handoff out of here is a routing mistake.
+hand_off_to:
+  - orchestrator

@@ -13,3 +13,4 @@ members:
   - dev-debug
   - test
   - review
+  - finalize

@@ -40,17 +40,7 @@ BOUNCE_TARGET = "human"
 REQUIRED_SECTIONS = ("inputs_required", "produces_required", "hand_off_to")
 CALL_MARKERS = ("gate/contract.py", "gate/contract ")
 
-# Hand-offs to a role that does not exist yet, time-boxed. The alternative is
-# either dropping the intent (and nothing forcing it back) or leaving it
-# unwired forever. Same reasoning as G11's orphan allowances.
-_PLANNED_HAND_OFFS: list[dict] = [
-    {"target": "finalize", "issue_id": "v3-finalize",
-     "expires_at": "2026-12-31",
-     "reason": "the finalize role is designed and not yet built. It is the "
-               "only seat allowed to merge or write `done`, so the contracts "
-               "that should hand to it declare that now rather than adding "
-               "it back by hand later."},
-]
+_PLANNED_HAND_OFFS: list[dict] = []
 
 
 def _hand_off_targets(text: str) -> list[str]:
