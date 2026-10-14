@@ -8,6 +8,7 @@ description: Software delivery end to end — implement, debug, verify, review.
 instructions: dev-team.md
 leader: orchestrator
 members:
+  - plan
   - dev
   - dev-debug
   - test

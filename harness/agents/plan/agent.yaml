@@ -1,0 +1,12 @@
+name: plan
+description: Turns an issue into an executable iteration plan — delivery mode, dependency topology, acceptance criteria, and the knowledge it depends on.
+instructions: instructions.md
+
+multica:
+  server_name: Plan
+  squad: dev-team
+  role: plan
+  AGENT_PREFIX_TIERS: [core, worker]
+  skills:
+    - github-operation
+    - code-navigation

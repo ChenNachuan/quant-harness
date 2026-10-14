@@ -48,6 +48,7 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G13 | `gate/g13_blocked_reason.py` | blocked as a way out rather than a finding | all five |
 | G14 | `gate/g14_test_authenticity.py` | a test that cannot fail | all five |
 | G15 | `gate/g15_finalize_hard.py` | a close-out any of the five objective checks would refuse | all five |
+| G16 | `gate/g16_plan_feasibility.py` | an infeasible plan, or one that files a mode it did not recommend | plan, orchestrator, dev, dev-debug |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -303,6 +304,22 @@ after the dispatch actually succeeded.
 
 Deferring is fine. Deferring *silently* is not: a hit on the dispatch cap
 posts a comment saying so.
+
+## G16 — a plan has to be feasible, and it has to be the plan it recommends
+
+**拦什么.** `delivery_mode` outside the four-value enum · `complete_single_turn`
+claimed while the estimate is over 90 minutes · a single-turn plan carrying
+more than one iteration · a mode that differs from `recommended_mode` with no
+`override_reason` · a missing or non-numeric estimate.
+
+**怎么实现.** Reads `plan_finalized` trace events. The 90-minute budget is a
+hard number shared with `agents/plan/instructions.md`; if the two ever
+disagree, the planner believes it passed and this gate refuses — change them
+together or not at all. A run with no `plan_finalized` passes: not every run
+plans, and a gate that fails the absence of work is a gate nobody can use.
+
+**对应文件.** `gate/g16_plan_feasibility.py` · `tools/trace_writer.py`
+(`plan_finalized`) · `agents/plan/instructions.md` · `agents/plan/contract.yaml`.
 
 ## Adding a gate
 

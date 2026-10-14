@@ -226,10 +226,11 @@ do
 done
 
 NGATES="$(find "$WS/gate" -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
-if [ "$NGATES" -eq 15 ]; then
-  ok "assembled all 15 gate modules"
+NSRC="$(find harness/gate -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$NGATES" -eq "$NSRC" ] && [ "$NGATES" -ge 15 ]; then
+  ok "assembled all $NGATES gate modules"
 else
-  bad "assembled $NGATES gate modules, expected 15"
+  bad "assembled $NGATES gate modules, expected $NSRC (and at least 15)"
 fi
 
 if find "$WS/tools" "$WS/gate" -type d -name __pycache__ 2>/dev/null | grep -q .; then
@@ -835,7 +836,22 @@ for g in harness/gate/g[0-9][0-9]_*.py; do
     while read -r l; do note "$l"; done < /tmp/quant-gate-selftest.$$
   fi
 done
-[ "$NGATE" -eq 15 ] && ok "15 gate modules present" || bad "found $NGATE gate modules, expected 15"
+# The ids must run G01..GN with no gap and no duplicate — a gate that skipped
+# its number is a gate nobody looks for.
+GAP="$(python3 -I - <<'PY'
+import re, sys
+from pathlib import Path
+ids = sorted(int(m.group(1)) for p in Path("harness/gate").glob("g[0-9][0-9]_*.py")
+             for m in [re.match(r"g(\d+)_", p.name)] if m)
+want = list(range(1, len(ids) + 1))
+print("ok" if ids == want else f"ids {ids} do not run 1..{len(ids)}")
+PY
+)"
+if [ "$GAP" = "ok" ] && [ "$NGATE" -ge 15 ]; then
+  ok "$NGATE gate modules present, ids run G01..G$(printf '%02d' "$NGATE")"
+else
+  bad "gate ids inconsistent: $GAP (count=$NGATE)"
+fi
 rm -f /tmp/quant-gate-selftest.$$
 
 # G11/G12 decide from the harness tree, not from a trace. Run them against

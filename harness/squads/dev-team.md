@@ -11,6 +11,11 @@ only what that protocol does not say.
 
 ## How the work is divided
 
+- **Plan decides how work is cut, not who does it.** When an issue is large or
+  coupled across submodules, Plan turns it into an iteration plan — a delivery
+  mode, a dependency order, the acceptance criteria, and the KB facts the
+  change rests on. Small self-contained changes skip Plan and go straight to
+  Dev; a plan for a one-turn change is overhead, not rigour.
 - A coding change is not sliced across agents. Dev owns the whole change; Test
   and Review are separate passes over finished work, not co-authors of it.
   The roles differ because their prompts and invariants differ, not because a

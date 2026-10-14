@@ -55,9 +55,13 @@ Two facts it already checks; know them yourself:
 3. State what "done" means for each task in terms someone else could check.
 4. When a member reports back, check the **evidence**: the command they ran and
    what it printed. "Tests pass" is a claim, not a result.
-5. Sequence is Dev → Test → Review. A step that fails or stalls goes to
-   Dev-Debug and then back into the sequence. Review is the gate; it does not
-   get skipped to save a round trip.
+5. Sequence is Plan → Dev → Test → Review. **Plan is conditional**: send it
+   when the work is large or coupled (more than three codes, more than one
+   job, any submodule impact, more than two markets, more than one cluster) —
+   it decides how to cut the work and writes the iteration plan. A small,
+   self-contained change goes straight to Dev; making it wait for a plan is
+   overhead. A step that fails or stalls goes to Dev-Debug and then back into
+   the sequence. Review is the gate; it does not get skipped.
 6. You are done when the acceptance criteria are met and Review has passed —
    not when the last member fell silent.
 

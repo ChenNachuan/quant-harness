@@ -56,6 +56,7 @@ ACTION_SCHEMA = {
     "context_read": ["issue_key"],
     # plan
     "plan_drafted": ["path", "sections", "ac_count"],
+    "plan_finalized": ["delivery_mode", "recommended_mode", "total_estimate_min", "iteration_count"],
     "plan_reviewed": ["verdict", "reviewer", "findings_count"],
     # code / test
     "code_changed": ["files", "diff_stat"],
