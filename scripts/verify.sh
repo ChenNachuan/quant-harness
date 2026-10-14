@@ -1008,6 +1008,76 @@ for g in g11_no_orphan_gates g12_gates_wired; do
   fi
 done
 
+# Bounce routing: a gate that stops a run and names nobody parks it. Every
+# gate must declare a BOUNCE_TARGET inside the closed enum, and finalize's
+# HARD_GATE_TO_BOUNCE must cover every hard check it runs.
+BOUNCE="$(python3 -I - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path("harness")))
+from gate import _lib
+from gate import finalize as fin
+
+bad = []
+for mod in _lib.iter_gate_modules():
+    t = getattr(mod, "BOUNCE_TARGET", None)
+    if t not in _lib.BOUNCE_TARGETS:
+        bad.append(f"{mod.GATE_ID}: BOUNCE_TARGET={t!r}")
+
+ran = {r["name"] for r in fin.run_all([], use_gh=False)}
+mapped = set(fin.HARD_GATE_TO_BOUNCE)
+if ran != mapped:
+    bad.append(f"finalize checks {sorted(ran)} map to {sorted(mapped)}")
+for hid, row in fin.HARD_GATE_TO_BOUNCE.items():
+    if row["bounce_to"] not in _lib.BOUNCE_TARGETS:
+        bad.append(f"finalize {hid}: bounce_to={row['bounce_to']!r}")
+    if not row.get("reject_reason"):
+        bad.append(f"finalize {hid}: no reject_reason")
+
+# An override outside the enum must fall back to the module default. A bounce
+# to a role nobody runs is a bounce into the void.
+class _Mod:
+    GATE_ID = "G1"
+    BOUNCE_TARGET = "dev"
+
+r = _lib.GateResult(gate="G1", passed=False, detail={"bounce_to": "the-void"})
+if _lib.resolve_bounce(_Mod, r) != "dev":
+    bad.append("resolve_bounce let an off-enum override through")
+r2 = _lib.GateResult(gate="G1", passed=False, detail={"bounce_to": "plan"})
+if _lib.resolve_bounce(_Mod, r2) != "plan":
+    bad.append("resolve_bounce ignored a valid override")
+
+print("ok" if not bad else "; ".join(bad))
+PY
+)"
+if [ "$BOUNCE" = "ok" ]; then
+  ok "every gate names a BOUNCE_TARGET; finalize routes all hard checks"
+else
+  bad "bounce routing incomplete: $BOUNCE"
+fi
+
+# The routing has to come out of the tool, not only live in a constant. A gate
+# that fails must print an addressee, and finalize must name the first failure's
+# reject_reason and bounce_to.
+BT="$(mktemp -d)"
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor dev \
+  --action task_started --data '{"issue_key":"K","agent":"dev","role":"dev"}' >/dev/null 2>&1
+python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
+G3JSON="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+if printf '%s' "$G3JSON" | grep -q '"bounce_to": *"dev"'; then
+  ok "a failing gate emits its bounce_to"
+else
+  bad "a failing gate emits no bounce_to: $(printf '%s' "$G3JSON" | tr -d '\n' | head -c 160)"
+fi
+FJSON="$(python3 -I harness/gate/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$FJSON" | grep -q '"bounce_to": *"dev"' && printf '%s' "$FJSON" | grep -q '"reject_reason"'; then
+  ok "a failing finalize run names reject_reason and bounce_to"
+else
+  bad "finalize emits no routing: $(printf '%s' "$FJSON" | tr -d '\n' | head -c 200)"
+fi
+rm -rf "$BT"
+
 # verdict.py / finalize.py against fixture traces. The agent never grades
 # itself: fixture C is an agent that changed code and stopped without
 # running a test, and the verdict must be reject with the missing action

@@ -38,6 +38,7 @@ GATE_ID = "G17"
 GATE_NAME = "ctx_judgement_written"
 GATE_OWNERS = ("plan", "dev", "dev-debug", "test", "review", "orchestrator")
 GATE_STOPS = "a run that did work and left nothing the next agent could learn from"
+BOUNCE_TARGET = "dev"
 
 # Events that mean the agent did something worth writing down. A run of pure
 # bookkeeping — reading, dispatching, recording — is not judged by this gate.
@@ -122,7 +123,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
             hint="`bin/ctx summary <key> --agent <you> --text \"…\"` or "
                  "`bin/ctx note <key> --agent <you> --text \"…\"` — the log entry "
                  "post-comment writes is not this",
-            detail={"missing": missing, "ctx_found": True},
+            # Which actor skipped the write-up is only known here, so name
+            # them rather than falling back to the module default.
+            detail={"missing": missing, "ctx_found": True, "bounce_to": missing[0]},
         )
     return GateResult(
         gate=GATE_ID, passed=True,

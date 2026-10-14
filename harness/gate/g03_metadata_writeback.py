@@ -22,6 +22,7 @@ GATE_ID = "G3"
 GATE_NAME = "phase_outputs_written_back"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
 GATE_STOPS = "delivering work that never reaches the issue record"
+BOUNCE_TARGET = "dev"
 
 
 def check(events: list[dict], workspace=None) -> GateResult:

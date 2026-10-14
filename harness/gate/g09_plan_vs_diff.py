@@ -28,6 +28,7 @@ GATE_ID = "G9"
 GATE_NAME = "plan_matches_diff"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "review")
 GATE_STOPS = "a plan that says one thing and a diff that does another"
+BOUNCE_TARGET = "plan"
 
 SECTION_RE = re.compile(r"^\s{0,3}#{1,6}\s+(files?|changed|改动|文件|变更)\s*$", re.I)
 BULLET_RE = re.compile(r"^\s*[-*+]\s+")

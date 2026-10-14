@@ -44,6 +44,7 @@ GATE_ID = "G16"
 GATE_NAME = "plan_feasibility"
 GATE_OWNERS = ("plan", "orchestrator", "dev", "dev-debug")
 GATE_STOPS = "an infeasible plan, or one that files a mode it did not recommend"
+BOUNCE_TARGET = "plan"
 
 # The closed set. A fifth value is not a new plan shape, it is a typo.
 DELIVERY_MODES = (

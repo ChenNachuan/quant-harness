@@ -24,6 +24,7 @@ GATE_ID = "G2"
 GATE_NAME = "pr_lifecycle"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug")
 GATE_STOPS = "declaring done right after opening a PR, or writing a merge sha before the merge"
+BOUNCE_TARGET = "orchestrator"
 
 MERGE_CLAIM_FIELDS = ("merge_commit_sha", "merge_sha", "done", "status", "state")
 POST_PR_EVIDENCE = ("test_run", "review_verdict", "handoff_enqueued", "pr_merged",

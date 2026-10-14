@@ -30,6 +30,7 @@ GATE_ID = "G14"
 GATE_NAME = "unit_test_authenticity"
 GATE_OWNERS = ("dev", "dev-debug", "test")
 GATE_STOPS = "tests that cannot fail: no assert, no import of the code under test, or inflated case counts"
+BOUNCE_TARGET = "test"
 
 # Modules a test may import without touching anything real.
 STDLIBISH = {

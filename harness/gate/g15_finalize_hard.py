@@ -25,6 +25,7 @@ GATE_ID = "G15"
 GATE_NAME = "finalize_hard_checks"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
 GATE_STOPS = "a close-out that any of the five objective checks would refuse"
+BOUNCE_TARGET = "finalize"
 
 
 def check(events: list[dict], workspace=None) -> GateResult:

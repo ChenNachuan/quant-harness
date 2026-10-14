@@ -24,6 +24,7 @@ GATE_ID = "G7"
 GATE_NAME = "verdict_from_external_facts"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
 GATE_STOPS = "an agent grading its own work and calling it a pass"
+BOUNCE_TARGET = "review"
 
 PASS_WORDS = {"pass", "passed", "approve", "approved", "ok", "done"}
 APPROVED = {"approved", "approved_with_caveats"}

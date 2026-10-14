@@ -18,6 +18,11 @@ exit 0 all five pass · exit 1 any failed · exit 2 refused
 
 H1 reaches GitHub through `gh` when it can. Offline it validates the URL shape
 and reports UNVERIFIED rather than passing on nothing.
+
+Every failure carries `reject_reason` and `bounce_to` from
+`HARD_GATE_TO_BOUNCE` — a check that fails and names nobody parks the run.
+All five are computed and kept; only the first one's routing is handed out,
+because bouncing to five places at once is not a plan.
 """
 
 from __future__ import annotations
@@ -38,6 +43,36 @@ PR_URL_RE = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+$")
 FORBIDDEN = {"main", "master"}
 APPROVED = {"approved", "approved_with_caveats"}
 MAX_ROUNDS = 3
+
+# Where each hard-gate failure goes, and what the reject is called. A check
+# that fails and says nothing about the next step leaves the run parked — the
+# gate stopped the close-out and nobody was told to pick the work up. The
+# names here are the ones a runner and a report share; the README table is a
+# rendering of this, not the other way round.
+HARD_GATE_TO_BOUNCE: dict[str, dict] = {
+    "H1": {"name": "mr_status", "reject_reason": "mr_not_merged",
+           "bounce_to": "orchestrator",
+           "why": "an unmerged MR is the orchestration layer's to resolve"},
+    "H2": {"name": "review_verdict", "reject_reason": "review_not_approved",
+           "bounce_to": "review",
+           "why": "the grade is the thing in dispute, so it goes back for re-grading"},
+    "H3": {"name": "metadata_complete", "reject_reason": "metadata_missing",
+           "bounce_to": "dev",
+           "why": "the field that never reached the issue record is dev's to write"},
+    "H4": {"name": "no_open_blocked", "reject_reason": "mr_violation",
+           "bounce_to": "dev",
+           "why": "an uncleared block on an MR is something dev has to clear"},
+    "H5": {"name": "loop_iteration", "reject_reason": "loop_exhausted",
+           "bounce_to": "orchestrator",
+           "why": "after the cap this is a decision, not another attempt"},
+}
+
+for _hid, _row in HARD_GATE_TO_BOUNCE.items():
+    if _row["bounce_to"] not in _lib.BOUNCE_TARGETS:
+        raise RuntimeError(
+            f"HARD_GATE_TO_BOUNCE[{_hid}] bounce_to {_row['bounce_to']!r} "
+            f"is not one of {list(_lib.BOUNCE_TARGETS)}"
+        )
 
 
 def _gh_pr(url: str) -> dict | None:
@@ -190,7 +225,21 @@ CHECKS = (
 
 
 def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
-    return [c(events, use_gh) for c in CHECKS]
+    """Run every hard check and attach the routing to each result.
+
+    A failure that carries `bounce_to` and `reject_reason` can be acted on by
+    a runner; one that only carries "FAIL" has to be read by a person first.
+    """
+    out = []
+    for c in CHECKS:
+        r = c(events, use_gh)
+        route = HARD_GATE_TO_BOUNCE.get(r.get("name", ""), {})
+        if route:
+            r["check_name"] = route["name"]
+            r["reject_reason"] = route["reject_reason"]
+            r["bounce_to"] = route["bounce_to"]
+        out.append(r)
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -210,13 +259,25 @@ def main(argv: list[str] | None = None) -> int:
     results = run_all(events, use_gh=not a.no_gh)
     failed = [r for r in results if not r["passed"]]
 
+    # All failures are computed and kept, but the routing names only the first
+    # one: bouncing to five places at once is not a plan.
+    first = failed[0] if failed else None
+
     if a.json:
-        print(json.dumps({"passed": not failed, "checks": results},
-                         ensure_ascii=False, indent=2))
+        print(json.dumps({
+            "passed": not failed,
+            "checks": results,
+            "first_fail": first.get("name") if first else None,
+            "reject_reason": first.get("reject_reason") if first else None,
+            "bounce_to": first.get("bounce_to") if first else None,
+        }, ensure_ascii=False, indent=2))
     else:
         for r in results:
             mark = "ok  " if r["passed"] else "FAIL"
             print(f"{mark} {r['name']} {r['evidence']}")
+        if first:
+            print(f"     reject_reason: {first.get('reject_reason', 'other')}")
+            print(f"     bounce_to: {first.get('bounce_to', _lib.DEFAULT_BOUNCE_TARGET)}")
     return 1 if failed else 0
 
 

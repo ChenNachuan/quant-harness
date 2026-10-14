@@ -23,6 +23,7 @@ GATE_ID = "G6"
 GATE_NAME = "ac_completeness"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
 GATE_STOPS = "handing over work that covers only part of the acceptance criteria"
+BOUNCE_TARGET = "dev"
 
 # Each of these is one concrete piece of evidence that a criterion was met.
 EVIDENCE_EVENTS = ("test_run", "review_verdict", "iteration_completed", "hard_gates_run")

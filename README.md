@@ -461,6 +461,8 @@ evidence_ref: <指向 mr_entries[i] / metadata field / comment id>
 
 ### 9.4 打回路由（`HARD_GATE_TO_BOUNCE`）
 
+**这张表是 `gate/finalize.py` 里 `HARD_GATE_TO_BOUNCE` 的渲染，不是它的来源。** 数据在那里，改这里不会改行为。
+
 | 门 FAIL | reject_reason | bounce_to | 为什么 |
 | --- | --- | --- | --- |
 | `mr_status` | `mr_not_merged` | orchestrator | MR 没合入是编排层的事 |
@@ -468,7 +470,7 @@ evidence_ref: <指向 mr_entries[i] / metadata field / comment id>
 | `metadata_complete` | `metadata_missing` | dev | dev 补字段 |
 | `no_open_blocked` | `mr_violation` | dev | dev 修 |
 | `loop_iteration` | `loop_exhausted` | orchestrator | 熔断，编排层决策 |
-| `terminal_intent` | `other` | orchestrator | 走错通道是编排问题 |
+| `terminal_intent` | `other` | orchestrator | 走错通道是编排问题（H7，未落地） |
 
 AC 主判的 reject 按 AC 类别映射（数据覆盖→test / 代码合规→review / 拆分不清→plan / 代码 bug→dev），LLM 可 override 但必须在 report 里写 override reason。
 
@@ -723,10 +725,15 @@ passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，�
 
 `agents.<name>.notes` 同样滚动（每人 10 条、单条 400 字符）。任一截断真正丢内容时置 `summary.stale=true`，读方必须回退到原始 comment。**G17 `ctx_coverage`** 强制"干了活就必须留下判断"：有 work 事件却没写 `summary.per_agent.<me>` 也没写 `agents.<me>.notes` 的 run 直接 FAIL——`post-comment` 代写的 `log[]` 不算数。`ctx brief` 是唤醒时替代读全量 comment 的降本视图。**真正的成本杠杆在这里，不在 prompt 字节。**
 
-### 待落地（按优先级）
-
-**④ 门失败的打回路由（`HARD_GATE_TO_BOUNCE`）**
+**④ ✅ 门失败的打回路由（`HARD_GATE_TO_BOUNCE`）**
 17 个门 + finalize 都有 `GATE_STOPS`，但没看到"stop 之后回哪"的映射。→ 给每个门声明 `bounce_target`，否则失败只会停在原地等人。
+→ **已落地**：每个门声明 `BOUNCE_TARGET`，取自封闭枚举（`plan` / `dev` / `dev-debug` / `test` / `review` / `orchestrator` / `finalize` / `human`）。`human` 不是设计失败——G11/G12 改的是 harness 本身，agent 改不了，指名到人是诚实答案。**G11 增列"缺 `BOUNCE_TARGET` 或越界即 FAIL"**，路由从注释变成契约。CLI 失败时打印 `bounce_to`，`--json` 落在 `detail.bounce_to`。
+
+检查可以在运行时改路由：把 `bounce_to` 放进 `GateResult.detail`。G17 这么做——"谁没写判断"只有检查时才知道，所以回给那个 actor 而不是笼统的 `dev`。越界值回落到模块默认值：**弹给一个没人跑的角色，等于弹进虚空。**
+
+`gate/finalize.py` 的 `HARD_GATE_TO_BOUNCE` 把 §9.4 的表格从散文变成数据（`H1`→`mr_not_merged`/`orchestrator`，`H2`→`review_not_approved`/`review`，`H3`→`metadata_missing`/`dev`，`H4`→`mr_violation`/`dev`，`H5`→`loop_exhausted`/`orchestrator`）。全部 FAIL 都算出来留档，但**只报 `first_fail` 的路由**——同时弹五个地方不是计划。
+
+### 待落地（按优先级）
 
 **⑤ 给人类的逃生舱（escape hatch）**
 机械化程度越高，越需要"记录在案的人工 override"。我们只有 comment 层的 `--force`。→ 加 issue 级的 gate bypass 标记（写进 metadata + trace），finalize 能看到是谁、为什么绕的。否则某个门误判时整条 issue 会死锁。
@@ -735,7 +742,7 @@ passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，�
 量化交易平台的 harness 必须有生产写操作的审批门。→ 加一类"高危操作需 metadata 里有人工 approve 记录才放行"的门（backfill 回刷必须人工 approve、生产 DDL 必须 `archery_approvals` 留痕）。G10 挡住了 PR 指向 main，但写生产数据 / merge 到生产分支 / 触发重算这类不可逆外部副作用没有门。
 
 **⑦ finalize 补齐**
-H6 `kb_writeback_complete`、H7 `terminal_intent_consistency`（反洗单）；两种模式 + 三级 `verification_level`（**伪填 `full` 等于销毁审计线索**）；AC 主判 `unclear = reject`；`HARD_GATE_TO_BOUNCE` 表。
+H6 `kb_writeback_complete`、H7 `terminal_intent_consistency`（反洗单）；两种模式 + 三级 `verification_level`（**伪填 `full` 等于销毁审计线索**）；AC 主判 `unclear = reject`。打回路由已在 ④ 落地，这里只需给 H6/H7 补上 `HARD_GATE_TO_BOUNCE` 行。
 
 **⑧ 二审落成确定性门**（见第十节）
 `gate/gNN_thirdparty_review.py` 包 ocr，作为 finalize 的第 8 道硬门；配 `HARD_GATE_TO_BOUNCE` 打回 dev；severity→verdict 阈值显式定义并进 trace。**不建 second-review agent。** 三个坑：用 ocr default 模式（delegation 模式会让审查回到 agent 自己上下文，独立性丧失）；低 recall 决定了它不能独自当关，必须配 AC 覆盖门兜底。

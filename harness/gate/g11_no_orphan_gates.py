@@ -12,8 +12,14 @@ to reference it. An owner that genuinely should not is entered in
 `_ALLOWED_ORPHAN_OWNERS` with an issue id, an expiry and a reason; an expired
 entry is a failure, which forces the backlog to be cleared rather than parked.
 
+It also checks `BOUNCE_TARGET`. `GATE_STOPS` names what the gate refuses;
+`BOUNCE_TARGET` names who picks the work back up. A gate with one and not the
+other parks the run — it fails, and then nothing happens, because nobody was
+told to act. That is the difference between a gate and a wall.
+
 Refuses: a gate with no GATE_OWNERS · an owner that never references its gate ·
-an orphan-allowance whose expiry has passed.
+an orphan-allowance whose expiry has passed · a missing or off-enum
+BOUNCE_TARGET.
 """
 
 from __future__ import annotations
@@ -26,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gate._lib import (  # noqa: E402
+    BOUNCE_TARGETS,
     Case,
     GateResult,
     assemble_prompt,
@@ -38,6 +45,7 @@ GATE_ID = "G11"
 GATE_NAME = "no_orphan_gates"
 GATE_OWNERS = ("orchestrator",)
 GATE_STOPS = "a gate that is defined but never wired into the prompt that should call it"
+BOUNCE_TARGET = "human"
 
 # Deliberate, time-boxed exceptions. Without an expiry a whitelist becomes a
 # junk drawer and the gate stops meaning anything.
@@ -84,19 +92,36 @@ def find_orphans(gate_specs: list[dict], prompts: dict[str, str],
     return out
 
 
+def find_bounce_problems(mods) -> list[str]:
+    """Every gate must name who absorbs its failure. Pure, so it is testable."""
+    out: list[str] = []
+    for mod in mods:
+        gid = getattr(mod, "GATE_ID", "?")
+        name = getattr(mod, "__name__", "?")
+        bounce = getattr(mod, "BOUNCE_TARGET", None)
+        if not bounce:
+            out.append(f"{gid} ({name}) declares no BOUNCE_TARGET — a failure would park the run")
+        elif bounce not in BOUNCE_TARGETS:
+            out.append(f"{gid} ({name}) BOUNCE_TARGET {bounce!r} is not one of {list(BOUNCE_TARGETS)}")
+    return out
+
+
 def check(events: list[dict], workspace=None) -> GateResult:
     del events  # this gate inspects the harness, not a run
     today = _dt.date.today().isoformat()
     problems: list[str] = []
 
     specs: list[dict] = []
-    for mod in iter_gate_modules():
+    mods = list(iter_gate_modules())
+    for mod in mods:
         gid = getattr(mod, "GATE_ID", "?")
         owners = tuple(getattr(mod, "GATE_OWNERS", ()) or ())
         if not owners:
             problems.append(f"{gid} ({mod.__name__}) declares no GATE_OWNERS")
             continue
         specs.append({"gate_id": gid, "module": mod.__name__, "owners": owners})
+
+    problems.extend(find_bounce_problems(mods))
 
     prompts: dict[str, str] = {}
     for d in iter_agent_dirs():
@@ -177,7 +202,33 @@ def self_test() -> list[Case]:
              {"dev": "nothing", "test": wired["test"]},
              [{"gate": "G9", "owner": "dev", "issue_id": "Q-1",
                "expires_at": "2020-01-01", "reason": "stale"}], False),
+    ] + [
+        # Bounce routing: a gate that stops a run and names nobody parks it.
+        _bounce_case("bounce-named", "dev", True),
+        _bounce_case("bounce-missing", None, False),
+        _bounce_case("bounce-off-enum", "the-void", False),
     ]
+
+
+def _bounce_case(label: str, target, expect_pass: bool) -> Case:
+    """A stand-in gate module with the given BOUNCE_TARGET (absent if None)."""
+
+    class _Mod:
+        GATE_ID = "G9"
+        __name__ = "gate.g09_plan_vs_diff"
+
+    mod = _Mod()
+    if target is not None:
+        mod.BOUNCE_TARGET = target
+
+    def probe(_events, _ws, _m=mod):
+        problems = find_bounce_problems([_m])
+        return GateResult(
+            gate=GATE_ID, passed=not problems,
+            evidence="; ".join(problems) or "bounce target named",
+        )
+
+    return Case(label, [], expect_pass, check_fn=probe)
 
 
 if __name__ == "__main__":

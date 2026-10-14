@@ -182,16 +182,19 @@ H1).
 ## G11 — the gate that guards the gates
 
 **拦什么.** A gate module with no `GATE_OWNERS`. An owner whose assembled
-prompt never cites its gate. An orphan-allowance whose expiry has passed.
+prompt never cites its gate. An orphan-allowance whose expiry has passed. A
+missing or off-enum `BOUNCE_TARGET`.
 
 **怎么实现.** Each module declares the agents whose prompt must reference it.
 Every declared owner is checked, not merely "somewhere in the repo". A genuine
 exception goes in `_ALLOWED_ORPHAN_OWNERS` with `issue_id`, `expires_at` and
 `reason`; an expired entry is itself a failure, so the backlog is cleared rather
-than parked.
+than parked. The same walk checks `BOUNCE_TARGET`: see **Where a failure goes**
+below for why a gate that refuses and names nobody is not a gate but a wall.
 
-**对应文件.** `gate/g11_no_orphan_gates.py` · `gate/_lib.py` (`iter_gate_modules`,
-`assemble_prompt`) · `prompts/_prefix.core.md` (the shared gate index).
+**对应文件.** `gate/g11_no_orphan_gates.py` (`find_bounce_problems`) ·
+`gate/_lib.py` (`iter_gate_modules`, `assemble_prompt`, `BOUNCE_TARGETS`) ·
+`prompts/_prefix.core.md` (the shared gate index).
 
 ## G12 — naming a gate is not calling it
 
@@ -409,12 +412,53 @@ actor is not judged.
 **对应文件.** `gate/g17_ctx_coverage.py` · `bin/ctx` (`summary`, `note`) ·
 `prompts/_prefix.worker.md`.
 
+## Where a failure goes
+
+`GATE_STOPS` says what a gate refuses. It does not say what happens next, and
+without that a failure is only a wall: the run stops, and then nothing happens,
+because nobody was told to pick the work up.
+
+So every gate also declares `BOUNCE_TARGET` — a closed enum, the same one the
+roles come from:
+
+| Target | Takes |
+|---|---|
+| `plan` | an infeasible plan, plan/diff drift, a plan that needs amending |
+| `dev` | the code, the diff, the missing write-back, the retarget, an unsubstantiated block |
+| `dev-debug` | a real defect found while working, to be root-caused |
+| `test` | a test that is missing, fake, or not measuring what it claims |
+| `review` | a grade that needs an external eye |
+| `orchestrator` | sequencing, lifecycle, loop-breaking, dispatch decisions |
+| `finalize` | the close-out is what was refused |
+| `human` | the harness itself has to change — agents cannot edit the harness |
+
+`human` is not a failure mode of the design. G11 and G12 are about harness
+definitions; an agent cannot fix those, and pretending otherwise is how a run
+spins. Naming a person is the honest answer.
+
+A check that knows better than its module default overrides the target per case
+by putting `bounce_to` in `GateResult.detail`. G17 does this: which actor left
+no judgement is only knowable at check time, so it bounces to that actor rather
+than to the module's generic `dev`. An override outside the enum falls back to
+the module default — a bounce to a role nobody runs is a bounce into the void.
+
+`gate/finalize.py` carries the same mapping for its hard checks as
+`HARD_GATE_TO_BOUNCE`: `H1` → `mr_not_merged`/`orchestrator`, `H2` →
+`review_not_approved`/`review`, `H3` → `metadata_missing`/`dev`, `H4` →
+`mr_violation`/`dev`, `H5` → `loop_exhausted`/`orchestrator`. Every failure is
+computed and kept, but only the **first** failure's routing is handed out —
+bouncing to five places at once is not a plan.
+
+G11 fails a gate with no `BOUNCE_TARGET` or one outside the enum. That is what
+turns the routing from a comment into a contract.
+
 ## Adding a gate
 
 1. Write `gate/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,
-   `GATE_STOPS`, `check`, `self_test`.
+   `GATE_STOPS`, `BOUNCE_TARGET`, `check`, `self_test`.
 2. Declare the owners that must call it.
-3. Add a real invocation line to `prompts/_prefix.core.md`.
-4. Document it here.
+3. Declare where its failures go, from the closed enum.
+4. Add a real invocation line to `prompts/_prefix.core.md`.
+5. Document it here.
 
-Skip (3) and G12 fails. Skip (2) and G11 fails. That is the point.
+Skip (4) and G12 fails. Skip (2) or (3) and G11 fails. That is the point.

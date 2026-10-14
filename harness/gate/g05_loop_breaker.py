@@ -24,6 +24,7 @@ GATE_ID = "G5"
 GATE_NAME = "loop_failure_breaker"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test")
 GATE_STOPS = "the same operation failing over and over without escalating"
+BOUNCE_TARGET = "orchestrator"
 
 MAX_ATTEMPTS_PER_OPERATION = 3
 MAX_ITERATION_ROUNDS = 3

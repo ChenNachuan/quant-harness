@@ -3,10 +3,11 @@
 
 Every gate is a module exposing:
 
-    GATE_ID      "G7"
-    GATE_NAME    "verdict_from_external_facts"
-    GATE_OWNERS  ("dev", "dev-debug", ...)     # agents whose prompt must cite it
-    GATE_STOPS   "what this gate refuses"      # one line, used by the rules doc
+    GATE_ID       "G7"
+    GATE_NAME     "verdict_from_external_facts"
+    GATE_OWNERS   ("dev", "dev-debug", ...)    # agents whose prompt must cite it
+    GATE_STOPS    "what this gate refuses"     # one line, used by the rules doc
+    BOUNCE_TARGET "dev"                        # who absorbs the failure
     check(events, workspace) -> GateResult
     self_test() -> list[Case]                  # fixtures, so verify.sh can run it
 
@@ -18,7 +19,11 @@ and nothing else. `run_cli` supplies the uniform command line:
       exit 0 all fixtures behaved · exit 1 a fixture disagreed
 
 G11 reads GATE_OWNERS across this package; a gate that does not declare its
-owners is an orphan gate, which is itself a failure (PAS-848/850).
+owners is an orphan gate, which is itself a failure (PAS-848/850). It also
+checks BOUNCE_TARGET: a gate that says what it stops but not where the work
+goes back to parks the run in place waiting for a person. The check may
+narrow the target per case by putting `bounce_to` in `GateResult.detail`,
+for instance G17 bouncing to whichever actor left no judgement.
 """
 
 from __future__ import annotations
@@ -35,6 +40,43 @@ from typing import Callable
 
 GATE_DIR = Path(__file__).resolve().parent
 HARNESS_DIR = GATE_DIR.parent
+
+# ── bounce routing ────────────────────────────────────────────────────────────
+# A gate that fails and says nothing about where the work goes back to leaves
+# a run parked. GATE_STOPS is the "what"; this is the "who". Closed enum on
+# purpose: a bounce to a role nobody runs is a bounce into the void.
+
+
+BOUNCE_TARGETS = (
+    "plan",        # the plan is infeasible, drifted, or is the artefact to fix
+    "dev",         # the code, the diff, the write-back, the retarget
+    "dev-debug",   # a real defect found while working, to be root-caused
+    "test",        # the test is the artefact that is wrong or missing
+    "review",      # the grade needs an external eye
+    "orchestrator",# sequencing, lifecycle, loop-breaking, dispatch decisions
+    "finalize",    # the close-out is what was refused
+    "human",       # the harness itself has to change — agents cannot edit it
+)
+
+#: What to write back when nothing better is known. Chosen so a runner can
+#: always hand the result to someone who can look, rather than dropping it.
+DEFAULT_BOUNCE_TARGET = "human"
+
+
+def resolve_bounce(module, result=None) -> str:
+    """Where a failed gate sends its work.
+
+    A check that knows better than the module default names the target in
+    `GateResult.detail["bounce_to"]` — G17 does, because which actor left no
+    judgement is only known at check time. An out-of-enum override falls back
+    to the module default rather than inventing a role.
+    """
+    if result is not None:
+        override = (result.detail or {}).get("bounce_to")
+        if override in BOUNCE_TARGETS:
+            return override
+    target = getattr(module, "BOUNCE_TARGET", None)
+    return target if target in BOUNCE_TARGETS else DEFAULT_BOUNCE_TARGET
 
 
 # ── result ───────────────────────────────────────────────────────────────────
@@ -170,6 +212,11 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         print(f"{gid}: check raised {exc!r}", file=sys.stderr)
         return 2
 
+    # A failure that names nobody is a parked run. Carry the target on the
+    # result so a runner can act without re-deriving it from prose. Assign
+    # rather than setdefault: an off-enum override must not leak through.
+    result.detail["bounce_to"] = resolve_bounce(module, result)
+
     if a.json:
         print(json.dumps(result.to_json(), ensure_ascii=False, indent=2))
     else:
@@ -177,6 +224,8 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         print(f"{mark} {gid} {module.GATE_NAME}: {result.evidence}")
         if not result.passed and result.hint:
             print(f"     hint: {result.hint}")
+        if not result.passed:
+            print(f"     bounce_to: {result.detail['bounce_to']}")
     return 0 if result.passed else 1
 
 

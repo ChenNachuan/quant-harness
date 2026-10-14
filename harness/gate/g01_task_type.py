@@ -23,6 +23,7 @@ GATE_ID = "G1"
 GATE_NAME = "task_type_matches_evidence"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
 GATE_STOPS = "a run whose declared task_type contradicts the events it emitted"
+BOUNCE_TARGET = "orchestrator"
 
 
 def infer_task_type(events: list[dict]) -> str:
