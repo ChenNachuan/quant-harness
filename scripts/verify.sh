@@ -204,7 +204,7 @@ fi
 # Quant platform tooling must land where the hooks resolve it.
 for f in \
   "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
-  "$WS/bin/gate-bypass" "$WS/bin/prod-approve" \
+  "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
   "$WS/schemas/issue-context.schema.json" \
   "$WS/quant-context.env"
@@ -241,7 +241,7 @@ else
 fi
 
 for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
-         "$WS/bin/gate-bypass" "$WS/bin/prod-approve" \
+         "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
          "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
          "$WS/tools/trace_writer.py"; do
   [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
@@ -317,6 +317,7 @@ fi
 
 for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
          harness/bin/orch-reconcile harness/bin/gate-bypass harness/bin/prod-approve \
+         harness/bin/third-party-review \
          harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
     if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
@@ -1334,6 +1335,125 @@ else
 fi
 rm -rf "$BT"
 
+# The second opinion. There is no second-review agent: ocr is already a
+# process with its own context, which is the independence that matters. G19
+# checks the review happened and was graded by its own severity rule; H2
+# checks both sources approved.
+TPR="$(python3 -I - <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, "harness")
+from gate import finalize as fin
+from gate import g19_thirdparty_review as g19
+
+bad = []
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P5", "seq": seq, "data": data}
+
+first = ev("review_verdict", "review", 1, verdict="approved",
+           reviewer="review", findings_count=0, must_fix_count=0)
+clean = ev("review_verdict", "ocr", 2, verdict="approved", reviewer="ocr",
+           findings_count=0, must_fix_count=0,
+           severity_counts={}, category_counts={})
+
+# severity -> verdict is one table, not a per-call judgement
+if g19.verdict_for({"high": 1}, {}) != "needs_changes":
+    bad.append("a high finding did not map to needs_changes")
+if g19.verdict_for({"medium": 1}, {}) != "approved_with_caveats":
+    bad.append("a medium finding did not map to caveats")
+if g19.verdict_for({"low": 3}, {}) != "approved":
+    bad.append("low findings did not map to approved")
+if g19.verdict_for({"low": 1}, {"security": 1}) != "needs_changes":
+    bad.append("a security finding did not block at low severity")
+
+# the second opinion must be from somewhere else
+if g19.check([first]).passed:
+    bad.append("G19 passed a first review with no second opinion")
+if not g19.check([first, clean]).passed:
+    bad.append("G19 refused two independent reviews")
+if g19.check([first, dict(clean, actor="review",
+                          data=dict(clean["data"], reviewer="review"))]).passed:
+    bad.append("G19 passed one opinion counted twice")
+
+# and it must not contradict the counts it arrived with
+waved = ev("review_verdict", "ocr", 2, verdict="approved", reviewer="ocr",
+           findings_count=1, must_fix_count=1,
+           severity_counts={"high": 1}, category_counts={})
+if g19.check([first, waved]).passed:
+    bad.append("G19 passed a waved-through high finding")
+
+# H2 eats both verdicts
+if fin.check_review_verdict([first])["passed"]:
+    bad.append("H2 accepted a single-source approval")
+if not fin.check_review_verdict([first, clean])["passed"]:
+    bad.append("H2 refused two independent approvals")
+
+# a defect goes to the code; a missing grade goes back for re-grading
+r = fin.check_review_verdict([ev("review_verdict", "ocr", 1, verdict="needs_changes",
+                                 reviewer="ocr", findings_count=2, must_fix_count=2,
+                                 severity_counts={"high": 2}, category_counts={})])
+if (r.get("detail") or {}).get("bounce_to") != "dev":
+    bad.append(f"needs_changes with must-fix did not route to dev: {r}")
+r = fin.check_review_verdict([ev("review_verdict", "review", 1, verdict="needs_changes",
+                                 reviewer="review", findings_count=1, must_fix_count=0)])
+if (r.get("detail") or {}).get("bounce_to") != "review":
+    bad.append(f"a grade without must-fix did not route to review: {r}")
+
+print("ok" if not bad else "; ".join(bad))
+PY
+)"
+if [ "$TPR" = "ok" ]; then
+  ok "G19 severity mapping, independence, and H2's two-source rule"
+else
+  bad "second-opinion checks: $TPR"
+fi
+
+# End to end with a stub `ocr`, so the whole path is exercised without an LLM
+# and without a network. The mapping is the gate's, not a second copy here.
+BT="$(mktemp -d)"
+mkdir -p "$BT/task" "$BT/stub"
+cat > "$BT/stub/ocr" <<'STUB'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do case "$1" in --output) out="$2"; shift 2 ;; *) shift ;; esac; done
+cat > "$out" <<'JSON'
+{"comments":[{"path":"a.py","content":"off by one","start_line":1,"end_line":1,"category":"bug","severity":"high"}]}
+JSON
+STUB
+chmod +x "$BT/stub/ocr"
+# Exit codes: 0 recorded and approved, 1 recorded and needs_changes, 2 the
+# run itself broke. A refused change is a result, not a tooling failure.
+set +e
+PATH="$BT/stub:$PATH" bash harness/bin/third-party-review --workspace "$BT" \
+  --from main --to feat >/dev/null 2>&1
+TPR_RC=$?
+set -e
+case "$TPR_RC" in
+  0|1) ok "third-party-review records a second opinion (rc=$TPR_RC)" ;;
+  *)   bad "third-party-review failed against a working ocr (rc=$TPR_RC)" ;;
+esac
+V="$(cat "$BT/task/execution_trace.jsonl" 2>/dev/null || true)"
+if printf '%s' "$V" | grep -q 'needs_changes'; then
+  ok "a high finding becomes needs_changes"
+else
+  bad "a high finding did not become needs_changes"
+fi
+if python3 -I harness/gate/g19_thirdparty_review.py --workspace "$BT" >/dev/null 2>&1; then
+  ok "G19 accepts an honestly-graded second opinion"
+else
+  bad "G19 rejected a correctly-graded second opinion"
+fi
+
+# and the dry run must not spend a review
+if bash harness/bin/third-party-review --workspace "$BT" --from main --to feat \
+     --dry-run >/dev/null 2>&1; then
+  ok "third-party-review dry-run spends nothing"
+else
+  bad "third-party-review --dry-run failed"
+fi
+rm -rf "$BT"
+
 # verdict.py / finalize.py against fixture traces. The agent never grades
 # itself: fixture C is an agent that changed code and stopped without
 # running a test, and the verdict must be reject with the missing action
@@ -1380,9 +1500,10 @@ else
   bad "verdict: a self-awarded pass changed the outcome: $(printf '%s' "$V" | tr -d '\n' | head -c 200)"
 fi
 
-# finalize.py: the five objective checks. A PR aimed at main, an open block
+# finalize.py: the objective checks. A PR aimed at main, an open block
 # and too many rounds must each fail their own H, and --no-gh must not turn
-# a real failure into a pass.
+# a real failure into a pass. H2 wants two independent approvals, so the
+# fixture carries the review agent's grade and ocr's.
 rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started      '{"issue_key":"K","agent":"dev","role":"dev"}'
 gtemit P1 dev    plan_drafted      '{"path":"task/plan.md","sections":3,"ac_count":1}'
@@ -1390,6 +1511,7 @@ gtemit P2 dev    code_changed      '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
 gtemit P3 dev    test_run          '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
 gtemit P4 dev    pr_created        '{"url":"https://github.com/o/r/pull/9","target_branch":"main","source_branch":"feat","sha":"abc"}'
 gtemit P5 dev    review_verdict    '{"verdict":"approved","reviewer":"review","findings_count":0,"must_fix_count":0}'
+gtemit P5 ocr    review_verdict    '{"verdict":"approved","reviewer":"ocr","findings_count":0,"must_fix_count":0,"severity_counts":{},"category_counts":{}}'
 gtemit P6 dev    writeback         '{"field":"pr_url","value":"https://github.com/o/r/pull/9","target":"K","issue_id":"K"}'
 gtemit M-1 dev   blocked_set       '{"reason_code":"env_missing","evidence":"Traceback: permission denied on the runner"}'
 gtemit P6 dev    iteration_completed '{"round":1,"verdict":"fail"}'

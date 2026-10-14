@@ -44,6 +44,7 @@ harness/
 │   ├── orch-reconcile            # 无状态对账：扫-判-动（见 §十三）
 │   ├── gate-bypass               # 人工逃生舱：override 一道门，记案 + 限期
 │   ├── prod-approve              # 高危生产操作：grant / check 人工审批
+│   ├── third-party-review        # 二审：跑 ocr，emit 独立 review_verdict
 │   └── mc  ->  mc.py             # 封闭子命令的 multica 门面（v3 ⑩，未落地）
 ├── hooks/
 │   ├── guard-mention.sh          # PreToolUse/Bash：拒裸 multica、拒裸 @Name
@@ -54,12 +55,12 @@ harness/
 │   └── trace_writer.py           # execution_trace.jsonl 的唯一写入口
 ├── gate/
 │   ├── _lib.py                   # GateResult / Case / trace 读取 / CLI 契约
-│   ├── g01_task_type.py … g18_prod_op_approval.py   # 18 个，G01..G18 连续
+│   ├── g01_task_type.py … g19_thirdparty_review.py   # 19 个，G01..G19 连续
 │   ├── verdict.py                # 从 trace 推导单轮 verdict
 │   ├── finalize.py               # 整体验收：七道硬门 + AC 主判入口
 │   └── contract.py               # 开工前置 / 收尾契约校验（v3 ⑪，未落地）
 └── rules/
-    └── agent-quantities-principles.md   # G1–G18 规范，可执行优先
+    └── agent-quantities-principles.md   # G1–G19 规范，可执行优先
 
 scripts/
 ├── sync-agents.py                # harness 模板 -> 线上 Multica 记录（只 update 不 create）
@@ -115,13 +116,13 @@ scripts/
 
 **6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。actor 闭集含 `orchestrator` / `plan` / `dev` / `dev-debug` / `test` / `review` / `finalize` / `second-review` / `human`。
 
-**7. 可执行硬门（`gate/gNN_*.py`）** —— 18 个门，`G01..G18` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
+**7. 可执行硬门（`gate/gNN_*.py`）** —— 19 个门，`G01..G19` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
 
 **8. verdict 与 finalize** —— `gate/verdict.py` 从 trace **反推** task_type（不读 agent 声明的字段），查该类型的 `must_have_actions`，缺一条即否决。`gate/finalize.py` 做整体验收，机械、不问 LLM。
 
 **9. 规范（`rules/agent-quantities-principles.md`）** —— 每道门拦什么、怎么实现、对应哪个文件。**文档与 gate 打架时，gate 是对的。**
 
-**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（18 个自检 + id 连续性 + G11/G12 真树）、bounce 路由契约、人工逃生舱、高危生产审批、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
+**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（19 个自检 + id 连续性 + G11/G12 真树）、bounce 路由契约、人工逃生舱、高危生产审批、二审独立性与 severity 映射、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
 
 **11. 线上队伍** —— Multica 服务端 squad `dev-team`：`orchestrator`（leader）→ `dev` → `test` → `review`，失败进 `dev-debug`。
 
@@ -805,10 +806,32 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 
 **多门同挂时的路由按严重度排**，不按列表顺序：H7 排第一，因为"走错通道"不是完整性缺口，把它弹给 review 说"你再看看"是答错了问题。全部 FAIL 仍然都算出来留档，只是对外只交第一个。
 
-### 待落地（按优先级）
+**⑧ ✅ 二审落成确定性门**（见第十节）
+→ **已落地**：`gate/g19_thirdparty_review.py` + `bin/third-party-review`。**不建 second-review agent**——ocr 本来就是独立上下文的进程，加座位不买独立性，只多一条 handoff。
 
-**⑧ 二审落成确定性门**（见第十节）
-`gate/gNN_thirdparty_review.py` 包 ocr，作为 finalize 的第 8 道硬门；配 `HARD_GATE_TO_BOUNCE` 打回 dev；severity→verdict 阈值显式定义并进 trace。**不建 second-review agent。** 三个坑：用 ocr default 模式（delegation 模式会让审查回到 agent 自己上下文，独立性丧失）；低 recall 决定了它不能独自当关，必须配 AC 覆盖门兜底。
+| 组件 | 干什么 |
+| --- | --- |
+| `bin/third-party-review` | 跑 `ocr review`（**default 模式**，绝不 `ocr delegate`），写 `task/ocr-report.json`，emit `review_verdict[reviewer=ocr]` 带 severity/category 计数 |
+| `gate/g19_thirdparty_review.py` | 离线审计：第二意见真的来了、来源独立、且没被挥手放过 |
+| `finalize` H2 | 吃**两个** verdict，都要 approved |
+
+**severity→verdict 是一张表，不是临场判断**（`verdict_for`，也是 wrapper 唯一调用的判分函数，门口和审计里不可能是两个意思）：
+
+| severity | verdict |
+| --- | --- |
+| `critical` / `high` | `needs_changes` —— 真缺陷，别的说法都不诚实 |
+| `medium` | `approved_with_caveats` —— 真问题但不是停车点，caveat 点名 |
+| `low` | `approved` —— 建议性的，但照样计数 |
+
+**`security` 类别的发现任何 severity 都拦。** 在一个动钱的平台上，安全发现不是风格意见。
+
+**分工是重点**：G19 问"第二意见诚实地发生了吗"，H2 问"两个都批准了吗"。一份诚实的 `needs_changes` **过 G19、挂 H2**——这是对的，把两者揉在一起会让一次正当的拒绝看起来像流程故障。G19 另外拦：同源两个 verdict（一个意见数两遍，就是 PAS-848 换个说法）、verdict 和它自己的计数对不上（`needs_changes` 报告当 `approved` 交，就是挥手放过）、高危/安全发现当 `approved` 收。
+
+**计数随事件进 trace**，不只躺在文件里——只有摘要字段没有背后事实，正是这套安排要抓的东西。
+
+**ocr 故意低 recall**（少误报换漏报），所以它是**缺陷审**不是**验收审**。"满足 AC 了吗"不是它的活，`ac_rollup` 才是；**干净的 ocr 不是覆盖度的证据**。
+
+### 待落地（按优先级）
 
 **⑨ comment TL;DR 模板 + 载体分流**（见第十一节）
 长度门**按角色分档**（review 高于 test，别一刀切断合法长结论）；`_prefix.core.md` 的"paste its output"改成"证据进 log/trace，comment 只写结论"。**语言分流已落地**（§11.4）：`blocked`/`escalated` 强制中文、其余英文，按 `--action` 强制，不跟 issue 语言走。

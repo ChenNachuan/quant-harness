@@ -203,20 +203,55 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
 
 
 def check_review_verdict(events: list[dict], use_gh: bool = True) -> dict:
+    """H2 — two independent approvals, not one opinion counted twice.
+
+    PAS-848: a reviewer that can see its own earlier reasoning will not
+    overturn it. So the close-out wants two sources — the `review` agent's
+    grade and `ocr`'s — and both of them approved. Missing evidence is not
+    counter-evidence: a run that never had code to review is not a rejected
+    one. But a development run with only one opinion is incomplete.
+    """
     del use_gh
     reviews = _lib.events_with(events, "review_verdict")
     if not reviews:
         if _lib.has(events, "code_changed") or _lib.has(events, "pr_created"):
             return {"name": "H2", "passed": False,
-                    "evidence": "development work with no review_verdict event"}
+                    "evidence": "development work with no review_verdict event",
+                    "detail": {"bounce_to": "review"}}
         return {"name": "H2", "passed": True, "evidence": "nothing to review"}
+
+    sources = set()
     for e in reviews:
-        v = str((e.get("data") or {}).get("verdict", "")).lower()
+        d = e.get("data") or {}
+        sources.add(str(d.get("reviewer") or d.get("source") or e.get("actor") or ""))
+        v = str(d.get("verdict", "")).lower()
         if v not in APPROVED:
+            # A reviewer who found defects is not the person who fixes them.
+            # `needs_changes` with real must-fix findings goes to the code;
+            # a missing or merely negative grade goes back for re-grading.
+            try:
+                must_fix = int(d.get("must_fix_count") or 0)
+            except (TypeError, ValueError):
+                must_fix = 0
+            target = "dev" if (v == "needs_changes" and must_fix > 0) else "review"
             return {"name": "H2", "passed": False,
-                    "evidence": f"review_verdict is {v!r}, not one of {sorted(APPROVED)}"}
+                    "evidence": f"review_verdict is {v!r}, not one of {sorted(APPROVED)}",
+                    "detail": {"bounce_to": target, "verdict": v,
+                               "must_fix_count": must_fix}}
+
+    # Both halves of the second-opinion arrangement have to be present.
+    # One source twice is one opinion counted twice.
+    need = {"review", "ocr"}
+    have = sources & need
+    if have != need:
+        missing = sorted(need - have)
+        return {"name": "H2", "passed": False,
+                "evidence": f"approved, but only by {sorted(have)} — "
+                            f"missing an independent verdict from {missing}",
+                "detail": {"bounce_to": "review", "missing_sources": missing}}
     return {"name": "H2", "passed": True,
-            "evidence": f"{len(reviews)} review_verdict event(s), all approved"}
+            "evidence": f"{len(reviews)} review_verdict event(s), "
+                        f"two independent sources, all approved"}
 
 
 def check_metadata_complete(events: list[dict], use_gh: bool = True) -> dict:
@@ -499,7 +534,10 @@ def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
         if route:
             r["check_name"] = route["name"]
             r["reject_reason"] = route["reject_reason"]
-            r["bounce_to"] = route["bounce_to"]
+            # A check that knows better than its table overrides the target —
+            # H2 sends a defect to dev and a missing grade to review. The
+            # table is the default, not the last word.
+            r["bounce_to"] = (r.get("detail") or {}).get("bounce_to") or route["bounce_to"]
         if name in skip:
             r["passed"] = True
             r["skipped"] = True

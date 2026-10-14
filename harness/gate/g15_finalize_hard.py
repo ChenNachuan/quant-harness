@@ -9,7 +9,7 @@ H1 PR status · H2 review verdict · H3 metadata written back · H4 no open
 block · H5 iteration count. Any failure is a failure; there is no weighted
 score and no "mostly done".
 
-Refuses: any of the five objective checks failing.
+Refuses: any of the seven objective checks failing.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from gate._lib import Case, GateResult, run_cli  # noqa: E402
 GATE_ID = "G15"
 GATE_NAME = "finalize_hard_checks"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
-GATE_STOPS = "a close-out that any of the five objective checks would refuse"
+GATE_STOPS = "a close-out that any of the seven objective checks would refuse"
 BOUNCE_TARGET = "finalize"
 
 
@@ -57,7 +57,13 @@ def self_test() -> list[Case]:
     merged = e("pr_merged", actor="orchestrator", phase="P7",
                url="https://github.com/o/r/pull/1", merge_commit_sha="dead")
     rev = e("review_verdict", actor="review", phase="P4", verdict="approved",
-            findings_count=0, must_fix_count=0)
+            reviewer="review", findings_count=0, must_fix_count=0)
+    # The second opinion is a separate source. Two verdicts from one actor is
+    # one opinion counted twice, which is the failure this arrangement exists
+    # to prevent — so the clean fixture carries both.
+    ocr_rev = e("review_verdict", actor="ocr", phase="P4", verdict="approved",
+                reviewer="ocr", findings_count=0, must_fix_count=0,
+                severity_counts={}, category_counts={})
     wb = e("writeback", phase="P7", field="pr_url",
            value="https://github.com/o/r/pull/1", target="multica", issue_id="Q1")
     code = e("code_changed", phase="P2", files=["a.py"],
@@ -70,18 +76,20 @@ def self_test() -> list[Case]:
     block = e("blocked_set", phase="M-1", reason_code="infra_unavailable",
               evidence="uv sync failed with Connection refused to pypi.org")
 
-    clean = [code, test, rev, round_ok, pr, merged, wb]
+    clean = [code, test, rev, ocr_rev, round_ok, pr, merged, wb]
     return [
-        Case("all-five-pass", clean, True),
+        Case("all-pass", clean, True),
         Case("H1-pr-target-main",
-             [code, test, rev, round_ok,
+             [code, test, rev, ocr_rev, round_ok,
               e("pr_created", phase="P6", url="https://github.com/o/r/pull/1",
                 target_branch="main", source_branch="f", sha="abc"),
               merged, wb], False),
         Case("H2-no-review", [code, test, round_ok, pr, merged, wb], False),
-        Case("H3-no-writeback", [code, test, rev, round_ok, pr, merged], False),
+        Case("H2-one-source-only", [code, test, rev, round_ok, pr, merged, wb], False),
+        Case("H3-no-writeback", [code, test, rev, ocr_rev, round_ok, pr, merged], False),
         Case("H4-open-block", clean + [block], False),
-        Case("H5-too-many-rounds", [code, test, rev] + five_rounds + [pr, merged, wb], False),
+        Case("H5-too-many-rounds",
+             [code, test, rev, ocr_rev] + five_rounds + [pr, merged, wb], False),
     ]
 
 

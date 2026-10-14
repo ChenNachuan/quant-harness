@@ -47,7 +47,7 @@ from pathlib import Path
 ALLOWED_PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "M-1", "K1")
 
 ALLOWED_ACTORS = ("orchestrator", "plan", "dev", "dev-debug", "test", "review",
-                  "finalize", "second-review", "human")
+                  "finalize", "ocr", "human")
 
 # action -> required data keys. This table is the evidence contract: an action
 # that cannot carry its proof is not worth recording.

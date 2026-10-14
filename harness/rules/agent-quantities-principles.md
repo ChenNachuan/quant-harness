@@ -1,10 +1,10 @@
-# Agent quantities principles — the 18 hard gates
+# Agent quantities principles — the 19 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gate/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all eighteen:
+Two design facts sit above all nineteen:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
@@ -51,6 +51,7 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G16 | `gate/g16_plan_feasibility.py` | an infeasible plan, or one that files a mode it did not recommend | plan, orchestrator, dev, dev-debug |
 | G17 | `gate/g17_ctx_coverage.py` | a run that did work and left nothing the next agent could learn from | plan, dev, dev-debug, test, review, orchestrator |
 | G18 | `gate/g18_prod_op_approval.py` | an irreversible production side effect that nobody authorised | orchestrator, dev, dev-debug, finalize |
+| G19 | `gate/g19_thirdparty_review.py` | a close-out whose second opinion was never taken, or was waved through | review, dev, dev-debug, orchestrator |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -244,7 +245,7 @@ judge, or a close-out that overstates how strong its evidence was.
 | | Check | Refuses |
 |---|---|---|
 | H1 | `check_pr_status` | target is main · draft · not merged with no handoff |
-| H2 | `check_review_verdict` | `review_verdict` not in `{approved, approved_with_caveats}` |
+| H2 | `check_review_verdict` | not **two independent** `review_verdict`s, both approved |
 | H3 | `check_metadata_complete` | development work written back to the issue |
 | H4 | `check_no_open_blocked` | a `blocked_set` with no `blocked_cleared` |
 | H5 | `check_loop_iteration` | more than 3 iteration rounds |
@@ -314,7 +315,7 @@ properties make the trace trustworthy:
 The path is pinned to `<workspace>/task/execution_trace.jsonl`. Events carry six
 fields: `ts`, `seq`, `phase`, `actor`, `action`, `data`. Actors are a closed set
 too — `orchestrator`, `plan`, `dev`, `dev-debug`, `test`, `review`, `finalize`,
-`second-review`, `human`. A role that cannot appear in the trace cannot leave
+`ocr`, `human`. A role that cannot appear in the trace cannot leave
 evidence, and a role that cannot leave evidence cannot pass a gate.
 
 This is a different artefact from `bin/ctx`. The trace is per-run evidence and
@@ -591,6 +592,60 @@ audit.
 **对应文件.** `gate/g18_prod_op_approval.py` (`approval_for`, `PROD_OPS`) ·
 `bin/prod-approve` · `tools/trace_writer.py` (`prod_op_approved`,
 `prod_op_executed`) · `prompts/_prefix.core.md` (the stop-and-ask rule).
+
+## G19 — the second opinion happened, and it was really independent
+
+**拦什么.** A close-out with no second `review_verdict` · two verdicts from
+one source · a verdict that contradicts its own severity counts · a high or
+critical finding closed as `approved` · a security finding closed as
+`approved` · an unrecognised verdict string.
+
+**怎么实现.** PAS-848 in one line: a reviewer that can see its own earlier
+reasoning will not overturn it. The fix is not a second seat, it is a second
+**context**. `ocr` is already a process that reads a diff and starts isolated
+sub-agents — it never saw the dev's transcript and never saw the first
+reviewer's reasoning. So there is no `second-review` agent and there is not
+going to be one; adding a seat would not buy independence, only a handoff.
+
+```
+Review (agent, verdict #1)  →  ocr (verdict #2)  →  finalize H2 eats both
+```
+
+The severity → verdict mapping is one table, `verdict_for`, and it is the
+only rule there is:
+
+| Severity | Verdict |
+|---|---|
+| `critical`, `high` | `needs_changes` — a real defect, nothing else is honest |
+| `medium` | `approved_with_caveats` — real, not a stopper, caveat named |
+| `low` | `approved` — advisory, and still counted |
+
+A `security` category finding blocks at **any** severity. On a platform that
+moves money, a security note is not a style comment.
+
+The gate recomputes the expected verdict from the counts the report arrived
+with and refuses a mismatch: a `needs_changes` report delivered as `approved`
+is a finding waved through. The counts travel **in the trace event**, not
+only in a file, because a summary field with nothing behind it is the exact
+thing this arrangement is meant to catch.
+
+**The division of labour matters.** G19 asks "was there an honest second
+opinion"; H2 asks "did both of them approve". A clean-but-honest `needs_changes`
+**passes G19** and **fails H2** — that is correct, and collapsing the two
+would make a legitimate refusal look like a process failure.
+
+`ocr` runs in its **default** mode. `ocr delegate` hands the review back to a
+host agent's own LLM, which puts the judgement back inside the context the
+whole arrangement exists to avoid.
+
+ocr is deliberately **low-recall** — it trades missed findings for fewer false
+positives. It is therefore a *defect* review, never an *acceptance* review.
+"Did this satisfy the ACs" is not its job; `ac_rollup` is what stands behind
+it. A clean ocr is not evidence of coverage.
+
+**对应文件.** `gate/g19_thirdparty_review.py` (`verdict_for`, `SEVERITY_*`) ·
+`bin/third-party-review` · `gate/finalize.py` (`check_review_verdict`) ·
+`tools/trace_writer.py` (`review_verdict`).
 
 ## Adding a gate
 
