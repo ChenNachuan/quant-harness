@@ -62,6 +62,13 @@ MAX_FINALIZE_DISPATCH = 5
 # instead of being retried forever. Success latches, failure does not.
 FINALIZE_STALE_ATTEMPTS = 3
 
+# The server returns at most 100 issues per `issue list` request and rejects
+# anything larger, so a single `--limit 200` is a hard failure on every call
+# and every subcommand dies at the same place. Asking for 200 and quietly
+# keeping the first 100 would be worse: a reconcile that runs on a partial
+# set looks exactly like one that ran on all of it.
+PAGE_SIZE = 100
+
 # A review verdict counts as "done" only in one of these states. Anything
 # else — including a missing verdict — is not done.
 APPROVED = ("APPROVED", "APPROVED_WITH_CAVEATS", "APPROVED_WITH_HUMAN_QUESTIONS")
@@ -313,20 +320,65 @@ def run_json(cmd: list[str]) -> tuple[int, object]:
         return proc.returncode, None
 
 
+def collect_pages(fetch, page_size: int = PAGE_SIZE) -> list[dict]:
+    """Walk every page of a paginated list until it is exhausted.
+
+    `fetch(offset)` returns a list, or `(list, has_more)` when the server
+    says which it is. It must raise on failure. With `has_more` the signal is
+    authoritative; without it, a page shorter than `page_size` ends the walk
+    and a full page asks for the next one. Rows are de-duplicated by id,
+    because a concurrent edit between two pages can shift the window and hand
+    back the same issue twice — a duplicate would make the reconcile act on
+    one issue twice, which is its own bug.
+
+    Pure apart from `fetch`, so the paging rule is testable without a CLI.
+    """
+    rows: list[dict] = []
+    seen: set[str] = set()
+    offset = 0
+    while True:
+        got = fetch(offset)
+        if isinstance(got, tuple):
+            batch, has_more = got
+        else:
+            batch, has_more = got, None
+        batch = list(batch or [])
+        for r in batch:
+            key = str(r.get("id") or r.get("identifier") or r.get("key") or id(r))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(r)
+        if has_more is False:
+            return rows
+        if has_more is not True and len(batch) < page_size:
+            return rows
+        offset += page_size
+
+
 def list_issues(status: str) -> list[dict]:
     """All issues in a status. Raises on query failure — never returns []."""
     mc = find_multica()
-    rc, data = run_json([mc, "issue", "list", "--status", status,
-                         "--limit", "200", "--output", "json"])
-    if rc != 0:
-        # The single most dangerous line to get wrong: an rc!=0 here that
-        # returned [] would look exactly like "nothing to do", and the whole
-        # reconcile would pretend to have run.
-        raise ReconcileError(f"issue list --status {status} failed rc={rc}")
-    if data is None:
-        return []
-    rows = data.get("issues") if isinstance(data, dict) else data
-    return list(rows or [])
+
+    def fetch(offset: int):
+        rc, data = run_json([mc, "issue", "list", "--status", status,
+                             "--limit", str(PAGE_SIZE), "--offset", str(offset),
+                             "--output", "json"])
+        if rc != 0:
+            # The single most dangerous line to get wrong: an rc!=0 here that
+            # returned [] would look exactly like "nothing to do", and the
+            # whole reconcile would pretend to have run. That is why a failed
+            # page raises even when earlier pages already returned rows.
+            raise ReconcileError(
+                f"issue list --status {status} offset {offset} failed rc={rc}")
+        if data is None:
+            return [], False
+        if isinstance(data, dict):
+            rows = list(data.get("issues") or [])
+            return rows, data.get("has_more")
+        return list(data or []), None
+
+    return collect_pages(fetch)
 
 
 def get_metadata(issue_id: str) -> dict:
@@ -777,6 +829,77 @@ def self_test() -> int:
     check("pin comes from the matching entry",
           find_upstream_pin([{"iteration": 2, "linked_submodule_mr_pin": "pin"}], 2), "pin")
     check("no entry -> no pin", find_upstream_pin([], 2), None)
+
+    # paging. The server caps a request at PAGE_SIZE, so the walk has to ask
+    # again on a full page and stop on a short one — and a failure on any page
+    # has to raise rather than hand back what was collected so far.
+    def pages(*tables):
+        calls = []
+
+        def fetch(offset):
+            calls.append(offset)
+            i = offset // 2
+            if i >= len(tables):
+                raise AssertionError(f"ran past the end at offset {offset}")
+            return tables[i]
+
+        return fetch, calls
+
+    # one short page: done, and only one request
+    f, calls = pages([{"id": "a"}])
+    check("a short first page ends the walk",
+          [r["id"] for r in collect_pages(f, page_size=2)], ["a"])
+    check("a short first page asks only once", calls, [0])
+
+    # a full page means there may be more
+    f, calls = pages([{"id": "a"}, {"id": "b"}], [{"id": "c"}])
+    check("a full page asks for the next one",
+          [r["id"] for r in collect_pages(f, page_size=2)], ["a", "b", "c"])
+    check("the second request is offset past the first", calls, [0, 2])
+
+    # a concurrent edit can shift the window and re-deliver a row
+    f, _ = pages([{"id": "a"}, {"id": "b"}], [{"id": "b"}])
+    check("a shifted window does not duplicate an issue",
+          [r["id"] for r in collect_pages(f, page_size=2)], ["a", "b"])
+
+    # empty is a real answer; a failed page is not
+    f, _ = pages([])
+    check("an empty first page is an empty result",
+          collect_pages(f, page_size=2), [])
+
+    # the server says has_more, and that is authoritative: a last page that
+    # happens to be full must not cost another round trip.
+    def with_flag(pages_out):
+        calls = []
+
+        def fetch(offset):
+            calls.append(offset)
+            batch, more = pages_out[offset // 2]
+            return batch, more
+
+        return fetch, calls
+
+    f, calls = with_flag([([{"id": "a"}, {"id": "b"}], False)])
+    check("has_more=false ends a full page",
+          [r["id"] for r in collect_pages(f, page_size=2)], ["a", "b"])
+    check("has_more=false costs one request", calls, [0])
+
+    f, calls = with_flag([([{"id": "a"}], True), ([{"id": "b"}], False)])
+    check("has_more=true continues past a short page",
+          [r["id"] for r in collect_pages(f, page_size=2)], ["a", "b"])
+    check("and the next offset is the page size", calls, [0, 2])
+
+    def explode(offset):
+        if offset == 0:
+            return [{"id": "a"}, {"id": "b"}]
+        raise ReconcileError("issue list --status in_review offset 2 failed rc=1")
+
+    try:
+        collect_pages(explode, page_size=2)
+        check("a failed later page raises", "no exception", "ReconcileError")
+    except ReconcileError as exc:
+        check("a failed later page raises", "ReconcileError", "ReconcileError")
+        check("and says which offset died", "offset 2" in str(exc), True)
 
     print(f"\n{'ok' if failed == 0 else 'FAIL'}: {failed} failing fixture(s)")
     return 1 if failed else 0
