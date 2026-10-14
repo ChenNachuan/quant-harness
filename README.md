@@ -609,9 +609,9 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 | | 角色 | 数 |
 | --- | --- | --- |
 | **已实现** | orchestrator(leader) → plan → dev → test → review，dev-debug(on failure) | 6 |
-| **目标** | orchestrator(兼 intake) → plan → dev → test → review(verdict #1) → **ocr 门**(verdict #2) → **finalize** [+ backfill] | 7 + 门 |
+| **目标** | orchestrator(兼 intake) → plan → dev → test → review(verdict #1) → **ocr 门**(verdict #2) → **finalize** | 7 + 门 |
 
-对照 passn 的 8 角色（orchestrator / plan / dev / debug / test / review / backfill / finalize），我们缺的是 **finalize** 和 **backfill**；`plan` 已经落地（`agents/plan/` + G16），ocr 二审是门不是角色（见第十节）。
+对照 passn 的 8 角色（orchestrator / plan / dev / debug / test / review / backfill / finalize），我们缺的只有 **finalize**；`plan` 已经落地（`agents/plan/` + G16），ocr 二审是门不是角色（见第十节），`backfill` **判定为不设**（见 §12.2）。
 
 ### 12.2 逐个角色判断
 
@@ -628,7 +628,20 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 
 **`helper` ⚠️ 不设。** 对"每个角色单一职责 + 契约化交接"的设计，职责模糊的 helper 是反模式：违反 `_prefix.worker.md` 的 one-task 原则；契约化编排最怕"万能 agent"（inputs/produces 没法声明，G11/G12 的 wiring 检查也挂不住）。碎活归到最相关的专职角色，或做成 skill/工具被调用。**唯一例外**：若指环境自愈/诊断（env_heal 那类），那是 skill 不是 agent。
 
-**`backfill` ? 取决于平台做不做生产数据回刷。** 量化平台回刷历史清算数据是高危、不可逆、要人工 approve。有这类操作就该有专职角色（且必须配高危审批门）；只做指标代码开发可先记路线图。
+**`backfill` ❌ 不设。** 判定标准和"不建 second-review agent"是同一条：**一个角色的独立性来自它的上下文，不来自它的名字。** 写回刷代码的人正是懂那个数据模型的人，把"写代码"和"写回刷代码"劈成两个 agent，换来的 handoff 不买任何独立性，只是多一条可以发错的边。
+
+回刷真正需要的东西，归属都不在座位上：
+
+| 需要什么 | 归属 | 现状 |
+| --- | --- | --- |
+| 不许碰生产 | **门**，不是座位 | G18 已覆盖 `backfill` |
+| 窗口 / 幂等 / 重放安全 | prompt **tier** `_prefix.backfill.md` | tier 机制现成，挂到 `dev` |
+| 行数 / checksum / 无重复的交付证据 | `contract.yaml` 的 `produces_required` | 契约机制现成 |
+| 回刷后对不平就拒收 | 数据完整性门（G19 候选） | 记在 ⑫ |
+
+**这条 harness 的核心立场就是别靠"专家"这种信任关系，把安全约束机械化。** 真要防回刷出事，该加的是 G18 旁边的数据完整性门，不是一个"专门的人"。照抄 passn 的 8 角色是 cargo-cult，不是推导。
+
+**升级成角色的三个条件**（现在一个都不满足）：平台真的开始做生产数据回刷；回刷量大到撑裂 `dev` 的 prompt（两份工作描述）；回刷需要自己的审查轨道（只审 migration 的第二双眼）。满足哪条再议。
 
 **`debug / dev-debug` ✅ 够用。** on-failure 挂着就行。若平台有"纯排查、不出代码"的任务（走 `cancelled` 不走 `done`），再考虑升格独立 `debug`。
 
@@ -637,12 +650,11 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 ```
 orchestrator (leader，兼 intake + 需求完整性门)
   → plan          ← 新增，最高优先级（delivery_mode + AC + KB 快照）
-  → dev           (dev-debug on failure)
+  → dev           (dev-debug on failure；回刷任务挂 _prefix.backfill tier)
   → test
   → review        verdict #1
   → [ocr 门]      verdict #2（不单设 second-review agent）
   → finalize      （唯一 merge / 写 done）
-  [+ backfill]    仅当平台做生产数据回刷
 ```
 
 ---
@@ -807,8 +819,12 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 **⑪ 契约语义加富**
 现有 `contract.yaml`（`inputs_required` / `produces_required` / `hand_off_to`）是基础版。可加：`cross_field_constraints`（跨字段硬约束，防"description 说严格实际零校验"）、`any_of` OR 语义、nested schema 子校验、`blocked_reason` 绑定结构化 `human_options`。
 
-**⑫ `backfill` 角色 + KB-first**（later phase）
-仅当平台做生产数据回刷时加 `backfill` 角色（必配高危审批门）。KB-first：改代码前 `kb lock`、`knowledge_audit`、`kb_writeback_todo`。对量化指标开发是刚需，记路线图。
+**⑫ KB-first**（later phase）——`backfill` 角色**已判定不设**（§12.2）
+回刷的正确形态是 tier + 契约 + 门，不是座位。路线图改成三件：
+
+1. **`_prefix.backfill.md` tier** —— 回刷窗口裁剪、幂等键、重放安全、回滚计划，挂到 `dev`（`AGENT_PREFIX_TIERS: [core, worker, dev, backfill]`），不新建 agent。
+2. **数据完整性门**（G19 候选）—— 回刷前后行数 / checksum / 主键无重复对不上就拒收。这是 G18 的下半场：G18 管"谁批准了"，这个管"批了之后做对了没"。
+3. **KB-first 本身** —— 改代码前 `kb lock`、`knowledge_audit`、`kb_writeback_todo`。对量化指标开发是刚需，H6 已经在收口侧卡"该写的写回去了没"。
 
 ### 明确不适用
 
