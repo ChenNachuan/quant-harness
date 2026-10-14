@@ -333,7 +333,8 @@ if [[ -d "$BIN_SRC" ]]; then
   # changes, which is why the trampolines are thin and the logic lives beside
   # them rather than inside a file that grows.
   cp -R "$BIN_SRC/." "$BIN_DST/"
-  chmod +x "$BIN_DST/ctx" "$BIN_DST/mention" "$BIN_DST/post-comment" 2>/dev/null || true
+  chmod +x "$BIN_DST/ctx" "$BIN_DST/mention" "$BIN_DST/post-comment" \
+           "$BIN_DST/orch-reconcile" 2>/dev/null || true
 fi
 
 if [[ -d "$HOOKS_SRC" ]]; then

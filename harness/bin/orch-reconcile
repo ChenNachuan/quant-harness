@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Orchestration reconcile: the stateless scan-decide-act CLI the orchestrator
+# runs after every wake. Thin trampoline: see orch_reconcile.py.
+#
+# Not a hook and not a daemon. There is no scheduling loop — each subcommand
+# scans current state, decides what is due, does it, and exits. State lives in
+# issue metadata, never in process memory, so this is idempotent and restartable.
+#
+# `python3 -I` keeps a planted json.py in the caller's working directory from
+# shadowing the stdlib while we parse metadata.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/orch_reconcile.py" "$@"

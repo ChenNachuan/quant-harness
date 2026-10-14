@@ -203,7 +203,7 @@ fi
 
 # Quant platform tooling must land where the hooks resolve it.
 for f in \
-  "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" \
+  "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
   "$WS/schemas/issue-context.schema.json" \
   "$WS/quant-context.env"
@@ -238,7 +238,7 @@ else
   ok "assembly ships no __pycache__"
 fi
 
-for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" \
+for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
          "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
          "$WS/tools/trace_writer.py"; do
   [ -x "$f" ] && ok "$(basename "$f") is executable" || bad "$(basename "$f") is not executable"
@@ -313,6 +313,7 @@ else
 fi
 
 for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
+         harness/bin/orch-reconcile \
          harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
     if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
@@ -331,10 +332,11 @@ for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
   fi
 done
 
-if python3 -I -m py_compile harness/bin/ctx.py harness/bin/mention.py 2>/dev/null; then
-  ok "ctx.py / mention.py compile"
+if python3 -I -m py_compile harness/bin/ctx.py harness/bin/mention.py \
+     harness/bin/orch_reconcile.py 2>/dev/null; then
+  ok "ctx.py / mention.py / orch_reconcile.py compile"
 else
-  bad "ctx.py or mention.py does not compile"
+  bad "ctx.py, mention.py or orch_reconcile.py does not compile"
 fi
 
 # sync-agents.py is repo-side rollout tooling. It is deliberately NOT shipped
@@ -933,6 +935,64 @@ else
 fi
 
 rm -rf "$GT"
+
+# ── 16. Orchestration reconcile ──────────────────────────────────────
+# The stateless scan-decide-act CLI the orchestrator runs after every wake.
+# Two properties matter enough to assert here:
+#
+#   (a) the pure functions decide correctly — the dependency topology, the
+#       idempotency latch and the dispatch mention are where an orchestration
+#       quietly goes wrong, so each ships fixtures;
+#   (b) a query failure is an error, never "nothing to do". The single most
+#       expensive bug this replaces is a reconcile that silently return 0 on
+#       a failed lookup and looked like it had run.
+echo "orchestration reconcile"
+OR=harness/bin/orch-reconcile
+
+if python3 -I harness/bin/orch_reconcile.py --self-test >/tmp/quant-orch-selftest.$$ 2>&1; then
+  ok "orch-reconcile pure-function fixtures ($(grep -c '^ok' /tmp/quant-orch-selftest.$$))"
+else
+  bad "orch-reconcile self-test failed"
+  while read -r line; do note "$line"; done < /tmp/quant-orch-selftest.$$
+fi
+rm -f /tmp/quant-orch-selftest.$$
+
+# A missing command is a refusal (2), not a silent no-op (0).
+if "$OR" >/dev/null 2>&1; then
+  bad "orch-reconcile ran with no command"
+else
+  RC=0; "$OR" >/dev/null 2>&1 || RC=$?
+  [ "$RC" -eq 2 ] && ok "no command is refused with exit 2" \
+                  || bad "no command exited $RC, expected 2"
+fi
+
+# A missing required argument is a failure (1).
+RC=0; "$OR" compute-next-iteration >/dev/null 2>&1 || RC=$?
+if [ "$RC" -eq 1 ]; then
+  ok "missing --issue is exit 1 with a reason"
+else
+  bad "missing --issue exited $RC, expected 1"
+fi
+
+# With no multica on PATH the reconcile must fail loudly. Returning 0 would
+# mean every downstream gate believes the merge was reconciled.
+NOCLI_OUT="$(env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" \
+  "$OR" reconcile-mr-merged --dry-run 2>&1 || true)"
+NOCLI_RC=0
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" \
+  "$OR" reconcile-mr-merged --dry-run >/dev/null 2>&1 || NOCLI_RC=$?
+if [ "$NOCLI_RC" -ne 0 ] && printf '%s' "$NOCLI_OUT" | grep -qi 'multica'; then
+  ok "a query failure is an error that names the cause"
+else
+  bad "reconcile with no multica exited $NOCLI_RC and said: $NOCLI_OUT"
+fi
+
+# --self-test must not require a subcommand, and the trampoline must reach it.
+if "$OR" --self-test >/dev/null 2>&1; then
+  ok "trampoline reaches --self-test"
+else
+  bad "bin/orch-reconcile --self-test failed through the trampoline"
+fi
 
 echo
 if [ "$FAIL" -eq 0 ]; then

@@ -264,6 +264,46 @@ This is a different artefact from `bin/ctx`. The trace is per-run evidence and
 feeds `verdict.py` / `finalize.py`; the issue context is cross-run memory and
 feeds the next agent's handoff. Neither replaces the other.
 
+## The orchestration reconcile
+
+`bin/orch-reconcile` is not a gate — nothing scores it — but it is the other
+half of the same discipline. Gates decide whether work is good; the reconcile
+decides what happens next. Both refuse to take an agent's word for anything.
+
+It is a **stateless scan-decide-act CLI**, run by the orchestrator after every
+wake. No scheduling loop: each subcommand scans current state, works out what
+is due, does it, exits. State lives in issue metadata, never in process
+memory, which is what makes it idempotent and restartable.
+
+| Subcommand | Decides |
+| --- | --- |
+| `reconcile-mr-merged` | a merge landed → record the sha, dispatch finalize |
+| `maybe-dispatch-next-dev` | dependency topology → the next dev to wake |
+| `maybe-dispatch-finalize` | everything merged → dispatch finalize |
+| `stuck-scan` | an in-flight run went quiet → poke it |
+| `finalize-stale-scan` | finalize kept failing → make it visible |
+
+Three rules it enforces that are really G1, G2 and G7 wearing different hats:
+
+- **"done" is two facts, never a claim.** An iteration is done when the review
+  verdict is approved **and** `merge_commit_sha` is non-empty. Either alone is
+  not done. This is G7 applied to the merge rather than to a test run.
+- **Finalize alone writes `done`.** `reconcile-mr-merged` records the merge
+  and calls finalize; it never closes the issue. This is G1's "only finalize
+  writes done" enforced at the point where the old code used to write it.
+- **A query failure is an error, never "nothing to do".** The most expensive
+  bug this replaces is a lookup that failed and returned an empty set, which
+  looks exactly like a clean no-op. Every branch distinguishes the two.
+
+Idempotency is a metadata filter plus an independent latch: the candidate
+filter wants `pr_url` set and `merge_commit_sha` empty, and the dispatch latch
+records the **sha** it dispatched for — so a branch merged, amended and merged
+again dispatches again, while a plain retry does not. The latch goes down only
+after the dispatch actually succeeded.
+
+Deferring is fine. Deferring *silently* is not: a hit on the dispatch cap
+posts a comment saying so.
+
 ## Adding a gate
 
 1. Write `gate/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,

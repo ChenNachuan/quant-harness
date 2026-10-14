@@ -24,6 +24,26 @@ Two of them are easy to get wrong, so they are repeated here only as a check:
   not in front of you, `bin/mention agent <name>` emits the only form that
   works.
 
+## First on every wake: reconcile, then decide
+
+```bash
+bin/orch-reconcile reconcile-mr-merged      # what merged while we slept
+bin/orch-reconcile maybe-dispatch-finalize  # what is ready to close
+bin/orch-reconcile stuck-scan               # who went quiet
+```
+
+Each subcommand scans state, does one thing, exits. State is in issue
+metadata, so re-running is safe. Add `--dry-run` to look first. A non-zero
+exit means a lookup **failed** — not that there was nothing to do.
+
+Two facts it already checks; know them yourself:
+
+- **Merged = `review_verdict` approved AND a real `merge_commit_sha`.** Either
+  alone is not done.
+- **Finalize alone writes `done`.** `reconcile-mr-merged` records the merge
+  and calls finalize; it never closes the issue. If you are about to set
+  `status=done`, stop — that is not your call.
+
 ## What this file is for: how you decide
 
 1. Read the issue and its context (`bin/ctx get <key>`) before anything else.

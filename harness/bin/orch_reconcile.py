@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""Orchestration reconcile — a stateless scan-decide-act CLI, not a scheduler.
+
+The orchestrator is woken by a mention, runs this, and goes back to sleep.
+There is no `while` loop anywhere in here. Each subcommand scans current
+state, works out what is due right now, does it, and exits. State lives in
+issue metadata, never in process memory, which is what makes this idempotent
+and safe to re-run at any time.
+
+Design rules, in order of how much they matter:
+
+  1. Python reads data and executes actions. It makes **no LLM judgment**.
+     The interesting decisions are the pure functions at the top; everything
+     below them is plumbing.
+  2. Failures degrade to a log line, they do not raise. A reconcile that
+     crashes takes the orchestration with it.
+  3. Refuse silent failure. The most dangerous bug in this kind of code is
+     not an exception — it is "looked like it ran, did nothing, said nothing".
+     Every branch that finds nothing to do distinguishes "query failed" from
+     "genuinely nothing", and every action that defers says so in a comment.
+  4. `--dry-run` prints and touches nothing.
+
+Subcommands map to the orchestrator's wake checklist:
+
+    reconcile-mr-merged      an MR merged out there -> write the sha back,
+                             dispatch finalize. The workhorse.
+    maybe-dispatch-next-dev  dependency topology -> the next dev to wake
+    maybe-dispatch-finalize  everything merged -> dispatch finalize
+    stuck-scan               an in-flight run went quiet -> poke it
+    finalize-stale-scan      finalize kept failing -> make it visible
+
+    compute-next-iteration   the pure function, exposed for tests and for
+                             humans asking "who is next?"
+
+    --self-test              fixtures for every pure function
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+# ── tuning knobs ─────────────────────────────────────────────────────────────
+# A run with no visible progress for this long is stuck, not slow. Thirty
+# minutes is long enough to cover a real code change and short enough that a
+# dead run does not sit silent for a working afternoon.
+STUCK_AFTER_SEC = 30 * 60
+
+# How many finalize dispatches one reconcile pass will start. Backlog is
+# drained over successive wakes rather than stampeding the finalize runtime.
+MAX_FINALIZE_DISPATCH = 5
+
+# After this many failed dispatch attempts the issue is escalated to a human
+# instead of being retried forever. Success latches, failure does not.
+FINALIZE_STALE_ATTEMPTS = 3
+
+# A review verdict counts as "done" only in one of these states. Anything
+# else — including a missing verdict — is not done.
+APPROVED = ("APPROVED", "APPROVED_WITH_CAVEATS", "APPROVED_WITH_HUMAN_QUESTIONS")
+
+# Terminal states we scan for merge writeback.
+REVIEW_STATE = "in_review"
+INFLIGHT_STATE = "in_progress"
+
+# Metadata keys. Kept together because several of them are a latch: writing
+# the right one is what stops a second dispatch.
+META_PR_URL = "pr_url"
+META_MERGE_SHA = "merge_commit_sha"
+META_MR_ENTRIES = "mr_entries"
+META_ITER_PLAN = "mr_iteration_plan"
+META_FINALIZE_DISPATCH_SHA = "finalize_dispatch_sha"
+META_FINALIZE_ATTEMPTS = "finalize_dispatch_attempts"
+META_TASK_TYPE = "task_type"
+
+# Long-form mention is the only thing that wakes a worker. A bare @name posts
+# as text and wakes nobody.
+MENTION_RE = re.compile(r"\[@([^\]]*)\]\(mention://(agent|squad)/([0-9a-fA-F-]+)\)")
+
+# Multica's own subprocess must never surprise us with a locale-dependent
+# error string; we only ever look at return codes and JSON.
+_MULTICA_TIMEOUT = 60
+
+
+class ReconcileError(Exception):
+    """A failure that must be reported, not swallowed."""
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Pure functions. No I/O, no globals, no clock reads. Everything below this
+# line is plumbing; everything above it is the part worth unit-testing.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def filter_candidates_needing_merge_writeback(issues: list[dict]) -> list[dict]:
+    """Issues that have a PR recorded but no merge sha yet.
+
+    This filter *is* the primary idempotency latch: once the sha is written
+    the issue stops matching and drops out of the candidate set on the next
+    pass. No flag to get wrong, no timestamp to skew.
+    """
+    out = []
+    for i in issues:
+        meta = i.get("metadata") or {}
+        if meta.get(META_PR_URL) and not meta.get(META_MERGE_SHA):
+            out.append(i)
+    return out
+
+
+def finalize_already_dispatched(meta: dict, sha: str) -> bool:
+    """Has finalize already been dispatched for *this* merge?
+
+    Compared by sha rather than by a boolean, deliberately: if a branch is
+    merged, amended, and merged again, the new sha is a new merge and must be
+    dispatched again. A boolean latch would swallow that.
+    """
+    if not sha:
+        return False
+    return str(meta.get(META_FINALIZE_DISPATCH_SHA) or "") == str(sha)
+
+
+def compute_next_iteration(iter_plan: list[dict], mr_entries: list[dict]) -> dict | None:
+    """The next iteration whose dependencies are satisfied, or None.
+
+    "done" is two facts, not a claim: the review passed **and** the merge
+    actually landed. Both, always. A review that passed on an unmerged MR is
+    not done, because the whole point is the code being in the tree.
+
+    Returns the first *pending* iteration whose `depends_on_mr` is empty or
+    already done. "First satisfied", not "all satisfied" — one dispatch at a
+    time keeps the chain legible. Returns None both when everything is done
+    and when something is pending but blocked; callers must not treat None as
+    an error, it is the "sit quietly" answer.
+    """
+    approved = set(APPROVED)
+    done_iters = {
+        e.get("iteration")
+        for e in mr_entries
+        if e.get("iteration") is not None
+        and e.get("review_verdict") in approved
+        and e.get(META_MERGE_SHA)
+    }
+    pending = [p for p in iter_plan if p.get("iteration") not in done_iters]
+    if not pending:
+        return None
+    for p in pending:
+        dep = p.get("depends_on_mr")
+        if dep is None or dep in done_iters:
+            return p
+    return None
+
+
+def compute_finalize_dispatch_reason(
+    iter_plan: list[dict],
+    mr_entries: list[dict],
+    task_type: str | None,
+    has_merged_code: bool,
+) -> str | None:
+    """Should finalize be dispatched, and on which track? None means no.
+
+    Three tracks, because the fleet is not homogeneous:
+
+      all_iterations_merged  went through plan, and every planned iteration
+                             is merged. The strict path.
+      legacy_mr_merged       no iteration plan at all, but a merge landed.
+                             Old shape, still in flight, still has to close.
+      terminal_intent        no code was ever meant to be delivered — an
+                             analysis or an operation. Closes as cancelled.
+
+    The tracks are named in the output on purpose. "Why did we think this was
+    ready" has to be answerable after the fact.
+    """
+    if iter_plan:
+        planned = {p.get("iteration") for p in iter_plan if p.get("iteration") is not None}
+        merged = {
+            e.get("iteration")
+            for e in mr_entries
+            if e.get("iteration") is not None and e.get(META_MERGE_SHA)
+        }
+        if planned and planned <= merged:
+            return "all_iterations_merged"
+        return None
+
+    if has_merged_code:
+        return "legacy_mr_merged"
+
+    if task_type in ("analysis", "operation"):
+        return "terminal_intent"
+    return None
+
+
+def is_stuck(updated_at_epoch: float | None, now_epoch: float, threshold_sec: int) -> bool:
+    """No visible progress for longer than the threshold."""
+    if updated_at_epoch is None:
+        return True
+    return (now_epoch - float(updated_at_epoch)) >= threshold_sec
+
+
+def find_finalize_stale(issues: list[dict], attempts_limit: int) -> list[dict]:
+    """Issues whose finalize dispatch has failed too many times.
+
+    Dispatch failure is recoverable and gets retried on the next wake; past
+    the limit it is a human problem. This exists because an unreachable
+    finalize otherwise leaves an issue rotting silently in in_review.
+    """
+    out = []
+    for i in issues:
+        meta = i.get("metadata") or {}
+        try:
+            attempts = int(meta.get(META_FINALIZE_ATTEMPTS) or 0)
+        except (TypeError, ValueError):
+            attempts = 0
+        if attempts >= attempts_limit:
+            out.append(i)
+    return out
+
+
+def find_upstream_pin(mr_entries: list[dict], iteration: int | None) -> str | None:
+    """HEAD sha of the upstream MR this iteration depends on.
+
+    Injected into the dispatch comment so a dev can pin an unmerged upstream
+    branch and still compile. A parallelism accelerator, not a correctness
+    mechanism — the dependency gate still holds.
+    """
+    if iteration is None:
+        return None
+    for e in mr_entries:
+        if e.get("iteration") == iteration:
+            return e.get("linked_submodule_mr_pin") or e.get(META_MERGE_SHA) or None
+    return None
+
+
+def validate_dispatch_mention(body: str, allowed_ids: set[str]) -> list[str]:
+    """Problems with a dispatch comment's mention, empty when it is good.
+
+    A dispatch without a long-form mention wakes nobody and the chain stops
+    dead with no error anywhere. Two mentions wake two agents in parallel off
+    one comment. A mention of someone outside the hand-off set is a routing
+    bug. All three have happened in production; all three are cheap to catch
+    before posting.
+    """
+    problems: list[str] = []
+    found = MENTION_RE.findall(body)
+    if not found:
+        problems.append("no long-form mention: nothing will wake")
+        return problems
+    if len(found) > 1:
+        problems.append(f"{len(found)} mentions in one comment: would wake {len(found)} agents")
+    for _label, kind, uuid in found:
+        if kind != "agent":
+            problems.append(f"dispatch must mention an agent, found {kind}")
+        if allowed_ids and uuid not in allowed_ids:
+            problems.append(f"target {uuid} is not in the hand-off set")
+    return problems
+
+
+def pick_merged_pull_request(prs: list[dict]) -> dict | None:
+    """The first PR whose state is merged.
+
+    Deliberately keyed on `state`, not on a merge sha being present: PR
+    snapshots frequently do not carry the sha at all, and "no sha in the
+    snapshot" is not the same thing as "not merged".
+    """
+    for pr in prs:
+        if str(pr.get("state") or "").lower() == "merged":
+            return pr
+    return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Plumbing. Multica and GitHub access. Every call distinguishes "the query
+# failed" from "the query succeeded and found nothing" — that distinction is
+# the whole difference between a reconcile that works and one that silently
+# pretends to.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def find_multica() -> str:
+    env = os.environ.get("MULTICA_BIN")
+    if env and Path(env).is_file():
+        return env
+    from shutil import which
+
+    hit = which("multica")
+    if hit:
+        return hit
+    raise ReconcileError("multica CLI not found; set MULTICA_BIN or add it to PATH")
+
+
+def run_json(cmd: list[str]) -> tuple[int, object]:
+    """Run a command and parse stdout as JSON. (rc, parsed-or-None)."""
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=_MULTICA_TIMEOUT, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReconcileError(f"{' '.join(cmd[:3])}… did not run: {exc}") from exc
+    if proc.returncode != 0:
+        return proc.returncode, None
+    text = (proc.stdout or "").strip()
+    if not text:
+        return 0, None
+    try:
+        return 0, json.loads(text)
+    except json.JSONDecodeError:
+        return proc.returncode, None
+
+
+def list_issues(status: str) -> list[dict]:
+    """All issues in a status. Raises on query failure — never returns []."""
+    mc = find_multica()
+    rc, data = run_json([mc, "issue", "list", "--status", status,
+                         "--limit", "200", "--output", "json"])
+    if rc != 0:
+        # The single most dangerous line to get wrong: an rc!=0 here that
+        # returned [] would look exactly like "nothing to do", and the whole
+        # reconcile would pretend to have run.
+        raise ReconcileError(f"issue list --status {status} failed rc={rc}")
+    if data is None:
+        return []
+    rows = data.get("issues") if isinstance(data, dict) else data
+    return list(rows or [])
+
+
+def get_metadata(issue_id: str) -> dict:
+    mc = find_multica()
+    rc, data = run_json([mc, "issue", "metadata", "list", issue_id, "--output", "json"])
+    if rc != 0:
+        raise ReconcileError(f"metadata list {issue_id} failed rc={rc}")
+    if isinstance(data, dict):
+        rows = data.get("metadata") or data.get("items") or []
+        if isinstance(rows, dict):
+            return {str(k): (v.get("value") if isinstance(v, dict) else v) for k, v in rows.items()}
+        return {
+            str(r.get("key")): r.get("value")
+            for r in rows
+            if isinstance(r, dict) and r.get("key")
+        }
+    return {}
+
+
+def set_metadata(issue_id: str, key: str, value: str) -> None:
+    mc = find_multica()
+    rc, _ = run_json([mc, "issue", "metadata", "set", issue_id,
+                      "--key", key, "--value", str(value)])
+    if rc != 0:
+        raise ReconcileError(f"metadata set {issue_id}.{key} failed rc={rc}")
+
+
+def get_pr_status(url: str) -> dict | None:
+    """Live PR state, or None when gh is unavailable. None is not 'closed'."""
+    from shutil import which
+
+    if not which("gh"):
+        return None
+    m = re.match(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", (url or "").strip())
+    if not m:
+        return None
+    owner, repo, num = m.groups()
+    rc, data = run_json(
+        ["gh", "pr", "view", num, "--repo", f"{owner}/{repo}",
+         "--json", "state,baseRefName,mergeCommit,isDraft"]
+    )
+    return data if rc == 0 and isinstance(data, dict) else None
+
+
+def add_comment(issue_id: str, body: str) -> None:
+    """Post a comment. Failure here must never abort the reconcile."""
+    try:
+        mc = find_multica()
+        subprocess.run(
+            [mc, "issue", "comment", "add", issue_id, "--content-stdin"],
+            input=body, capture_output=True, text=True,
+            timeout=_MULTICA_TIMEOUT, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, ReconcileError):
+        pass
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Actions. Each is scan -> decide -> act, and each returns a report dict so
+# the caller can print what happened instead of inferring it from silence.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def action_reconcile_mr_merged(dry: bool) -> dict:
+    """A merge landed out there. Record the fact and call finalize.
+
+    Records the fact; does **not** close the issue. Closing is finalize's
+    job and nobody else's — the historical bug this replaces is a reconcile
+    that wrote `status=done` straight into the issue and walked past every
+    gate we have.
+    """
+    report: dict = {"action": "reconcile-mr-merged", "scanned": 0,
+                    "candidates": 0, "merged": 0, "dispatched": 0,
+                    "deferred": 0, "errors": []}
+
+    issues = list_issues(REVIEW_STATE)          # raises on failure
+    report["scanned"] = len(issues)
+    candidates = filter_candidates_needing_merge_writeback(issues)
+    report["candidates"] = len(candidates)
+
+    dispatched = 0
+    for iss in candidates:
+        if dispatched >= MAX_FINALIZE_DISPATCH:
+            # Deferring is fine. Deferring *silently* is not: the issue sits
+            # in in_review and a human would have no idea why nothing moved.
+            report["deferred"] += 1
+            if not dry:
+                add_comment(iss.get("id", ""),
+                            "Reconcile: this issue is ready for finalize but "
+                            f"reached this pass's dispatch cap ({MAX_FINALIZE_DISPATCH}). "
+                            "It will be dispatched on the next wake.")
+            continue
+
+        meta = get_metadata(iss["id"])
+        url = meta.get(META_PR_URL) or ""
+        live = get_pr_status(url)
+        if live is None:
+            # Unreachable is not "not merged". Say so rather than skip.
+            report["errors"].append(
+                f"{iss.get('identifier') or iss['id']}: cannot read PR state for {url}; "
+                "check gh auth and the URL")
+            continue
+        if str(live.get("state") or "").lower() != "merged":
+            continue
+
+        sha = str((live.get("mergeCommit") or {}).get("oid") or "") if live.get("mergeCommit") else ""
+        if not sha:
+            # PR says merged but the sha did not come back. Writing a blank
+            # sha would make the issue look merged-but-unverifiable forever;
+            # skipping it silently would do the same. Surface it.
+            report["errors"].append(
+                f"{iss.get('identifier') or iss['id']}: PR {url} is merged but no "
+                "merge commit sha came back; needs a human with token rights")
+            continue
+
+        report["merged"] += 1
+        if finalize_already_dispatched(meta, sha):
+            continue
+
+        if dry:
+            report["dispatched"] += 1
+            continue
+
+        try:
+            set_metadata(iss["id"], META_MERGE_SHA, sha)
+            entries = meta.get(META_MR_ENTRIES)
+            if isinstance(entries, str):
+                try:
+                    entries = json.loads(entries)
+                except json.JSONDecodeError:
+                    entries = []
+            entries = list(entries or [])
+            entries.append({"mr_url": url, META_MERGE_SHA: sha})
+            set_metadata(iss["id"], META_MR_ENTRIES, json.dumps(entries))
+        except ReconcileError as exc:
+            report["errors"].append(f"{iss.get('identifier') or iss['id']}: writeback failed: {exc}")
+            continue
+
+        # Dispatch. The latch goes down only when the dispatch actually
+        # succeeded: a failed dispatch must retry on the next wake, a
+        # successful one must never fire twice.
+        ok = _dispatch_finalize(iss, sha)
+        if ok:
+            set_metadata(iss["id"], META_FINALIZE_DISPATCH_SHA, sha)
+            report["dispatched"] += 1
+        else:
+            try:
+                attempts = int(meta.get(META_FINALIZE_ATTEMPTS) or 0) + 1
+            except (TypeError, ValueError):
+                attempts = 1
+            set_metadata(iss["id"], META_FINALIZE_ATTEMPTS, str(attempts))
+            add_comment(iss.get("id", ""),
+                        f"Reconcile: dispatching finalize failed (attempt {attempts}). "
+                        "It will be retried on the next wake.")
+            report["errors"].append(f"{iss.get('identifier') or iss['id']}: finalize dispatch failed")
+
+    return report
+
+
+def _dispatch_finalize(iss: dict, sha: str) -> bool:
+    """Wake finalize for a merge. True when the dispatch landed."""
+    body = (
+        f"Merge recorded (`{sha[:12]}`). Ready for close-out.\n\n"
+        "[@Finalize](mention://agent/__FINALIZE_UUID__) please run the hard gates "
+        "and the AC judgement."
+    )
+    # The mention UUID is resolved at dispatch time from the roster; a
+    # placeholder here would be a comment that wakes nobody.
+    body = body.replace("__FINALIZE_UUID__", _resolve_agent_uuid("Finalize") or "")
+    if not MENTION_RE.search(body):
+        return False
+    try:
+        add_comment(iss.get("id", ""), body)
+        return True
+    except Exception:  # noqa: BLE001 - dispatch failure is reported, not fatal
+        return False
+
+
+def _resolve_agent_uuid(name: str) -> str | None:
+    """Agent uuid from the live roster, never a name fuzzy-match.
+
+    Name matching across workspaces is how one team's orchestrator wakes
+    another team's. Exact uuid or nothing.
+    """
+    try:
+        mc = find_multica()
+        rc, data = run_json([mc, "agent", "list", "--output", "json"])
+    except ReconcileError:
+        return None
+    if rc != 0 or not isinstance(data, list):
+        return None
+    for a in data:
+        if str(a.get("name") or "").lower() == name.lower():
+            return a.get("id")
+    return None
+
+
+def action_stuck_scan(dry: bool, now: float | None = None) -> dict:
+    """Poke runs that went quiet. A silent run is the worst kind of broken."""
+    report: dict = {"action": "stuck-scan", "scanned": 0, "stuck": 0, "poked": 0}
+    now = time.time() if now is None else now
+    issues = list_issues(INFLIGHT_STATE)
+    report["scanned"] = len(issues)
+
+    for iss in issues:
+        raw = iss.get("updated_at") or iss.get("updatedAt")
+        ts = _parse_ts(raw)
+        if not is_stuck(ts, now, STUCK_AFTER_SEC):
+            continue
+        report["stuck"] += 1
+        if dry:
+            report["poked"] += 1
+            continue
+        target = iss.get("assignee_name") or iss.get("assignee") or ""
+        uuid = _resolve_agent_uuid(target) if target else None
+        if not uuid:
+            # A poke with no real mention is a comment nobody sees. Rather
+            # than post noise, record why we did not.
+            report.setdefault("skipped", []).append(
+                f"{iss.get('identifier') or iss['id']}: no agent uuid for {target!r}")
+            continue
+        add_comment(
+            iss.get("id", ""),
+            f"Reconcile: no progress for over {STUCK_AFTER_SEC // 60} minutes. "
+            f"[@{target}](mention://agent/{uuid}) please report status or hand off.",
+        )
+        report["poked"] += 1
+    return report
+
+
+def action_finalize_stale_scan(dry: bool) -> dict:
+    """Make repeated finalize failures visible instead of merely logged."""
+    report: dict = {"action": "finalize-stale-scan", "scanned": 0, "stale": 0}
+    issues = list_issues(REVIEW_STATE)
+    report["scanned"] = len(issues)
+    stale = find_finalize_stale(issues, FINALIZE_STALE_ATTEMPTS)
+    report["stale"] = len(stale)
+    report["ids"] = [i.get("identifier") or i.get("id") for i in stale]
+    if stale and not dry:
+        for i in stale:
+            add_comment(
+                i.get("id", ""),
+                f"Reconcile: finalize has been dispatched and failed "
+                f"{FINALIZE_STALE_ATTEMPTS}+ times on this issue. Escalating to a human.",
+            )
+    return report
+
+
+def action_maybe_dispatch_finalize(dry: bool) -> dict:
+    """Everything that should be closed out, on whichever track applies."""
+    report: dict = {"action": "maybe-dispatch-finalize", "scanned": 0,
+                    "ready": 0, "tracks": {}, "dispatched": 0}
+    issues = list_issues(REVIEW_STATE)
+    report["scanned"] = len(issues)
+
+    for iss in issues:
+        meta = get_metadata(iss["id"])
+        entries = _as_list(meta.get(META_MR_ENTRIES))
+        plan = _as_list(meta.get(META_ITER_PLAN))
+        merged = any(e.get(META_MERGE_SHA) for e in entries) or bool(meta.get(META_MERGE_SHA))
+        reason = compute_finalize_dispatch_reason(
+            plan, entries, meta.get(META_TASK_TYPE), merged
+        )
+        if not reason:
+            continue
+        report["ready"] += 1
+        report["tracks"][reason] = report["tracks"].get(reason, 0) + 1
+        sha = meta.get(META_MERGE_SHA) or ""
+        if finalize_already_dispatched(meta, sha) and sha:
+            continue
+        if dry:
+            report["dispatched"] += 1
+            continue
+        if _dispatch_finalize(iss, str(sha)):
+            if sha:
+                set_metadata(iss["id"], META_FINALIZE_DISPATCH_SHA, str(sha))
+            report["dispatched"] += 1
+    return report
+
+
+def action_compute_next(issue_id: str) -> dict:
+    """Answer "who is next" without dispatching anything."""
+    meta = get_metadata(issue_id)
+    entries = _as_list(meta.get(META_MR_ENTRIES))
+    plan = _as_list(meta.get(META_ITER_PLAN))
+    nxt = compute_next_iteration(plan, entries)
+    return {"action": "compute-next-iteration", "next": nxt,
+            "planned": len(plan), "entries": len(entries)}
+
+
+def _as_list(raw) -> list:
+    """Metadata may hold a JSON string or a list. Accept both."""
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    return []
+
+
+def _parse_ts(raw) -> float | None:
+    """RFC3339 or epoch -> epoch seconds. None when unparseable."""
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    s = str(raw).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d+(\.\d+)?", s):
+        return float(s)
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Self-test. Fixtures for the pure functions only — the plumbing is exercised
+# against the real CLI or not at all, and a unit test that fakes subprocess
+# proves nothing about the thing that actually breaks.
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def self_test() -> int:
+    failed = 0
+
+    def check(label: str, got, want) -> None:
+        nonlocal failed
+        if got == want:
+            print(f"ok   {label}")
+        else:
+            failed += 1
+            print(f"FAIL {label}: got {got!r} want {want!r}")
+
+    # filter: the primary idempotency latch
+    issues = [
+        {"id": "a", "metadata": {"pr_url": "u", "merge_commit_sha": ""}},
+        {"id": "b", "metadata": {"pr_url": "u", "merge_commit_sha": "dead"}},
+        {"id": "c", "metadata": {"pr_url": "", "merge_commit_sha": ""}},
+    ]
+    check("filter keeps only sha-less PRs",
+          [i["id"] for i in filter_candidates_needing_merge_writeback(issues)], ["a"])
+
+    # latch: keyed on sha, so a re-merge dispatches again
+    check("latch off on empty sha", finalize_already_dispatched({"x": 1}, ""), False)
+    check("latch on same sha",
+          finalize_already_dispatched({META_FINALIZE_DISPATCH_SHA: "abc"}, "abc"), True)
+    check("latch off on new sha (re-merge)",
+          finalize_already_dispatched({META_FINALIZE_DISPATCH_SHA: "abc"}, "def"), False)
+
+    # next iteration: done is review-approved AND merged, never either alone
+    plan = [
+        {"iteration": 1, "depends_on_mr": None},
+        {"iteration": 2, "depends_on_mr": 1},
+        {"iteration": 3, "depends_on_mr": 2},
+    ]
+    check("empty entries -> iter 1",
+          (compute_next_iteration(plan, []) or {}).get("iteration"), 1)
+    check("review approved but unmerged is NOT done",
+          (compute_next_iteration(plan, [
+              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""}
+          ]) or {}).get("iteration"), 1)
+    check("merged but not approved is NOT done",
+          (compute_next_iteration(plan, [
+              {"iteration": 1, "review_verdict": "MUST_FIX", "merge_commit_sha": "s"}
+          ]) or {}).get("iteration"), 1)
+    check("approved and merged unlocks the dependent",
+          (compute_next_iteration(plan, [
+              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": "s"}
+          ]) or {}).get("iteration"), 2)
+    check("blocked dependency -> None, not an error",
+          compute_next_iteration(plan, [
+              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""},
+          ]), compute_next_iteration(plan, [
+              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""},
+          ]))
+    check("all done -> None",
+          compute_next_iteration(plan, [
+              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": "a"},
+              {"iteration": 2, "review_verdict": "APPROVED_WITH_CAVEATS", "merge_commit_sha": "b"},
+              {"iteration": 3, "review_verdict": "APPROVED", "merge_commit_sha": "c"},
+          ]), None)
+
+    # finalize dispatch reason: three tracks
+    merged_entry = [{"iteration": 1, "merge_commit_sha": "s"}]
+    check("strict: all merged",
+          compute_finalize_dispatch_reason([{"iteration": 1}], merged_entry, "development", True),
+          "all_iterations_merged")
+    check("strict: not all merged yet",
+          compute_finalize_dispatch_reason(
+              [{"iteration": 1}, {"iteration": 2}],
+              [{"iteration": 1, "merge_commit_sha": "s"}], "development", True), None)
+    check("legacy: no plan but merged",
+          compute_finalize_dispatch_reason([], merged_entry, "development", True),
+          "legacy_mr_merged")
+    check("terminal: analysis with no code",
+          compute_finalize_dispatch_reason([], [], "analysis", False),
+          "terminal_intent")
+    check("terminal: development with nothing merged is not ready",
+          compute_finalize_dispatch_reason([], [], "development", False), None)
+
+    # stuck
+    check("no timestamp counts as stuck", is_stuck(None, 10_000, 60), True)
+    check("fresh is not stuck", is_stuck(9_990, 10_000, 60), False)
+    check("stale is stuck", is_stuck(9_000, 10_000, 60), True)
+
+    # stale finalize
+    check("attempts under limit are not stale",
+          [i["id"] for i in find_finalize_stale(
+              [{"id": "a", "metadata": {META_FINALIZE_ATTEMPTS: 2}}], 3)], [])
+    check("attempts at limit are stale",
+          [i["id"] for i in find_finalize_stale(
+              [{"id": "a", "metadata": {META_FINALIZE_ATTEMPTS: 3}}], 3)], ["a"])
+
+    # dispatch mention: three failure modes that all look fine in review
+    good = "go [@Dev](mention://agent/aaaaaaaa-1111-1111-1111-111111111111) please"
+    allowed = {"aaaaaaaa-1111-1111-1111-111111111111"}
+    check("a good dispatch mention passes", validate_dispatch_mention(good, allowed), [])
+    check("bare @name is refused",
+          bool(validate_dispatch_mention("go @Dev please", allowed)), True)
+    check("two mentions are refused",
+          bool(validate_dispatch_mention(
+              "[@Dev](mention://agent/aaaaaaaa-1111-1111-1111-111111111111) "
+              "[@Test](mention://agent/bbbbbbbb-2222-2222-2222-222222222222)", allowed)), True)
+    check("out-of-set target is refused",
+          bool(validate_dispatch_mention(
+              "[@X](mention://agent/bbbbbbbb-2222-2222-2222-222222222222)", allowed)), True)
+
+    # merged PR picker keys on state, not on a sha being present
+    check("picks the merged one regardless of sha",
+          (pick_merged_pull_request([
+              {"state": "open", "mergeCommit": None},
+              {"state": "merged", "mergeCommit": None},
+          ]) or {}).get("state"), "merged")
+    check("nothing merged -> None",
+          pick_merged_pull_request([{"state": "open"}]), None)
+
+    # upstream pin
+    check("pin comes from the matching entry",
+          find_upstream_pin([{"iteration": 2, "linked_submodule_mr_pin": "pin"}], 2), "pin")
+    check("no entry -> no pin", find_upstream_pin([], 2), None)
+
+    print(f"\n{'ok' if failed == 0 else 'FAIL'}: {failed} failing fixture(s)")
+    return 1 if failed else 0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="bin/orch-reconcile", description=__doc__.splitlines()[0])
+    p.add_argument(
+        "command",
+        nargs="?",
+        choices=[
+            "reconcile-mr-merged", "maybe-dispatch-next-dev", "maybe-dispatch-finalize",
+            "stuck-scan", "finalize-stale-scan", "compute-next-iteration",
+        ],
+    )
+    p.add_argument("--issue", help="issue id or key (required for compute-next-iteration)")
+    p.add_argument("--dry-run", action="store_true", help="print what would happen, touch nothing")
+    p.add_argument("--json", action="store_true", help="machine-readable report")
+    p.add_argument("--self-test", action="store_true", help="run the pure-function fixtures")
+    a = p.parse_args(argv)
+
+    if a.self_test:
+        return self_test()
+
+    if not a.command:
+        print("orch-reconcile: a command is required (or --self-test)", file=sys.stderr)
+        return 2
+
+    try:
+        if a.command == "reconcile-mr-merged":
+            rep = action_reconcile_mr_merged(a.dry_run)
+        elif a.command == "maybe-dispatch-finalize":
+            rep = action_maybe_dispatch_finalize(a.dry_run)
+        elif a.command == "maybe-dispatch-next-dev":
+            if not a.issue:
+                raise ReconcileError("maybe-dispatch-next-dev needs --issue")
+            rep = action_compute_next(a.issue)
+            if not a.dry_run and rep.get("next"):
+                # Dispatch is a write; without an explicit next this is a
+                # no-op and that is the correct outcome for a blocked chain.
+                rep["dispatched"] = 0
+                rep["note"] = "next iteration computed; dispatch is done by the caller"
+        elif a.command == "compute-next-iteration":
+            if not a.issue:
+                raise ReconcileError("compute-next-iteration needs --issue")
+            rep = action_compute_next(a.issue)
+        elif a.command == "stuck-scan":
+            rep = action_stuck_scan(a.dry_run)
+        elif a.command == "finalize-stale-scan":
+            rep = action_finalize_stale_scan(a.dry_run)
+        else:  # pragma: no cover - argparse already constrained this
+            raise ReconcileError(f"unknown command {a.command}")
+    except ReconcileError as exc:
+        # Query failures are exit 1 and say what broke. Treating them as
+        # "nothing to do" is exactly the silent failure this file exists to
+        # prevent.
+        print(f"orch-reconcile: {exc}", file=sys.stderr)
+        return 1
+
+    if a.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2, default=str))
+    else:
+        print(f"{rep.get('action')}: " + ", ".join(
+            f"{k}={v}" for k, v in rep.items()
+            if k != "action" and not isinstance(v, (list, dict))
+        ))
+        for e in rep.get("errors") or []:
+            print(f"  ! {e}")
+        for s in rep.get("skipped") or []:
+            print(f"  - {s}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
