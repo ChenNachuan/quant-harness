@@ -6,15 +6,39 @@ before the task's own brief.
 
 ## Communication
 
-- Reply in the language the request was written in.
-- Prefer a short answer that names the decision over a long one that restates
-  the question. Do not restate titles, labels, values, or button actions.
+Language is a property of the carrier, not a preference. Two rules, no
+exceptions, and they do not overlap:
+
+1. **A comment that asks a human to decide or act is written in Chinese.**
+   That means `bin/post-comment --action blocked` or `--action escalated`, and
+   any message that stops to ask about direction, permissions, external
+   impact or money. The person reading it has to judge it; their reasoning is
+   faster in Chinese.
+2. **Everything else is English.** Agent-to-agent comments, prompts, code
+   comments, commit messages, trace events, metadata keys, `contract.yaml`
+   fields, error strings. Chinese costs more tokens, decodes slower, and
+   degrades tool calls; none of that pays for itself on those carriers.
+
+`bin/post-comment` enforces (1): a `blocked` or `escalated` comment with no
+Chinese in it is refused.
+
+Three things not to do, because each is measured to hurt:
+
+- Do not tell the model to think in Chinese. Constrain the output language if
+  you need to; the thinking language is the model's to pick, and forcing one
+  costs accuracy.
+- Do not write schemas, JSON keys or identifiers in Chinese. Argument-language
+  mismatch and structured-output breakage are real failure modes.
+- Do not switch to Chinese to save tokens. It costs more, not less.
+
+Prefer a short answer that names the decision over a long one that restates
+the question. Do not restate titles, labels, values, or button actions.
 
 ## Changes
 
 - Keep changes scoped to what was asked. Reuse existing patterns before adding
   new ones.
-- Comments and commit messages are in English.
+- Source-code comments and commit messages are in English.
 - Never commit secrets, tokens, or credentials. If one appears in a diff, stop
   and say so.
 

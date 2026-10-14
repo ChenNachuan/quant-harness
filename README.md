@@ -555,6 +555,33 @@ Review(agent, verdict #1) → ocr-gate(verdict #2) + AC-gate → finalize H2 吃
 
 > **长度门的注意**：硬字节上限要小心"一刀切断"。review 列 8 条 findings 是合法长结论，会被 1200 B 砍掉。建议**按角色分档**（review 高于 test），或"字节软上限 + 结构必填"，别让结论因为字数被迫阉割。
 
+### 11.4 语言：按载体分，不是双语
+
+语言是载体的属性，不是偏好，也不是每个 agent 自己的选择。**两条规则，互不重叠：**
+
+1. **要人裁断/行动的 comment 用中文。** 即 `bin/post-comment --action blocked` 或 `--action escalated`，以及任何停下来问方向、权限、外部影响、钱的消息。读它的人要作判断，他的推理在中文里更快。
+2. **其余一律英文。** prompt、源码注释、commit message、trace 事件、metadata key、`contract.yaml` 字段、错误串、agent 之间的 comment。
+
+**为什么其余用英文不是风格选择**（同一语义实测）：
+
+| 维度 | 中文 vs 英文 |
+|---|---|
+| 成本 | 中文**更贵**：o200k +5~12%、cl100k +13~46%。中文字符只有英文 36% 但 token 占 94%——BPE 对 CJK 压缩更差，**省字符不省钱** |
+| 速度 | 输出 token 是延迟主项，中文同一答案输出更多 → 解码更慢 |
+| 推理 | 输入变长让同一任务准确率 0.92→0.68 |
+| 工具调用 | 非英语提示下 argument-language mismatch、structured-output 紊乱是实测风险 |
+| cache | prompt 是 cache 前缀，中文 `CLAUDE.md` 让 cache write **和** read 一起变贵 |
+
+**为什么那一窄条仍然用中文**：这类 comment 少见、被 TL;DR 规则压得很短、而且是写给一个推理在中文里更快的人。成本恰好落在能买到东西的地方。
+
+**强制方式**：`bin/post-comment` 按 `--action` 判——语言由**这条 comment 是什么**决定，不由 agent 的"用意"决定，也不跟 issue 语言走（那会让每条 comment 都变贵）。`blocked` / `escalated` 的正文一个中文字都没有 → 拒绝。
+
+**三条禁令**（都是实测会伤的）：
+
+- **不许要求模型"用中文思考"**。要约束就约束输出语言；思考语言是模型自己的，强制单语伤准确率（混排思维链在 MATH500 上比强制纯英文高 5.6pp）。
+- **不许把 schema / JSON key / 标识符写成中文**。argument-language mismatch 是真失效模式，而且标准工具调用指标测不出来。
+- **不要指望中文省 token**。反的。
+
 ---
 
 ## 十二、Agent 团队设计
@@ -662,7 +689,7 @@ passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，�
 
 ## 十四、Harness v3 计划
 
-已落地：① 装配边界锁死（`verify.sh` 静态 grep + `sync-agents.py` 契约注释，变异测试验过）；② README 中文化与规范成文。
+已落地：① 装配边界锁死（`verify.sh` 静态 grep + `sync-agents.py` 契约注释，变异测试验过）；② README 中文化与规范成文；③ **调度确定性化** `bin/orch-reconcile`（无状态对账 CLI，五子命令，29 条纯函数夹具）；④ **`plan` agent + G16**（`delivery_mode` 三步决策树 + `plan_feasibility` 门）；⑤ **语言按载体分**（`blocked`/`escalated` 强制中文，其余英文，`bin/post-comment` 按 `--action` 强制）。
 
 ### 待落地（按优先级）
 
@@ -693,7 +720,7 @@ H6 `kb_writeback_complete`、H7 `terminal_intent_consistency`（反洗单）；�
 `gate/gNN_thirdparty_review.py` 包 ocr，作为 finalize 的第 8 道硬门；配 `HARD_GATE_TO_BOUNCE` 打回 dev；severity→verdict 阈值显式定义并进 trace。**不建 second-review agent。** 三个坑：用 ocr default 模式（delegation 模式会让审查回到 agent 自己上下文，独立性丧失）；低 recall 决定了它不能独自当关，必须配 AC 覆盖门兜底。
 
 **⑨ comment TL;DR 模板 + 载体分流**（见第十一节）
-长度门**按角色分档**（review 高于 test，别一刀切断合法长结论）；`_prefix.core.md` 的"paste its output"改成"证据进 log/trace，comment 只写结论"。
+长度门**按角色分档**（review 高于 test，别一刀切断合法长结论）；`_prefix.core.md` 的"paste its output"改成"证据进 log/trace，comment 只写结论"。**语言分流已落地**（§11.4）：`blocked`/`escalated` 强制中文、其余英文，按 `--action` 强制，不跟 issue 语言走。
 
 **⑩ orchestrator 降智（仅在 ① 之后）**
 调度确定性化后，orchestrator 退化成"读算好的 next-action，照着发一条 mention"，此时可换 9B 并加一道 mention 正确性门。**顺序别反：先确定性化，再降智。**

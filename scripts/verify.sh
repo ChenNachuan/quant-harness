@@ -659,6 +659,47 @@ else
   bad "post-comment refused a well-formed single delegation"
 fi
 
+# Language is a property of the carrier. A comment handing a decision to a
+# human (blocked / escalated) must be in Chinese; everything else is English,
+# because Chinese costs more tokens and mis-fires tool calls more often.
+# Keyed on --action, so the agent cannot get it wrong by "meaning well".
+printf 'Please approve writing to the production store.\n' > "$GT/zh-absent.md"
+if "$PC" DEV-X --content-file "$GT/zh-absent.md" --agent probe --action escalated --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted an English escalated comment"
+else
+  ok "post-comment refuses an escalated comment with no Chinese"
+fi
+
+printf '请批准写入生产数据存储。\n' > "$GT/zh-present.md"
+if "$PC" DEV-X --content-file "$GT/zh-present.md" --agent probe --action escalated --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a Chinese escalated comment"
+else
+  bad "post-comment refused a Chinese escalated comment"
+fi
+
+printf '请先确认方向：是缩小范围重派，还是拆子 issue？\n' > "$GT/zh-blocked.md"
+if "$PC" DEV-X --content-file "$GT/zh-blocked.md" --agent probe --action blocked --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a Chinese blocked comment"
+else
+  bad "post-comment refused a Chinese blocked comment"
+fi
+
+# A mixed body still counts: this is a language requirement, not a purity one.
+printf 'backfill 卡住：生产库回刷失败，请确认是否降级。\n' > "$GT/zh-mixed.md"
+if "$PC" DEV-X --content-file "$GT/zh-mixed.md" --agent probe --action blocked --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a mixed blocked comment"
+else
+  bad "post-comment refused a mixed blocked comment"
+fi
+
+# Non-adjudication actions stay English and must NOT be forced into Chinese.
+printf 'Verdict: pass. All 15 scalars match.\n' > "$GT/en-result.md"
+if "$PC" DEV-X --content-file "$GT/en-result.md" --agent probe --action completed --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts an English result comment"
+else
+  bad "post-comment forced an English result comment into Chinese"
+fi
+
 # Every gate must work with no multica on PATH at all. It used to reach for a
 # roster before the gates, which turned a missing CLI into a post-comment
 # failure and left the gate untested wherever multica is not installed —

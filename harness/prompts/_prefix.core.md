@@ -34,6 +34,13 @@ trace event exists.
 
 One delegation per comment. `--note` posts a record that triggers nobody.
 
+**Language is a property of the carrier.** A comment that asks a human to
+decide or act — `--action blocked` or `--action escalated` — is written in
+**Chinese**. Everything else is English: prompts, code comments, commit
+messages, trace events, metadata keys, agent-to-agent comments. Do not tell
+the model to think in Chinese, do not write schema keys in Chinese, and do
+not switch language to save tokens — Chinese costs more, not less.
+
 ## Stop and ask
 
 Direction, permissions, external impact, money, or anything touching

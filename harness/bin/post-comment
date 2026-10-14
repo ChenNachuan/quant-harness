@@ -152,6 +152,26 @@ fi
 # cached roster catches real names; the name-shape heuristic catches the rest.
 "$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
 
+# ── gate 1b: a comment asking a human to decide is written in Chinese ────────
+# Language is a property of the carrier. `blocked` and `escalated` are the two
+# actions that hand a decision to a person, and that person judges faster in
+# Chinese. Everything else is English: it costs fewer tokens, decodes faster
+# and makes fewer tool-call mistakes. Keyed on the action, not on a guess
+# about what the agent "meant" — and not on the issue's language, which would
+# make every comment expensive.
+#
+# POSIX grep has no \p{Han}, and this must work on BSD grep too.
+case "$ACTION" in
+  blocked|escalated)
+    if ! printf '%s' "$BODY" | python3 -I -c '
+import re, sys
+sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
+' 2>/dev/null; then
+      die "a $ACTION comment is for a human to judge, so it must be in Chinese (中文). It carries no Chinese at all."
+    fi
+    ;;
+esac
+
 # ── gate 2: one delegation per comment ──────────────────────────────────────
 # Multica's pending-task dedup is thread-scoped (issue_id, agent_id,
 # comment_thread_id), so it does NOT stop two mentions in one comment from

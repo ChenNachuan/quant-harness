@@ -265,6 +265,47 @@ This is a different artefact from `bin/ctx`. The trace is per-run evidence and
 feeds `verdict.py` / `finalize.py`; the issue context is cross-run memory and
 feeds the next agent's handoff. Neither replaces the other.
 
+## Language is a property of the carrier
+
+Not a preference and not a per-agent choice. Two rules, and they do not
+overlap.
+
+**A comment that asks a human to decide or act is written in Chinese.** That
+is `bin/post-comment --action blocked` or `--action escalated`, and any message
+that stops to ask about direction, permissions, external impact or money. The
+person reading it has to judge it.
+
+**Everything else is English.** Prompts, source-code comments, commit
+messages, trace events, metadata keys, `contract.yaml` fields, error strings,
+agent-to-agent comments.
+
+Why English everywhere else is not a style choice: on equal meaning Chinese
+costs **more** tokens, not fewer (o200k +5~12%, cl100k +13~46% — Chinese has
+36% of the characters but 94% of the tokens, because BPE compresses CJK
+worse). Output tokens are the latency driver, so Chinese also decodes slower.
+Longer input degrades reasoning on the same task. Non-English prompts measurably
+raise argument-language mismatch and structured-output breakage. And prompts
+are cache prefixes, so a Chinese `CLAUDE.md` makes cache write **and** read
+more expensive.
+
+Why Chinese is still right for the narrow case: those comments are rare,
+capped short by the TL;DR rule, and addressed to someone whose own reasoning is
+faster in Chinese. The cost lands exactly where it buys something.
+
+`bin/post-comment` enforces this off the `--action` field, so the language is
+decided by what the comment *is*, not by what the agent meant. A `blocked` or
+`escalated` comment with no Chinese in it is refused.
+
+Three things that are measured to hurt, and are therefore forbidden:
+
+- Telling the model to think in Chinese. Constrain the **output** language if
+  you must; the thinking language is the model's to pick, and forcing one costs
+  accuracy (a mixed chain beats a forced-English one by 5.6 points on MATH500).
+- Writing schemas, JSON keys or identifiers in Chinese. Argument-language
+  mismatch is a real failure mode and standard tool-calling metrics do not see
+  it.
+- Switching to Chinese to save tokens. It is the other way round.
+
 ## The orchestration reconcile
 
 `bin/orch-reconcile` is not a gate — nothing scores it — but it is the other
