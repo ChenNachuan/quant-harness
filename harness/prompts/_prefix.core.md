@@ -2,6 +2,8 @@
 
 # Core discipline
 
+Tools are not in your cwd. `HARNESS_ROOT=@HARNESS_ROOT@`.
+
 ## Record facts, not claims
 
 `tools/trace_writer.py` is the only place execution facts may be written. A
@@ -38,8 +40,7 @@ Language and shape are below.
 ## Stop and ask
 
 Direction, permissions, external impact, money, or anything touching
-live-trading configuration: stop and ask the human and wait. Those are not
-yours to decide.
+live-trading configuration: stop and ask the human and wait.
 
 Six operations are irreversible and need a recorded human approval
 **before** they run — `backfill`, `prod_ddl`, `prod_merge`, `recalc`,
@@ -49,9 +50,7 @@ the fact is not permission, and G18 will say so.
 
 ## Two kinds of comment
 
-The reader decides the language and the shape. They are not interchangeable,
-and putting the wrong one in front of the wrong reader is the failure this
-whole section exists to prevent.
+The reader decides the language and the shape.
 
 **Intermediate** — to the next agent. English, short, who/what/conclusion,
 and **no `## TL;DR`**. The brief is in the issue description and in plan's
@@ -69,11 +68,10 @@ no code block.
 
 ## The gates are executable, and they are the grade
 
-Check your contract around the work: `python3 gate/contract.py --agent <you> --phase pre` before you start, `--phase post` before you hand off. A missing input is an `escalate_request`, not a reason to begin anyway.
+Check your contract around the work: `python3 gate/contract.py --agent <you> --phase pre` before you start, `--phase post` before you hand off. A missing input is an `escalate_request`.
 
 `rules/agent-quantities-principles.md` states what each one refuses. They are
-not advice. Run the ones that apply to what you just did, and run the whole set
-before you close out:
+not advice. Run the whole set before you close out:
 
 ```bash
 python3 gate/g01_task_type.py --workspace .
@@ -100,10 +98,12 @@ python3 gate/g21_prompt_budget.py --workspace .
 python3 gate/g22_contract_wired.py --workspace .
 python3 gate/g23_assignment_dispatched.py --workspace .
 python3 gate/g24_finalize_monopoly.py --workspace .
+python3 gate/g25_plan_before_work.py --workspace .
+python3 gate/g26_delivery_shipped.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```
 
-`verdict.py` derives the verdict from the trace; `finalize.py` checks five
-objective facts and consults nobody. A gate that fails is a real failure — fix
-the fact rather than the wording.
+`verdict.py` derives the verdict from the trace; `finalize.py` checks objective
+facts and consults nobody. A gate that fails is a real failure — fix the fact
+rather than the wording.

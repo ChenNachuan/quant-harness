@@ -778,6 +778,93 @@ the allowance expires, so it has to be resolved.
 `agents/*/contract.yaml` · `scripts/sync-agents.py` (`parse_template`, which
 now reads lists of maps).
 
+## G23 — what was allocated got dispatched
+
+**拦什么.** An `assignment` entry with no `agent` · one naming an agent that is
+not a roster role · one with no `brief_ref` · a task that was allocated and
+never handed off.
+
+**怎么实现.** Plan decides how the work is cut and who does each piece, and
+writes both into `assignment`. Orchestrator reads it and sends one mention per
+task. That split is the whole point of having a planner: the decision is made
+once, in one place, and the dispatch just follows it.
+
+Which creates a new way to fail quietly. If the allocation is written and the
+mention never goes out, nothing looks wrong — plan's metadata is complete, the
+issue is still `in_progress`, and the chain has simply stopped. A task that is
+planned but not dispatched looks exactly like a task in progress.
+
+`brief_ref` is a pointer, not a copy. A task with no brief is a task nobody can
+look up, and the comment that carries the brief is the 4KB dispatch this design
+exists to refuse.
+
+**对应文件.** `gate/g23_assignment_dispatched.py` · `agents/plan/instructions.md`
+(`assignment`) · `tools/trace_writer.py` (`handoff_enqueued`).
+
+## G24 — one role merges, and one role writes done
+
+**拦什么.** A `pr_merged` from an actor that is not `finalize` or `human` · a
+`status=done` writeback from an actor that is not `finalize`.
+
+**怎么实现.** The design has said *"Finalize alone writes `done`"* since the
+beginning. It was in the orchestrator brief, in the README, and in gate
+docstrings, and nothing enforced it: live runs ended with a human merging and a
+human flipping the status, because a sentence has no consequence. A monopoly
+that is not enforced is not a monopoly.
+
+Why it matters beyond tidiness. The merge is where a change stops being
+reversible by a reviewer and starts being the world's problem. The `done` flip
+is where the acceptance loop ends and the gates stop running. Both are exactly
+the moments a run must not be able to reach by declaring itself finished — the
+failure this whole harness exists to refuse.
+
+A human who closes an issue by hand is recorded as `human`, which is honest and
+auditable. An agent declaring its own work finished is not.
+
+**对应文件.** `gate/g24_finalize_monopoly.py` · `agents/finalize/instructions.md` ·
+`bin/mc status` · `tools/trace_writer.py` (`pr_merged`, `writeback`).
+
+## G25 — nobody works before someone plans
+
+**拦什么.** A `handoff_enqueued` to a worker seat with no `plan_finalized` and
+no `assignment` written by `plan` before it.
+
+**怎么实现.** Plan is the first step after an issue lands and it is not
+optional. QUANT-18 showed what happens when that is a sentence: Orchestrator
+looked at a two-line documentation fix, wrote *"skipping Plan"* in a comment,
+and dispatched Dev directly. Nothing failed. G23 passed, because G23 only
+checks an allocation that exists — with no allocation on record it reports
+"no allocation on record" and moves on. The chain had skipped its first link
+and every downstream check was still green.
+
+So the property is stated as an absence, which is the only way to catch it. A
+handoff to `plan` or back to `orchestrator` never needs a plan behind it — that
+is the first move, not work. The size of the task is not what decides whether
+it needs cutting; a one-line fix is still an allocation someone has to make.
+
+**对应文件.** `gate/g25_plan_before_work.py` · `agents/plan/instructions.md` ·
+`agents/orchestrator/instructions.md` · `tools/trace_writer.py`
+(`plan_finalized`).
+
+## G26 — a change that was made has to land somewhere durable
+
+**拦什么.** A `code_changed` with no `pr_created` behind it · a `pr_created`
+carrying no URL · code changed after the PR already merged.
+
+**怎么实现.** QUANT-18 was a two-line documentation correction. Dev edited
+`docs/ROADMAP.md`, reported "done" with its verification commands in a comment,
+and stopped. The branch was never committed, never pushed, no PR was opened.
+Review then read that uncommitted diff and passed it. Every check on the way
+out was green, and the only place the change existed was a workdir nobody would
+look at again.
+
+A change nobody can retrieve is not a change — it is a claim. This is the claim
+the harness was missing: *I did the work*. `pr_created` with a URL is what
+turns it into something a person can open.
+
+**对应文件.** `gate/g26_delivery_shipped.py` · `bin/mc` ·
+`tools/trace_writer.py` (`code_changed`, `pr_created`, `pr_merged`).
+
 ## Adding a gate
 
 1. Write `gate/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,
