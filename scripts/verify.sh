@@ -339,6 +339,29 @@ for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
   fi
 done
 
+# The harness has to run on whatever `python3` a stripped PATH resolves to —
+# that is the system interpreter, which on this machine is 3.9. A f-string
+# that only 3.12 can parse is a crash for every agent run, not a style note.
+SYS_PY="$(PATH=/usr/bin:/bin:/usr/sbin:/sbin; command -v python3 || true)"
+if [ -n "$SYS_PY" ]; then
+  if "$SYS_PY" -c 'import py_compile,sys
+from pathlib import Path
+bad=[]
+for root in ("harness","scripts"):
+    for p in sorted(Path(root).rglob("*.py")):
+        if "__pycache__" in str(p): continue
+        try: py_compile.compile(str(p), doraise=True)
+        except Exception as e: bad.append(f"{p}: {e}")
+sys.exit(1 if bad else 0)
+' 2>/dev/null; then
+    ok "every python file compiles on the system interpreter ($("$SYS_PY" -c 'import sys;print(sys.version.split()[0])'))"
+  else
+    bad "a python file does not compile on the system interpreter — stripped-PATH runs will crash"
+  fi
+else
+  note "no system python3 on a stripped PATH; skipped the interpreter check"
+fi
+
 if python3 -I -m py_compile harness/bin/ctx.py harness/bin/mention.py \
      harness/bin/orch_reconcile.py 2>/dev/null; then
   ok "ctx.py / mention.py / orch_reconcile.py compile"

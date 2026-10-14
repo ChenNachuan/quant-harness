@@ -41,6 +41,25 @@ from typing import Callable
 GATE_DIR = Path(__file__).resolve().parent
 HARNESS_DIR = GATE_DIR.parent
 
+# ── delivery route ───────────────────────────────────────────────────────────
+# Agent PRs land on the integration branch. `main` is not a delivery route —
+# it is where the integration branch is merged by the role that closes the
+# issue. One constant, because `{"main", "master"}` used to be copied into
+# two files and would have drifted.
+
+INTEGRATION_BRANCH = "develop"
+FORBIDDEN_BASES = {"main", "master"}
+RELEASE_PREFIX = "release/"
+
+
+def base_is_deliverable(base: str) -> bool:
+    """Is this a branch an agent may open a PR against?"""
+    b = (base or "").strip().lower()
+    if not b or b in FORBIDDEN_BASES:
+        return False
+    return b == INTEGRATION_BRANCH or b.startswith(RELEASE_PREFIX)
+
+
 # ── bounce routing ────────────────────────────────────────────────────────────
 # A gate that fails and says nothing about where the work goes back to leaves
 # a run parked. GATE_STOPS is the "what"; this is the "who". Closed enum on

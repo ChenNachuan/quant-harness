@@ -41,7 +41,9 @@ import argparse
 import json
 import os
 import re
+import os
 import subprocess
+import tempfile
 import sys
 import time
 from pathlib import Path
@@ -423,17 +425,70 @@ def get_pr_status(url: str) -> dict | None:
     return data if rc == 0 and isinstance(data, dict) else None
 
 
-def add_comment(issue_id: str, body: str) -> None:
-    """Post a comment. Failure here must never abort the reconcile."""
+INTEGRATION_BRANCH = "develop"
+RELEASE_PREFIX = "release/"
+FORBIDDEN_BASES = {"main", "master"}
+
+
+def _deliverable_base(base: str) -> bool:
+    b = (base or "").strip().lower()
+    if not b or b in FORBIDDEN_BASES:
+        return False
+    return b == INTEGRATION_BRANCH or b.startswith(RELEASE_PREFIX)
+
+
+def _post_comment_path() -> str | None:
+    for cand in (Path(__file__).resolve().parent / "post-comment",
+                 Path(__file__).resolve().parent.parent / "bin" / "post-comment"):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def add_comment(issue_id: str, body: str, *, terminal: bool = False,
+                action: str = "updated", agent: str = "orchestrator",
+                summary: str = "") -> None:
+    """Post a comment through the one sanctioned path.
+
+    This used to shell `multica issue comment add` directly, which made it the
+    only route around every comment gate — the length caps, the language rule
+    and the mention check never saw a word of it. Going through post-comment
+    is not tidiness; it is the difference between a rule and a suggestion.
+
+    Failure here must never abort the reconcile.
+    """
+    pc = _post_comment_path()
+    if not pc:
+        return
     try:
-        mc = find_multica()
-        subprocess.run(
-            [mc, "issue", "comment", "add", issue_id, "--content-stdin"],
-            input=body, capture_output=True, text=True,
-            timeout=_MULTICA_TIMEOUT, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired, ReconcileError):
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write(body if body.endswith("\n") else body + "\n")
+            path = fh.name
+    except OSError:
+        return
+    try:
+        cmd = ["bash", pc, issue_id, "--content-file", path,
+               "--agent", agent, "--action", action]
+        if terminal:
+            cmd.append("--terminal")
+        if summary:
+            cmd += ["--summary", summary]
+        subprocess.run(cmd, capture_output=True, text=True,
+                       timeout=_MULTICA_TIMEOUT, check=False)
+    except (OSError, subprocess.TimeoutExpired):
         pass
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def add_escalation(issue_id: str, body: str, summary: str) -> None:
+    """A terminal ask: Chinese, opens with a TL;DR, goes to a human."""
+    add_comment(issue_id, body, terminal=True, action="escalated",
+                agent="orchestrator", summary=summary)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -482,6 +537,26 @@ def action_reconcile_mr_merged(dry: bool) -> dict:
                 "check gh auth and the URL")
             continue
         if str(live.get("state") or "").lower() != "merged":
+            continue
+
+        # A merge into main is not a delivery, it is a violation. Recording
+        # its sha would launder it into the evidence the gates read, and the
+        # close-out would then look clean. Escalate and leave the record
+        # untouched so the human can see what happened.
+        base = str(live.get("baseRefName") or "").strip()
+        if not _deliverable_base(base):
+            ident = iss.get("identifier") or iss.get("id")
+            report["errors"].append(
+                f"{ident}: PR {url} was merged into {base!r} — main is not a "
+                "delivery route; no merge_commit_sha recorded")
+            add_escalation(
+                iss["id"],
+                "## TL;DR\n"
+                f"PR {url} 合入了 `{base or 'unknown'}`，而不是 `{INTEGRATION_BRANCH}`。"
+                "这是违规合并，我没有写入 merge_commit_sha。\n\n"
+                "**需要你决定**：回滚该合并，或确认接受并让我按例外记录。",
+                f"PR merged into {base!r}, not the integration branch",
+            )
             continue
 
         sha = str((live.get("mergeCommit") or {}).get("oid") or "") if live.get("mergeCommit") else ""
@@ -829,6 +904,17 @@ def self_test() -> int:
     check("pin comes from the matching entry",
           find_upstream_pin([{"iteration": 2, "linked_submodule_mr_pin": "pin"}], 2), "pin")
     check("no entry -> no pin", find_upstream_pin([], 2), None)
+
+    # delivery route. A merge into main is a violation, not a delivery, and
+    # recording its sha would launder it into the evidence the gates read.
+    check("develop is a delivery route", _deliverable_base("develop"), True)
+    check("a release branch is a delivery route",
+          _deliverable_base("release/2026.10"), True)
+    check("main is not", _deliverable_base("main"), False)
+    check("master is not", _deliverable_base("MASTER"), False)
+    check("empty is not", _deliverable_base(""), False)
+    check("a feature branch is not the integration route",
+          _deliverable_base("agent/dev/QUANT-17"), False)
 
     # paging. The server caps a request at PAGE_SIZE, so the walk has to ask
     # again on a full page and stop on a short one — and a failure on any page

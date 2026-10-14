@@ -21,8 +21,11 @@ restate it here.
   violation (G2).
 - `merge_commit_sha` may only be written by `pr_merged`. It is evidence that
   the change landed; writing it earlier claims a merge that did not happen.
-- Target branch rules are checked against the real PR (G10), not against what
-  you intended.
+- **Base your PR on `develop`.** `main` is not a delivery route: it is where
+  the integration branch is merged by the role that closes the issue. A
+  `release/*` base is also acceptable. Anything else is refused at the call
+  site and again at close-out (G10).
+    gh pr create --base develop --head <branch> --title "QUANT-nn: …"
 
 ## Tests are evidence
 

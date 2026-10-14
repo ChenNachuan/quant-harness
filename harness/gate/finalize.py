@@ -56,7 +56,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gate import _lib  # noqa: E402
 
 PR_URL_RE = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/\d+$")
-FORBIDDEN = {"main", "master"}
 APPROVED = {"approved", "approved_with_caveats"}
 MAX_ROUNDS = 3
 
@@ -178,7 +177,7 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
         if not PR_URL_RE.match(url):
             problems.append(f"PR url {url!r} is not a GitHub pull request URL")
             continue
-        if target.lower() in FORBIDDEN:
+        if not _lib.base_is_deliverable(target):
             problems.append(f"PR {url} targets {target!r}")
 
         live = _gh_pr(url) if use_gh else None
@@ -189,8 +188,10 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
                          f"base={live.get('baseRefName')} draft={live.get('isDraft')}")
             if live.get("isDraft"):
                 problems.append(f"PR {url} is still a draft")
-            if str(live.get("baseRefName", "")).lower() in FORBIDDEN:
-                problems.append(f"PR {url} really targets {live.get('baseRefName')!r}")
+            if not _lib.base_is_deliverable(str(live.get("baseRefName", ""))):
+                problems.append(
+                    f"PR {url} really targets {live.get('baseRefName')!r}, "
+                    f"not {_lib.INTEGRATION_BRANCH} or a release/* branch")
             if str(live.get("state", "")).lower() != "merged" and not handed:
                 problems.append(f"PR {url} is not merged and nothing was handed off")
 

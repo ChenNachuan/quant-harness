@@ -22,15 +22,16 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gate._lib import Case, GateResult, events_with, run_cli  # noqa: E402
+from gate._lib import (  # noqa: E402
+    Case, GateResult, INTEGRATION_BRANCH, base_is_deliverable, events_with,
+    run_cli,
+)
 
 GATE_ID = "G10"
 GATE_NAME = "pr_target_branch"
 GATE_OWNERS = ("orchestrator", "dev", "dev-debug")
-GATE_STOPS = "a pull request aimed at main"
+GATE_STOPS = "a pull request aimed at main instead of the integration branch"
 BOUNCE_TARGET = "dev"
-
-FORBIDDEN = {"main", "master"}
 PR_URL_RE = re.compile(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)")
 
 
@@ -72,12 +73,15 @@ def check(events: list[dict], workspace=None) -> GateResult:
         d = e.get("data") or {}
         url = str(d.get("url", ""))
         claimed = str(d.get("target_branch", "")).strip()
-        if claimed.lower() in FORBIDDEN:
-            problems.append(f"PR {url or '(no url)'} targets {claimed!r}")
+        if not base_is_deliverable(claimed):
+            problems.append(
+                f"PR {url or '(no url)'} targets {claimed!r}, not "
+                f"{INTEGRATION_BRANCH} or a release/* branch"
+            )
 
         live, how = _live_target(url)
         notes.append(f"{url or '(no url)'}: {how}")
-        if live and live.lower() in FORBIDDEN:
+        if live and not base_is_deliverable(live):
             problems.append(f"PR {url} really targets {live!r} ({how})")
         elif live and claimed and live != claimed:
             problems.append(
@@ -88,7 +92,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
         return GateResult(
             gate=GATE_ID, passed=False,
             evidence="; ".join(problems),
-            hint="retarget the PR at the integration branch; main is not a delivery route",
+            hint=f"retarget the PR at {INTEGRATION_BRANCH}; main is not a delivery route",
             detail={"problems": problems, "checks": notes},
         )
     return GateResult(gate=GATE_ID, passed=True,
@@ -102,13 +106,18 @@ def self_test() -> list[Case]:
                 "data": {"url": url, "target_branch": target,
                          "source_branch": "f", "sha": "abc"}}
 
-    # Offline self-test: gh is not asked to resolve these fake urls, so the
-    # verdict comes from the claimed target_branch alone.
+    def make(label: str, events, expect_pass: bool) -> Case:
+        return Case(label, events, expect_pass)
+
+    U = "https://github.com/o/r/pull/1"
     return [
-        Case("target-develop", [pr("https://example.invalid/pr/1", "develop")], True),
-        Case("target-main", [pr("https://example.invalid/pr/1", "main")], False),
-        Case("target-master", [pr("https://example.invalid/pr/1", "master")], False),
-        Case("no-pr", [], True),
+        make("no-pr", [], True),
+        make("target-develop", [pr(U, "develop")], True),
+        make("target-release", [pr(U, "release/2026.10")], True),
+        make("target-main", [pr(U, "main")], False),
+        make("target-master", [pr(U, "master")], False),
+        make("target-blank", [pr(U, "")], False),
+        make("target-anything-else", [pr(U, "my-branch")], False),
     ]
 
 
