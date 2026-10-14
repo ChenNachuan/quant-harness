@@ -1064,17 +1064,50 @@ else
 fi
 rm -f /tmp/quant-gate-selftest.$$
 
-# G11/G12 decide from the harness tree, not from a trace. Run them against
+# G11/G12/G21 decide from the harness tree, not from a trace. Run them against
 # the real prompts: this is the check that the gate index in
-# prompts/_prefix.core.md is actually wired.
-for g in g11_no_orphan_gates g12_gates_wired; do
-  if python3 -I "harness/gate/${g}.py" --workspace harness >/dev/null 2>&1; then
+# prompts/_prefix.core.md is actually wired, and that the prompts stayed small
+# enough to be read.
+for g in g11_no_orphan_gates g12_gates_wired g21_prompt_budget; do
+  if python3 -I -B "harness/gate/${g}.py" --workspace harness >/dev/null 2>&1; then
     ok "$g passes on the real tree"
   else
     bad "$g fails on the real tree"
-    python3 -I "harness/gate/${g}.py" --workspace harness 2>&1 | while read -r l; do note "$l"; done
+    python3 -I -B "harness/gate/${g}.py" --workspace harness 2>&1 | while read -r l; do note "$l"; done
   fi
 done
+
+# A dispatch is the only artefact the orchestration layer produces, and it is
+# where a small model's characteristic failure lives: a mention that never
+# fires. G20 catches the draft that never left.
+DP=$(python3 -I -c '
+import sys
+sys.path.insert(0, "harness")
+from gate import g20_dispatch_mention as g20
+bad = []
+def ev(a, actor, seq, **d):
+    return {"action": a, "actor": actor, "phase": "P0", "seq": seq, "data": d}
+delivered = [ev("handoff_enqueued", "orchestrator", 1,
+                next_agent="dev", reason="ready", comment="c1"),
+             ev("writeback", "orchestrator", 2, field="handoff", value="dev",
+                target="K", issue_id="K")]
+if not g20.check(delivered).passed:
+    bad.append("refused a delivered dispatch")
+if g20.check([delivered[0]]).passed:
+    bad.append("passed a handoff with no writeback")
+if g20.check([ev("handoff_enqueued", "orchestrator", 1,
+                 next_agent="data-scientist", reason="x")]).passed:
+    bad.append("passed a handoff to a non-roster seat")
+if g20.check([ev("handoff_enqueued", "orchestrator", 1,
+                 next_agent="", reason="x")]).passed:
+    bad.append("passed a handoff that named nobody")
+print("ok" if not bad else "; ".join(bad))
+')
+if [ "$DP" = "ok" ]; then
+  ok "G20: a dispatch must be addressed, roster-valid and delivered"
+else
+  bad "dispatch gate: $DP"
+fi
 
 # Bounce routing: a gate that stops a run and names nobody parks it. Every
 # gate must declare a BOUNCE_TARGET inside the closed enum, and finalize's

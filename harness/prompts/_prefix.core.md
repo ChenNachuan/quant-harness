@@ -92,6 +92,8 @@ python3 gate/g16_plan_feasibility.py --workspace .
 python3 gate/g17_ctx_coverage.py --workspace .
 python3 gate/g18_prod_op_approval.py --workspace .
 python3 gate/g19_thirdparty_review.py --workspace .
+python3 gate/g20_dispatch_mention.py --workspace .
+python3 gate/g21_prompt_budget.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```

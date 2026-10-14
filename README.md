@@ -55,12 +55,12 @@ harness/
 │   └── trace_writer.py           # execution_trace.jsonl 的唯一写入口
 ├── gate/
 │   ├── _lib.py                   # GateResult / Case / trace 读取 / CLI 契约
-│   ├── g01_task_type.py … g19_thirdparty_review.py   # 19 个，G01..G19 连续
+│   ├── g01_task_type.py … g21_prompt_budget.py   # 21 个，G01..G21 连续
 │   ├── verdict.py                # 从 trace 推导单轮 verdict
 │   ├── finalize.py               # 整体验收：七道硬门 + AC 主判入口
 │   └── contract.py               # 开工前置 / 收尾契约校验（v3 ⑪，未落地）
 └── rules/
-    └── agent-quantities-principles.md   # G1–G19 规范，可执行优先
+    └── agent-quantities-principles.md   # G1–G21 规范，可执行优先
 
 scripts/
 ├── sync-agents.py                # harness 模板 -> 线上 Multica 记录（只 update 不 create）
@@ -116,13 +116,13 @@ scripts/
 
 **6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。actor 闭集含 `orchestrator` / `plan` / `dev` / `dev-debug` / `test` / `review` / `finalize` / `second-review` / `human`。
 
-**7. 可执行硬门（`gate/gNN_*.py`）** —— 19 个门，`G01..G19` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
+**7. 可执行硬门（`gate/gNN_*.py`）** —— 21 个门，`G01..G21` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
 
 **8. verdict 与 finalize** —— `gate/verdict.py` 从 trace **反推** task_type（不读 agent 声明的字段），查该类型的 `must_have_actions`，缺一条即否决。`gate/finalize.py` 做整体验收，机械、不问 LLM。
 
 **9. 规范（`rules/agent-quantities-principles.md`）** —— 每道门拦什么、怎么实现、对应哪个文件。**文档与 gate 打架时，gate 是对的。**
 
-**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（19 个自检 + id 连续性 + G11/G12 真树）、bounce 路由契约、人工逃生舱、高危生产审批、二审独立性与 severity 映射、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
+**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（21 个自检 + id 连续性 + G11/G12/G21 真树）、bounce 路由契约、人工逃生舱、高危生产审批、二审独立性与 severity 映射、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
 
 **11. 线上队伍** —— Multica 服务端 squad `dev-team`：`orchestrator`（leader）→ `dev` → `test` → `review`，失败进 `dev-debug`。
 
@@ -844,10 +844,18 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 
 **语言分流已落地**（§11.4）：`blocked`/`escalated` 强制中文、其余英文，按 `--action` 强制，不跟 issue 语言走。
 
-### 待落地（按优先级）
+**⑩ ✅ orchestrator 降智**（① 已落地，前置条件满足）
+顺序没反：先确定性化（① `bin/orch-reconcile`），再降智。现在 orchestrator 退化成"跑三个 reconcile 子命令 → 读算好的 next-action → 发一条 mention"。
 
-**⑩ orchestrator 降智（仅在 ① 之后）**
-调度确定性化后，orchestrator 退化成"读算好的 next-action，照着发一条 mention"，此时可换 9B 并加一道 mention 正确性门。**顺序别反：先确定性化，再降智。**
+→ **已落地**：
+
+1. **G20 `dispatch_mention`**——补上 §13.4 点名的那个洞：*"它的输出是'决策'，而我们的门管的是'产物'"*。调度层唯一产出的 artefact 是一次派单，这道门就看它：`next_agent` 必须在 roster 闭集里（自由文本名就是 PAS-1289 那类"同名进错 squad"）、不许派给自己（自 mention 是死循环）、**不许只有草稿没有交付**（裸 `@Name` 发出去当纯文本、谁也唤不醒，链路静默停摆——这是小模型的典型失效形状）、一轮不许多目标（Multica 的 dedup 是 thread 级，多目标就是并行扇出）。
+2. **G21 `prompt_budget`**——`_prefix.*` ≤ 5120 B、`instructions.md` ≤ 4096 B、拼接 ≤ 10240 B。prompt 是 cache prefix，每个 agent 每次请求都在付这笔钱；**它是复利的**。也是"以后换 9B"不变成"以后先重写 prompt"的保证。
+3. **orchestrator prompt 重写成检查清单**（4024 B → 2580 B）：每次醒来跑什么、派单四条、两个不能搞错的事实、输出形状。叙事删掉，留下的是小模型能照着走的步骤。
+
+**能不能真换 9B**：门补上之后，orchestrator 的失效面已经从"没人看"变成"有门拦"。换之前还有两件事：mention matcher 本身要有夹具（Q1 的风险点），以及实跑一轮确认 `bin/orch-reconcile` 的输出对 9B 是可照抄的。
+
+### 待落地（按优先级）
 
 **⑪ 契约语义加富**
 现有 `contract.yaml`（`inputs_required` / `produces_required` / `hand_off_to`）是基础版。可加：`cross_field_constraints`（跨字段硬约束，防"description 说严格实际零校验"）、`any_of` OR 语义、nested schema 子校验、`blocked_reason` 绑定结构化 `human_options`。

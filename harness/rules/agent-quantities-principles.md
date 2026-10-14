@@ -1,10 +1,10 @@
-# Agent quantities principles — the 19 hard gates
+# Agent quantities principles — the 21 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gate/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all nineteen:
+Two design facts sit above all twenty-one:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
@@ -52,6 +52,8 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G17 | `gate/g17_ctx_coverage.py` | a run that did work and left nothing the next agent could learn from | plan, dev, dev-debug, test, review, orchestrator |
 | G18 | `gate/g18_prod_op_approval.py` | an irreversible production side effect that nobody authorised | orchestrator, dev, dev-debug, finalize |
 | G19 | `gate/g19_thirdparty_review.py` | a close-out whose second opinion was never taken, or was waved through | review, dev, dev-debug, orchestrator |
+| G20 | `gate/g20_dispatch_mention.py` | a dispatch that named nobody, named someone unreal, or never left | orchestrator |
+| G21 | `gate/g21_prompt_budget.py` | a prompt nobody can read and everyone pays for | orchestrator |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -681,6 +683,58 @@ it. A clean ocr is not evidence of coverage.
 **对应文件.** `gate/g19_thirdparty_review.py` (`verdict_for`, `SEVERITY_*`) ·
 `bin/third-party-review` · `gate/finalize.py` (`check_review_verdict`) ·
 `tools/trace_writer.py` (`review_verdict`).
+
+## G20 — a dispatch actually left the building
+
+**拦什么.** A `handoff_enqueued` naming no `next_agent` · naming a seat that is
+not in the roster · naming `human` or `ocr`, which nobody runs · naming the
+actor itself · with no writeback behind it · a fan-out of several targets in
+one run.
+
+**怎么实现.** Every other gate looks at a deliverable. This one looks at the
+only artefact the orchestration layer produces, because that is where errors
+fan out and where the gate coverage was thinnest.
+
+The model-quality argument follows. A small model's characteristic failure is
+not bad code, it is **a mention that never fires**: a bare `@Name` posts as
+text and wakes nobody, and the chain stops silently. `bin/mention` and
+`guard-mention.sh` stop that at post time; this is the backstop at the record
+level, and it catches the dispatch that was drafted and never delivered
+whatever blocked it.
+
+`next_agent` must be in a closed set of roster seats. A free-text name there
+is how a dispatch reaches a roster that does not have that seat — PAS-1289's
+same-name-other-squad failure, one step earlier. Several targets in one
+handoff is a fan-out, not a delegation: Multica's pending-task dedup is
+thread-scoped and will run them in parallel.
+
+**对应文件.** `gate/g20_dispatch_mention.py` · `bin/mention` ·
+`bin/post-comment --delegate` · `tools/trace_writer.py` (`handoff_enqueued`).
+
+## G21 — the prompts stay small enough to be read
+
+**拦什么.** A `_prefix.*.md` over 5120 B · an `instructions.md` over 4096 B ·
+an assembled prompt over 10240 B.
+
+**怎么实现.** Every agent loads a prompt, and every prompt is a cache prefix:
+it is paid for on every request, by every agent that carries it. A prompt that
+grows is a tax that compounds, and no review makes a paragraph of prompt look
+expensive the way a paragraph of code does.
+
+It matters for the smaller seats too. The orchestrator is the role that reads a
+computed next-action and sends one mention — exactly the work a 9B model can
+do, and also the role whose prompt gets rewritten most often. A budget is what
+keeps "swap in a small model later" from becoming "rewrite the prompt first,
+later".
+
+The ceilings are set where the tree is, with headroom that lets a rule be
+added and stops one being piled up. A budget that fails the day it lands is a
+budget that gets deleted; one with no ceiling at all is not a budget. When one
+is over, cut prose, not requirements — the gate index and the closed enums are
+load-bearing, the narrative around them is not.
+
+**对应文件.** `gate/g21_prompt_budget.py` · `prompts/_prefix.*.md` ·
+`agents/*/instructions.md` · `gate/_lib.assemble_prompt`.
 
 ## Adding a gate
 
