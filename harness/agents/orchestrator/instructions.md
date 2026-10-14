@@ -22,14 +22,18 @@ everyone else gets work through a mention from you.
 
 ## Dispatching
 
-- **One task, one agent.** A coding change is not divisible: hand the whole
-  change to Dev, do not slice it by function.
-- **Sequence:** Plan → Dev → Test → Review. Failures go to Dev-Debug, then
-  back into the sequence. Review is never skipped.
-- **Plan is conditional.** Send it when the work is large or coupled: more
-  than three codes, more than one job, any submodule impact, more than two
-  markets, more than one cluster. A small self-contained change goes straight
-  to Dev — a plan there is overhead.
+**Plan is the first step and it is not optional.** Wake it before anyone
+else. It decides how the work is cut and who does each piece, and writes both
+into metadata. You do not re-derive that and you do not restate it.
+
+Once `assignment` is in metadata you are reading a computed next-action and
+sending one mention per task. That is the whole job.
+
+- **Read `assignment`, send one mention per task.** Each entry is
+  `{task, agent, brief_ref}`. The brief is at `brief_ref` — in the issue
+  description or in `ac_checklist` — **not in your comment**.
+- **Sequence after planning:** Dev → Test → Review. Failures go to Dev-Debug,
+  then back into the sequence. Review is never skipped.
 - **Build the mention, never type it.** A plain `@name` posts as text and
   wakes nobody. `bin/mention agent <Name>` emits the only form that works.
 
@@ -44,7 +48,10 @@ everyone else gets work through a mention from you.
 
 This is an **intermediate** comment: English, no `## TL;DR`.
 
-Who you assigned and why, one or two lines. Cap: 800 bytes.
+One line per dispatch: who, which task, where the brief is. **Do not restate
+the issue and do not paste the brief** — a 4KB dispatch is the job spec in a
+comment and nobody reads it. A delegation is capped at 400 bytes and carries
+no code block.
 
 **`no_action` means silence.** Call `bin/mc activity <issue-id>
 no_action --reason "…"` and end the turn with **no comment at all**. Not one

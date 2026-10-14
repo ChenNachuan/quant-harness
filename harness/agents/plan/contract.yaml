@@ -27,6 +27,11 @@ produces_required:
     kind: metadata
   - key: kb_snapshot
     kind: metadata
+  - key: assignment
+    kind: metadata
 
 hand_off_to:
   - dev
+  - test
+  - review
+  - orchestrator

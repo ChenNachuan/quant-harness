@@ -1256,6 +1256,37 @@ if g20.check([ev("handoff_enqueued", "orchestrator", 1,
     bad.append("passed a handoff that named nobody")
 print("ok" if not bad else "; ".join(bad))
 ')
+# An allocation that is never dispatched is the chain stopping at plan, and
+# nothing about it looks wrong: the metadata is complete and the issue is
+# still in progress.
+AG=$(python3 -I -c '
+import json, sys
+sys.path.insert(0, "harness")
+from gate import g23_assignment_dispatched as g23
+def ev(a, actor, seq, **d):
+    return {"action": a, "actor": actor, "phase": "P0", "seq": seq, "data": d}
+ok = {"task": "S3-T3", "agent": "dev", "brief_ref": "ac#2"}
+alloc = ev("writeback", "plan", 1, field="assignment",
+           value=json.dumps([ok]), target="K", issue_id="K")
+hand = ev("handoff_enqueued", "orchestrator", 2,
+          next_agent="dev", reason="r", comment="c1")
+bad = []
+if not g23.check([alloc, hand]).passed:
+    bad.append("refused an allocated-and-dispatched task")
+if g23.check([alloc]).passed:
+    bad.append("passed an allocation that was never dispatched")
+if g23.check([ev("writeback", "plan", 1, field="assignment",
+                 value=json.dumps([{"task": "x", "agent": "dev"}]),
+                 target="K", issue_id="K"), hand]).passed:
+    bad.append("passed a task with no brief_ref")
+print("ok" if not bad else "; ".join(bad))
+')
+if [ "$AG" = "ok" ]; then
+  ok "G23: an allocation must be dispatched, and must carry a brief_ref"
+else
+  bad "assignment gate: $AG"
+fi
+
 if [ "$DP" = "ok" ]; then
   ok "G20: a dispatch must be addressed, roster-valid and delivered"
 else
