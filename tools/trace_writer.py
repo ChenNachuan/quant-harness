@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""The only write path for execution_trace.jsonl.
+
+Every gate in gates/ decides from this file rather than from what an
+agent says about its own work. That only holds if the write side is strict, so
+four rules are enforced here and nowhere else:
+
+  1. The trace is append-only. A mistake is a new fact (`retry_attempt`), never
+     an edited one. Nothing in this module rewrites a line.
+  2. `action` is a closed enum. An action the schema does not know is refused
+     with exit 2 — the agent cannot invent a fact type.
+  3. `data` is validated against ACTION_SCHEMA. An event missing its evidence
+     fields is refused with exit 2 — no verdict without evidence.
+  4. `seq` and `ts` are assigned here. A caller-supplied `--seq` is ignored, so
+     the ordering of events is a property of the file, not of the agent.
+
+The path is pinned to <workspace>/task/execution_trace.jsonl. There is no
+--path flag: a trace that could be written elsewhere is not a trace.
+
+Usage:
+  trace_writer.py emit --workspace . --phase P2 --actor dev \\
+      --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}'
+  trace_writer.py test-run --workspace . --phase P3 --actor dev \\
+      --cmd "pytest tests/ -q" --exit-code 0 --log-path task/pytest.log \\
+      --test-count 41 --failed-count 0
+  trace_writer.py read  --workspace . [--json]
+  trace_writer.py check --workspace . [--json]
+  trace_writer.py actions
+
+exit 0 ok · exit 1 check found problems · exit 2 refused or bad input
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+# ── closed enums ─────────────────────────────────────────────────────────────
+# Adding an action means adding it here AND to ACTION_SCHEMA. A gate that
+# references an action the writer will not emit is an orphan (G11).
+
+ALLOWED_PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "M-1", "K1")
+
+ALLOWED_ACTORS = ("orchestrator", "plan", "dev", "dev-debug", "test", "review",
+                  "finalize", "ocr", "human")
+
+# action -> required data keys. This table is the evidence contract: an action
+# that cannot carry its proof is not worth recording.
+ACTION_SCHEMA = {
+    # task / context
+    "task_started": ["issue_key", "agent", "role"],
+    "context_read": ["issue_key"],
+    # plan
+    "plan_drafted": ["path", "sections", "ac_count"],
+    "plan_finalized": ["delivery_mode", "recommended_mode", "total_estimate_min", "iteration_count"],
+    "plan_reviewed": ["verdict", "reviewer", "findings_count"],
+    # code / test
+    "code_changed": ["files", "diff_stat"],
+    "code_compiled": ["status", "tool", "exit_code"],
+    "test_run": ["cmd", "exit_code", "log_path", "test_count", "failed_count"],
+    # delivery
+    "pr_created": ["url", "target_branch", "source_branch", "sha"],
+    "pr_merged": ["url", "merge_commit_sha"],
+    # The ref a PR came from is removed once the PR is in. Deleting is an
+    # action with evidence, like merging: without this event a repo fills with
+    # the husks of delivered work and nobody can tell a live branch from a
+    # corpse. G27 is what refuses the gap.
+    "branch_deleted": ["branch", "url"],
+    "handoff_enqueued": ["next_agent", "reason"],
+    "writeback": ["field", "value", "target", "issue_id"],
+    # review
+    "review_verdict": ["verdict", "findings_count", "must_fix_count"],
+    # exception / progress
+    "phase_completed": ["phase", "duration_sec"],
+    "escalate_request": ["reason_code", "evidence_path"],
+    "retry_attempt": ["operation", "attempt", "max", "error_signature"],
+    "iteration_completed": ["round", "verdict"],
+    "blocked_set": ["reason_code", "evidence"],
+    "blocked_cleared": ["reason_code"],
+    # human escape hatch. A bypass without an expiry is a permanent hole, so
+    # `expires_at` is required: a person has to say when it stops being true.
+    "gate_bypass_set": ["gate", "reason", "by", "evidence", "expires_at"],
+    "gate_bypass_cleared": ["gate", "by"],
+    # high-risk production operations. An approval is a precondition, not an
+    # override: it has to exist *before* the operation runs, so the two events
+    # are separate and G18 checks their order.
+    "prod_op_approved": ["operation", "by", "reason", "ticket", "expires_at"],
+    "prod_op_executed": ["operation", "target", "exit_code"],
+    # close-out
+    "hard_gates_run": ["all_passed", "verification_level"],
+}
+
+ALLOWED_ACTIONS = tuple(sorted(ACTION_SCHEMA))
+
+# Trace events carry exactly these six fields. Anything more is a schema drift.
+EVENT_FIELDS = ("ts", "seq", "phase", "actor", "action", "data")
+
+MAX_DATA_BYTES = 16 * 1024
+
+_ACTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$")
+
+
+class TraceError(Exception):
+    """A refusal. Always exit 2 — a gate must not silently accept bad input."""
+
+
+# ── path ─────────────────────────────────────────────────────────────────────
+
+
+def trace_path(workspace: str | Path) -> Path:
+    """Pinned layout. There is no override on purpose."""
+    ws = Path(workspace).expanduser().resolve()
+    if not ws.is_dir():
+        raise TraceError(f"workspace is not a directory: {ws}")
+    return ws / "task" / "execution_trace.jsonl"
+
+
+# ── read ─────────────────────────────────────────────────────────────────────
+
+
+def read_trace(path: Path) -> list[dict]:
+    """Read events in seq order.
+
+    A corrupt line is skipped rather than fatal: the writer cannot guarantee
+    the disk never lies, and one bad line must not blind every gate. Callers
+    that care about integrity run `check`, which reports the damage.
+    """
+    if not path.is_file():
+        return []
+    events: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(ev, dict):
+            events.append(ev)
+    events.sort(key=lambda e: e.get("seq", 0) if isinstance(e.get("seq"), int) else 0)
+    return events
+
+
+def filter_events(events: list[dict], action: str | None = None, phase: str | None = None,
+                  actor: str | None = None) -> list[dict]:
+    out = events
+    if action is not None:
+        out = [e for e in out if e.get("action") == action]
+    if phase is not None:
+        out = [e for e in out if e.get("phase") == phase]
+    if actor is not None:
+        out = [e for e in out if e.get("actor") == actor]
+    return out
+
+
+# ── validate ─────────────────────────────────────────────────────────────────
+
+
+def _validate_event(phase: str, actor: str, action: str, data: dict) -> None:
+    if phase not in ALLOWED_PHASES:
+        raise TraceError(
+            f"phase {phase!r} is not in the closed set {list(ALLOWED_PHASES)}"
+        )
+    if actor not in ALLOWED_ACTORS:
+        raise TraceError(
+            f"actor {actor!r} is not in the closed set {list(ALLOWED_ACTORS)}"
+        )
+    if action not in ACTION_SCHEMA:
+        raise TraceError(
+            f"action {action!r} is not in the closed set.\n"
+            f"An action must be declared in ACTION_SCHEMA with its required "
+            f"data keys before anything can emit it.\n"
+            f"Known actions: {', '.join(ALLOWED_ACTIONS)}"
+        )
+    if not isinstance(data, dict):
+        raise TraceError("data must be a JSON object")
+    missing = [k for k in ACTION_SCHEMA[action] if k not in data or data[k] in (None, "")]
+    if missing:
+        raise TraceError(
+            f"action {action!r} is missing required evidence fields {missing}\n"
+            f"  required: {ACTION_SCHEMA[action]}"
+        )
+    if len(json.dumps(data, ensure_ascii=False)) > MAX_DATA_BYTES:
+        raise TraceError(f"data exceeds {MAX_DATA_BYTES} bytes; write evidence to a file and pass the path")
+
+
+def _next_seq(path: Path) -> int:
+    """Scan the whole file for max(seq) + 1.
+
+    Computed fresh on every write so a hand-appended line cannot fix an order.
+    The agent has no say in it — a supplied --seq is discarded by the CLI.
+    """
+    if not path.is_file():
+        return 1
+    max_seq = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        s = ev.get("seq") if isinstance(ev, dict) else None
+        if isinstance(s, int) and s > max_seq:
+            max_seq = s
+    return max_seq + 1
+
+
+def _now_iso() -> str:
+    # Local offset, second precision. Monotonicity of `seq` is what orders
+    # events; ts is for humans and tolerates clock drift (see check()).
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()) or time.strftime(
+        "%Y-%m-%dT%H:%M:%S%z"
+    )
+
+
+# ── write ────────────────────────────────────────────────────────────────────
+
+
+def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
+               data: dict) -> dict:
+    path = trace_path(workspace)
+    _validate_event(phase, actor, action, data)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    seq = _next_seq(path)
+    event = {
+        "ts": _now_iso(),
+        "seq": seq,
+        "phase": phase,
+        "actor": actor,
+        "action": action,
+        "data": data,
+    }
+    line = json.dumps(event, ensure_ascii=False, sort_keys=True)
+
+    # 'a' only. There is deliberately no code path that truncates or rewrites.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, (line + "\n").encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return event
+
+
+# ── check ────────────────────────────────────────────────────────────────────
+
+
+def check_trace(path: Path) -> list[dict]:
+    """Integrity problems. Empty list means the file is sound."""
+    problems: list[dict] = []
+    if not path.is_file():
+        return [{"kind": "missing", "detail": f"no trace at {path}"}]
+
+    seen: dict[int, int] = {}
+    last_ts: str | None = None
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            ev = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            problems.append({"kind": "corrupt_line", "line": lineno, "detail": str(exc)})
+            continue
+        if not isinstance(ev, dict):
+            problems.append({"kind": "not_object", "line": lineno})
+            continue
+
+        extra = [k for k in ev if k not in EVENT_FIELDS]
+        if extra:
+            problems.append({"kind": "unknown_fields", "line": lineno, "detail": extra})
+        absent = [k for k in EVENT_FIELDS if k not in ev]
+        if absent:
+            problems.append({"kind": "missing_fields", "line": lineno, "detail": absent})
+
+        seq = ev.get("seq")
+        if not isinstance(seq, int):
+            problems.append({"kind": "bad_seq", "line": lineno, "detail": repr(seq)})
+        elif seq in seen:
+            problems.append({
+                "kind": "duplicate_seq",
+                "line": lineno,
+                "detail": f"seq {seq} first appeared on line {seen[seq]}",
+            })
+        else:
+            seen[seq] = lineno
+
+        try:
+            _validate_event(ev.get("phase"), ev.get("actor"), ev.get("action"),
+                            ev.get("data") or {})
+        except TraceError as exc:
+            problems.append({"kind": "schema", "line": lineno, "detail": str(exc)})
+
+        ts = ev.get("ts")
+        if isinstance(ts, str) and last_ts is not None and ts < last_ts:
+            # Not fatal: clocks drift across machines. Reported so a reader can
+            # spot an inserted line, which `seq` would not reveal on its own.
+            problems.append({
+                "kind": "ts_regression",
+                "line": lineno,
+                "detail": f"{ts} is earlier than the previous {last_ts}",
+            })
+        if isinstance(ts, str):
+            last_ts = ts
+
+    if seen:
+        expect = list(range(1, max(seen) + 1))
+        got = sorted(seen)
+        if got != expect:
+            problems.append({
+                "kind": "seq_gap",
+                "detail": f"seqs present {got[:20]}… are not 1..{max(seen)}",
+            })
+    return problems
+
+
+# ── CLI ─────────────────────────────────────────────────────────────────────_
+
+
+def _parse_data(raw: str | None, data_file: str | None) -> dict:
+    if data_file:
+        raw = Path(data_file).read_text(encoding="utf-8")
+    if not raw:
+        raise TraceError("--data or --data-file is required")
+    try:
+        d = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise TraceError(f"--data is not valid JSON: {exc}") from exc
+    if not isinstance(d, dict):
+        raise TraceError("--data must be a JSON object")
+    return d
+
+
+def cmd_emit(a: argparse.Namespace) -> int:
+    data = _parse_data(a.data, a.data_file)
+    ev = emit_event(a.workspace, a.phase, a.actor, a.action, data)
+    print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_test_run(a: argparse.Namespace) -> int:
+    data = {
+        "cmd": a.cmd,
+        "exit_code": a.exit_code,
+        "log_path": a.log_path,
+        "test_count": a.test_count,
+        "failed_count": a.failed_count,
+    }
+    ev = emit_event(a.workspace, a.phase, a.actor, "test_run", data)
+    print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_writeback(a: argparse.Namespace) -> int:
+    data = {"field": a.field, "value": a.value, "target": a.target, "issue_id": a.issue_id}
+    ev = emit_event(a.workspace, a.phase, a.actor, "writeback", data)
+    print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+def cmd_read(a: argparse.Namespace) -> int:
+    events = read_trace(trace_path(a.workspace))
+    if a.json:
+        print(json.dumps(events, ensure_ascii=False, indent=2))
+    else:
+        for ev in events:
+            print(f"{ev.get('seq')}\t{ev.get('phase')}\t{ev.get('actor')}\t{ev.get('action')}")
+    return 0
+
+
+def cmd_check(a: argparse.Namespace) -> int:
+    problems = check_trace(trace_path(a.workspace))
+    if a.json:
+        print(json.dumps({"ok": not problems, "problems": problems}, ensure_ascii=False, indent=2))
+    elif problems:
+        for p in problems:
+            print(f"FAIL {p.get('kind')} line={p.get('line', '-')} {p.get('detail', '')}")
+    else:
+        print("ok   trace is sound")
+    return 1 if problems else 0
+
+
+def cmd_actions(_a: argparse.Namespace) -> int:
+    for act in ALLOWED_ACTIONS:
+        print(f"{act}\t{','.join(ACTION_SCHEMA[act])}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="trace_writer", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def ws(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--workspace", required=True,
+                        help="task working directory; the trace is pinned to <workspace>/task/")
+
+    e = sub.add_parser("emit", help="append one event")
+    ws(e)
+    e.add_argument("--phase", required=True, help="|".join(ALLOWED_PHASES))
+    e.add_argument("--actor", required=True, help="|".join(ALLOWED_ACTORS))
+    e.add_argument("--action", required=True, help="closed enum, see `actions`")
+    e.add_argument("--data", help="JSON object")
+    e.add_argument("--data-file", help="read --data from a file")
+    e.add_argument("--seq", help="ignored: seq is assigned by this writer")
+    e.set_defaults(func=cmd_emit)
+
+    t = sub.add_parser("test-run", help="emit test_run with its evidence")
+    ws(t)
+    t.add_argument("--phase", default="P3")
+    t.add_argument("--actor", required=True)
+    t.add_argument("--cmd", required=True)
+    t.add_argument("--exit-code", type=int, required=True, dest="exit_code")
+    t.add_argument("--log-path", required=True, dest="log_path")
+    t.add_argument("--test-count", type=int, required=True, dest="test_count")
+    t.add_argument("--failed-count", type=int, required=True, dest="failed_count")
+    t.set_defaults(func=cmd_test_run)
+
+    w = sub.add_parser("writeback", help="emit writeback for an issue metadata write")
+    ws(w)
+    w.add_argument("--phase", default="P7")
+    w.add_argument("--actor", required=True)
+    w.add_argument("--field", required=True)
+    w.add_argument("--value", required=True)
+    w.add_argument("--target", default="multica")
+    w.add_argument("--issue-id", required=True, dest="issue_id")
+    w.set_defaults(func=cmd_writeback)
+
+    r = sub.add_parser("read", help="print the trace in seq order")
+    ws(r)
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(func=cmd_read)
+
+    c = sub.add_parser("check", help="report integrity problems")
+    ws(c)
+    c.add_argument("--json", action="store_true")
+    c.set_defaults(func=cmd_check)
+
+    sub.add_parser("actions", help="print the closed action enum").set_defaults(func=cmd_actions)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except TraceError as exc:
+        print(f"trace_writer: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"trace_writer: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

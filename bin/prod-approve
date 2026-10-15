@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# Recorded human approval for an irreversible production operation.
+#
+# G10 keeps a pull request off `main`. It says nothing about backfilling
+# historical data, a DDL against production, merging to a release branch,
+# triggering a recalculation, touching live-trading config, or writing a
+# production store. Those have consequences a review cannot take back, so
+# they need a person to say yes first.
+#
+# Approval is a precondition, not an override. That is why `grant` and `check`
+# are separate from `gate-bypass`: an override lets a *failure* through, an
+# approval lets an *action* through, and the two must never be confused.
+#
+# Usage:
+#   prod-approve grant <issue-key> --operation <op> --by <name>
+#                    --reason "..." --ticket <ref> --expires-at YYYY-MM-DD
+#                    [--workspace <dir>] [--no-metadata]
+#
+#   prod-approve check <operation> [--workspace <dir>] [--before-seq N]
+#                    Exit 0 if a live human approval is in force · 1 if not.
+#                    Call this before the operation. An approval written after
+#                    the fact is not permission — G18 checks the order.
+#
+#   prod-approve ops
+#                    Print the closed set of operations.
+#
+# Operations: backfill · prod_ddl · prod_merge · recalc · live_config ·
+#             prod_data_write
+#
+# Exit 0 granted / approved · 1 not approved · 2 usage / tooling error
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+if [ -f "$HERE/../quant-context.env" ]; then
+  # shellcheck disable=SC1091
+  . "$HERE/../quant-context.env"
+fi
+
+die() { echo "prod-approve: $*" >&2; exit 2; }
+refuse() { echo "prod-approve: $*" >&2; exit 1; }
+
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+
+PROD_OPS="backfill prod_ddl prod_merge recalc live_config prod_data_write"
+
+op_ok() {
+  local o
+  for o in $PROD_OPS; do
+    [ "$o" = "$1" ] && return 0
+  done
+  return 1
+}
+
+find_multica() {
+  local m="${MULTICA_BIN:-}"
+  if [ -z "$m" ]; then
+    m="$(command -v multica || true)"
+  fi
+  [ -n "$m" ] || die "multica CLI not found (set MULTICA_BIN), or pass --no-metadata"
+  printf '%s\n' "$m"
+}
+
+MODE="${1:-}"
+[ -n "$MODE" ] || usage
+shift || true
+
+if [ "$MODE" = "ops" ]; then
+  printf '%s\n' $PROD_OPS
+  exit 0
+fi
+case "$MODE" in grant|check) ;; *) usage ;; esac
+
+ISSUE=""
+OPERATION=""
+BY="${QUANT_AGENT:-${MULTICA_AGENT_NAME:-}}"
+REASON=""
+TICKET=""
+EXPIRES=""
+WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
+METADATA=1
+BEFORE_SEQ=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --operation)   OPERATION="${2:-}"; shift 2 ;;
+    --by)          BY="${2:-}"; shift 2 ;;
+    --reason)      REASON="${2:-}"; shift 2 ;;
+    --ticket)      TICKET="${2:-}"; shift 2 ;;
+    --expires-at)  EXPIRES="${2:-}"; shift 2 ;;
+    --workspace)   WORKSPACE="${2:-}"; shift 2 ;;
+    --before-seq)  BEFORE_SEQ="${2:-}"; shift 2 ;;
+    --no-metadata) METADATA=0; shift ;;
+    -h|--help)     usage ;;
+    -*)            die "unknown flag: $1" ;;
+    *)
+      # `check <op>` takes the operation bare; `grant <issue>` takes the issue.
+      if [ "$MODE" = "check" ] && [ -z "$OPERATION" ]; then
+        OPERATION="$1"
+      else
+        [ -z "$ISSUE" ] || die "unexpected argument: $1"
+        ISSUE="$1"
+      fi
+      shift ;;
+  esac
+done
+
+if [ "$MODE" = "check" ] && [ -z "$OPERATION" ] && [ -n "$ISSUE" ]; then
+  OPERATION="$ISSUE"
+  ISSUE=""
+fi
+
+[ -n "$OPERATION" ] || die "need --operation (or an operation name for 'check')"
+op_ok "$OPERATION" \
+  || die "unknown operation: $OPERATION (closed set: $PROD_OPS)"
+
+TW="${QUANT_TOOLS:-$HERE/../tools}/trace_writer.py"
+[ -f "$TW" ] || die "trace_writer.py not found at $TW"
+
+if [ "$MODE" = "check" ]; then
+  # Refuse rather than guess. An operation with no approval is the case that
+  # must stop; a missing trace is not a pass. The reader is G18's own
+  # `approval_for`, so "approved" cannot mean one thing here and another in
+  # the gate that audits it.
+  ROOT="$(cd "$(dirname "$TW")/.." && pwd)"
+  python3 -I - "$OPERATION" "$WORKSPACE" "$BEFORE_SEQ" "$ROOT" <<'PY'
+import importlib.util, json, sys
+from pathlib import Path
+
+op, ws, before, root = sys.argv[1], Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
+
+trace = ws / "task" / "execution_trace.jsonl"
+events = []
+if trace.is_file():
+    for line in trace.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+
+spec = importlib.util.spec_from_file_location("g18", root / "gates" / "g18_prod_op_approval.py")
+g18 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g18)
+
+a = g18.approval_for(events, op, before_seq=int(before) if before else None)
+if a is None:
+    print(f"prod-approve: no live human approval for {op!r}", file=sys.stderr)
+    print("              grant one with:", file=sys.stderr)
+    print(f"                bin/prod-approve grant <issue> --operation {op} \\",
+          file=sys.stderr)
+    print('                  --by <you> --reason "…" --ticket <ref> --expires-at YYYY-MM-DD',
+          file=sys.stderr)
+    sys.exit(1)
+print(f"prod-approve: {op} approved by {a.get('by')} — {a.get('reason')} ({a.get('ticket')})")
+print(f"              expires {a.get('expires_at')}")
+PY
+  exit $?
+fi
+
+# grant
+[ -n "$ISSUE" ]  || die "grant needs an issue key"
+[ -n "$BY" ]     || die "need --by (who is authorising this)"
+[ -n "$REASON" ] || die "need --reason"
+[ -n "$TICKET" ] || die "need --ticket (a change record or an issue ref)"
+[ -n "$EXPIRES" ] || die "need --expires-at YYYY-MM-DD — an approval has to end"
+printf '%s' "$EXPIRES" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+  || die "--expires-at must be YYYY-MM-DD, got: $EXPIRES"
+[ "$EXPIRES" \> "$(date -u +%Y-%m-%d)" ] \
+  || refuse "--expires-at $EXPIRES is not in the future; refusing an approval that is already stale"
+
+DATA="$(python3 -I -c '
+import json, sys
+print(json.dumps({
+    "operation": sys.argv[1], "by": sys.argv[2], "reason": sys.argv[3],
+    "ticket": sys.argv[4], "expires_at": sys.argv[5],
+}, ensure_ascii=False))
+' "$OPERATION" "$BY" "$REASON" "$TICKET" "$EXPIRES")"
+
+if ! python3 -I "$TW" emit --workspace "$WORKSPACE" --phase M-1 \
+     --actor human --action prod_op_approved --data "$DATA" >/dev/null; then
+  die "could not record the prod_op_approved trace event"
+fi
+
+if [ "$METADATA" -eq 1 ]; then
+  MC="$(find_multica)"
+  # `archery_approvals` is the key the issue record already uses for this
+  # class of sign-off, so keep one name rather than inventing a second.
+  MARK="$(python3 -I -c '
+import json, sys
+print(json.dumps({
+    "operation": sys.argv[1], "by": sys.argv[2], "reason": sys.argv[3],
+    "ticket": sys.argv[4], "expires_at": sys.argv[5],
+}, ensure_ascii=False))
+' "$OPERATION" "$BY" "$REASON" "$TICKET" "$EXPIRES")"
+  if ! "$MC" issue metadata set "$ISSUE" --key archery_approvals --value "$MARK" >/dev/null 2>&1; then
+    echo "prod-approve: recorded in the trace, but metadata write failed" >&2
+    echo "              run: $MC issue metadata set $ISSUE --key archery_approvals --value '<json>'" >&2
+    exit 1
+  fi
+fi
+
+echo "prod-approve: $OPERATION approved by $BY"
+echo "              reason:  $REASON"
+echo "              ticket:  $TICKET"
+echo "              expires: $EXPIRES"
+echo "              approval must precede the operation — G18 checks the order"
+exit 0

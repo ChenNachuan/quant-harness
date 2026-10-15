@@ -222,21 +222,21 @@ for f in \
   "$WS/prompts/_prefix.core.md" "$WS/prompts/_prefix.worker.md" \
   "$WS/prompts/_prefix.dev.md" \
   "$WS/tools/trace_writer.py" \
-  "$WS/gate/verdict.py" "$WS/gate/finalize.py" "$WS/gate/_lib.py" \
+  "$WS/gates/verdict.py" "$WS/gates/finalize.py" "$WS/gates/_lib.py" \
   "$WS/rules/agent-quantities-principles.md"
 do
   [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
 done
 
-NGATES="$(find "$WS/gate" -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
-NSRC="$(find harness/gate -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
+NGATES="$(find "$WS/gates" -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
+NSRC="$(find gates -maxdepth 1 -name 'g[0-9][0-9]_*.py' 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$NGATES" -eq "$NSRC" ] && [ "$NGATES" -ge 15 ]; then
   ok "assembled all $NGATES gate modules"
 else
   bad "assembled $NGATES gate modules, expected $NSRC (and at least 15)"
 fi
 
-if find "$WS/tools" "$WS/gate" -type d -name __pycache__ 2>/dev/null | grep -q .; then
+if find "$WS/tools" "$WS/gates" -type d -name __pycache__ 2>/dev/null | grep -q .; then
   bad "assembly shipped __pycache__ into the workspaces root"
 else
   ok "assembly ships no __pycache__"
@@ -255,14 +255,14 @@ done
 # idempotency snapshot below, and the test would be measuring its own litter.
 # `-B`, not PYTHONDONTWRITEBYTECODE — `-I` implies `-E`, which ignores PYTHON*
 # environment variables and would silently drop that one.
-if python3 -I -B "$WS/gate/verdict.py" --help >/dev/null 2>&1 \
-   && python3 -I -B "$WS/gate/g01_task_type.py" --self-test >/dev/null 2>&1; then
+if python3 -I -B "$WS/gates/verdict.py" --help >/dev/null 2>&1 \
+   && python3 -I -B "$WS/gates/g01_task_type.py" --self-test >/dev/null 2>&1; then
   ok "assembled gates are executable in place"
 else
   bad "assembled gates do not run from the workspaces root"
 fi
 
-if find "$WS/tools" "$WS/gate" -type d -name __pycache__ 2>/dev/null | grep -q .; then
+if find "$WS/tools" "$WS/gates" -type d -name __pycache__ 2>/dev/null | grep -q .; then
   bad "running the assembled gates left __pycache__ in the workspaces root"
 else
   ok "assembled gates leave no __pycache__ behind"
@@ -312,16 +312,16 @@ fi
 # The issue-context tools are what every agent run is gated on, so their
 # shape is part of the contract CI enforces, not a nice-to-have.
 echo "tooling contract"
-if python3 -c "import json; json.load(open('harness/schemas/issue-context.schema.json'))" 2>/dev/null; then
+if python3 -c "import json; json.load(open('schemas/issue-context.schema.json'))" 2>/dev/null; then
   ok "issue-context.schema.json parses"
 else
   bad "issue-context.schema.json is not valid JSON"
 fi
 
-for f in harness/bin/ctx harness/bin/mention harness/bin/post-comment \
-         harness/bin/orch-reconcile harness/bin/gate-bypass harness/bin/prod-approve \
-         harness/bin/third-party-review harness/bin/mc \
-         harness/hooks/guard-mention.sh harness/hooks/require-context.sh; do
+for f in bin/ctx bin/mention bin/post-comment \
+         bin/orch-reconcile bin/gate-bypass bin/prod-approve \
+         bin/third-party-review bin/mc \
+         hooks/guard-mention.sh hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
     if git ls-files -s -- "$f" 2>/dev/null | grep -q '^100755'; then
       ok "$f tracked as executable"
@@ -362,8 +362,8 @@ else
   note "no system python3 on a stripped PATH; skipped the interpreter check"
 fi
 
-if python3 -I -m py_compile harness/bin/ctx.py harness/bin/mention.py \
-     harness/bin/orch_reconcile.py 2>/dev/null; then
+if python3 -I -m py_compile bin/ctx.py bin/mention.py \
+     bin/orch_reconcile.py 2>/dev/null; then
   ok "ctx.py / mention.py / orch_reconcile.py compile"
 else
   bad "ctx.py, mention.py or orch_reconcile.py does not compile"
@@ -395,7 +395,7 @@ fi
 # both outcomes — a gate that denies everything is as broken as one that
 # denies nothing.
 echo "mention gate"
-GATE=harness/hooks/guard-mention.sh
+GATE=hooks/guard-mention.sh
 T="$(mktemp -d)"
 trap 'rm -rf "$WS" "$T"' EXIT
 
@@ -478,7 +478,7 @@ wait "$GATE_PID" 2>/dev/null || true
 (
   printf '{"hook_event_name":"Stop"}'
   sleep 20
-) | bash harness/hooks/require-context.sh >/dev/null 2>&1 &
+) | bash hooks/require-context.sh >/dev/null 2>&1 &
 STOP_PID=$!
 sleep 4
 if kill -0 "$STOP_PID" 2>/dev/null; then
@@ -490,7 +490,7 @@ fi
 wait "$STOP_PID" 2>/dev/null || true
 
 # Stop gate: no Multica task-context marker means not a Multica issue run.
-STOP_OUT="$(printf '{"tool_name":"Stop"}' | bash harness/hooks/require-context.sh 2>/dev/null; echo "exit=$?")"
+STOP_OUT="$(printf '{"tool_name":"Stop"}' | bash hooks/require-context.sh 2>/dev/null; echo "exit=$?")"
 case "$STOP_OUT" in
   *exit=0) ok "Stop gate allows a run with no task-context marker" ;;
   *)       bad "Stop gate blocked a non-Multica run: $STOP_OUT" ;;
@@ -503,7 +503,7 @@ echo "context memory"
 CTXD="$T/ctx"
 mkdir -p "$CTXD"
 export QUANT_CONTEXT_DIR="$CTXD"
-CTX=harness/bin/ctx
+CTX=bin/ctx
 
 if "$CTX" init DEV-1 --id 00000000-0000-0000-0000-000000000001 \
     --title "Gate smoke" --agent intake >/dev/null 2>&1; then
@@ -617,11 +617,11 @@ fi
 # owns the event-shaped ones; issue metadata owns the issue-shaped ones.
 T3="$T/ctx-trace"
 mkdir -p "$T3/task"
-python3 -I harness/tools/trace_writer.py emit --workspace "$T3" --phase P2 \
+python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P2 \
   --actor dev --action code_changed --data '{"files":["a.py"],"diff_stat":"a.py | 2 +"}' >/dev/null 2>&1
-python3 -I harness/tools/trace_writer.py emit --workspace "$T3" --phase P3 \
+python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P3 \
   --actor dev --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1
-python3 -I harness/tools/trace_writer.py emit --workspace "$T3" --phase P4 \
+python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P4 \
   --actor dev --action pr_created --data '{"url":"https://github.com/o/r/pull/9","target_branch":"feat/x","source_branch":"feat","sha":"abc"}' >/dev/null 2>&1
 printf '{"pr_url":"https://github.com/o/r/pull/4"}\n' > "$T/meta.json"
 if "$CTX" distill DEV-3 --trace "$T3/task/execution_trace.jsonl" --metadata "$T/meta.json" >/dev/null 2>&1; then
@@ -717,8 +717,8 @@ unset QUANT_CONTEXT_DIR
 # belongs here, and it must work offline — a gate that needs a login is a gate
 # that is not there when the network is not.
 echo "delegation gate"
-MT=harness/bin/mention
-PC=harness/bin/post-comment
+MT=bin/mention
+PC=bin/post-comment
 GT="$T/gate"
 mkdir -p "$GT"
 export QUANT_CONTEXT_DIR="$GT/ctx"
@@ -969,14 +969,14 @@ fi
 # directly can invent any action the CLI offers. The matcher is its own file
 # with its own fixtures because this is the single point the lockdown rests on.
 echo "cli lockdown"
-if python3 -I harness/hooks/guard-command.py --self-test >/dev/null 2>&1; then
+if python3 -I hooks/guard-command.py --self-test >/dev/null 2>&1; then
   ok "guard-command matcher self-test"
 else
   bad "guard-command matcher self-test failed"
-  python3 -I harness/hooks/guard-command.py --self-test 2>&1 | while read -r l; do note "$l"; done
+  python3 -I hooks/guard-command.py --self-test 2>&1 | while read -r l; do note "$l"; done
 fi
 
-GC=harness/hooks/guard-command.py
+GC=hooks/guard-command.py
 if python3 -I "$GC" --check 'multica issue status QUANT-1 done' >/dev/null 2>&1; then
   bad "matcher allowed a raw multica call"
 else
@@ -1002,14 +1002,14 @@ fi
 # PAS-848 in its purest form. PreToolUse carries its verdict in the JSON
 # payload and exits 0 either way, so the assertion is on the payload.
 HC="$(printf '{"tool_name":"Bash","tool_input":{"command":"multica issue status X done"}}' \
-      | bash harness/hooks/guard-mention.sh 2>&1)"
+      | bash hooks/guard-mention.sh 2>&1)"
 if printf '%s' "$HC" | grep -q '"permissionDecision": *"deny"'; then
   ok "guard-mention denies a raw multica call"
 else
   bad "guard-mention let a raw multica call through: $(printf '%s' "$HC" | tr -d '\n' | head -c 160)"
 fi
 HC="$(printf '{"tool_name":"Bash","tool_input":{"command":"grep multica README.md"}}' \
-      | bash harness/hooks/guard-mention.sh 2>&1)"
+      | bash hooks/guard-mention.sh 2>&1)"
 if printf '%s' "$HC" | grep -q '"permissionDecision": *"deny"'; then
   bad "guard-mention denied grep multica README.md — a false positive wedges every run"
 else
@@ -1017,22 +1017,22 @@ else
 fi
 
 # bin/mc's closed set: out-of-set verbs and flags exit 2 and print the set.
-if bash harness/bin/mc create x >/dev/null 2>&1; then
+if bash bin/mc create x >/dev/null 2>&1; then
   bad "mc accepted an out-of-set verb"
 else
   ok "mc refuses an out-of-set verb"
 fi
-if bash harness/bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
+if bash bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
   bad "mc accepted an out-of-set flag"
 else
   ok "mc refuses an out-of-set flag"
 fi
-if bash harness/bin/mc status QUANT-1 frobnicated >/dev/null 2>&1; then
+if bash bin/mc status QUANT-1 frobnicated >/dev/null 2>&1; then
   bad "mc accepted a status outside the closed set"
 else
   ok "mc refuses a status outside the closed set"
 fi
-if bash harness/bin/mc issue-get >/dev/null 2>&1; then
+if bash bin/mc issue-get >/dev/null 2>&1; then
   bad "mc accepted a missing positional"
 else
   ok "mc refuses a missing positional"
@@ -1043,34 +1043,34 @@ fi
 # opened by people), no `--stage` (a child with no stage never wakes anybody —
 # QUANT-3's eleven children all sat in `unstaged` and the roadmap stopped), and
 # a parent that is itself a child (the PAS-37 -> 40 -> 42 nesting accident).
-if bash harness/bin/mc issue-create --title x --stage 2 >/dev/null 2>&1; then
+if bash bin/mc issue-create --title x --stage 2 >/dev/null 2>&1; then
   bad "mc issue-create accepted a child with no --parent"
 else
   ok "mc issue-create refuses a child with no --parent"
 fi
-if bash harness/bin/mc issue-create --title x --parent QUANT-3 >/dev/null 2>&1; then
+if bash bin/mc issue-create --title x --parent QUANT-3 >/dev/null 2>&1; then
   bad "mc issue-create accepted a child with no --stage"
 else
   ok "mc issue-create refuses a child with no --stage"
 fi
-if bash harness/bin/mc issue-create --title x --parent QUANT-3 --stage 0 >/dev/null 2>&1; then
+if bash bin/mc issue-create --title x --parent QUANT-3 --stage 0 >/dev/null 2>&1; then
   bad "mc issue-create accepted --stage 0"
 else
   ok "mc issue-create refuses --stage < 1"
 fi
-if bash harness/bin/mc issue-create --title x --parent QUANT-3 --stage abc >/dev/null 2>&1; then
+if bash bin/mc issue-create --title x --parent QUANT-3 --stage abc >/dev/null 2>&1; then
   bad "mc issue-create accepted a non-integer --stage"
 else
   ok "mc issue-create refuses a non-integer --stage"
 fi
-if bash harness/bin/mc issue-create --title x --parent QUANT-3 --stage 2 --assignee Dev >/dev/null 2>&1; then
+if bash bin/mc issue-create --title x --parent QUANT-3 --stage 2 --assignee Dev >/dev/null 2>&1; then
   bad "mc issue-create accepted --assignee (create then assign is two steps)"
 else
   ok "mc issue-create refuses --assignee"
 fi
 MC_GUARD="$(python3 -I -c '
 import sys
-sys.path.insert(0, "harness/bin")
+sys.path.insert(0, "bin")
 import mc
 bad = 0
 def want(label, got, expected):
@@ -1103,7 +1103,7 @@ done
 
 MC_META="$(python3 -I -c '
 import sys, argparse
-sys.path.insert(0, "harness/bin")
+sys.path.insert(0, "bin")
 import mc
 spec = mc.VERBS["metadata"]
 p = argparse.ArgumentParser(add_help=False)
@@ -1147,7 +1147,7 @@ printf '%s\n' "$MC_META" | while read -r l; do
   if [ -n "$l" ]; then note "$l"; fi
 done
 
-MCOUT="$(bash harness/bin/mc 2>&1 || true)"
+MCOUT="$(bash bin/mc 2>&1 || true)"
 for want in issue-get comment-list children issue-create status assign metadata activity runs; do
   printf '%s' "$MCOUT" | grep -q "$want" \
     && ok "mc lists the closed verb '$want'" \
@@ -1159,9 +1159,9 @@ done
 echo "hook trace"
 TRACE_LOG="$QUANT_CONTEXT_DIR/.hook-trace.log"
 rm -f "$TRACE_LOG"
-printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | bash harness/hooks/guard-mention.sh >/dev/null 2>&1
-printf '{"tool_name":"Bash","tool_input":{"command":"multica issue comment add X --content-file ./r.md"}}' | bash harness/hooks/guard-mention.sh >/dev/null 2>&1
-printf '{"hook_event_name":"Stop"}' | MULTICA_TASK_ID=trace-probe bash harness/hooks/require-context.sh >/dev/null 2>&1
+printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | bash hooks/guard-mention.sh >/dev/null 2>&1
+printf '{"tool_name":"Bash","tool_input":{"command":"multica issue comment add X --content-file ./r.md"}}' | bash hooks/guard-mention.sh >/dev/null 2>&1
+printf '{"hook_event_name":"Stop"}' | MULTICA_TASK_ID=trace-probe bash hooks/require-context.sh >/dev/null 2>&1
 
 if [ -f "$TRACE_LOG" ] && grep -q 'pretool.*verdict=allow' "$TRACE_LOG"; then
   ok "guard-mention traces an allow"
@@ -1189,13 +1189,13 @@ unset QUANT_CONTEXT_DIR
 echo "prompt tiers"
 TIERS_OUT="$(python3 -I -c '
 import sys
-sys.path.insert(0, "harness")
+sys.path.insert(0, ".")
 sys.path.insert(0, "scripts")
 import importlib.util
 _spec = importlib.util.spec_from_file_location("sa", "scripts/sync-agents.py")
 sa = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sa)
-from gate._lib import assemble_prompt, iter_agent_dirs, prompt_tiers
+from gates._lib import assemble_prompt, iter_agent_dirs, prompt_tiers
 bad = 0
 for d in iter_agent_dirs():
     tiers = prompt_tiers(d)
@@ -1233,13 +1233,13 @@ done
 echo "harness path resolution"
 PATHS_OUT="$(python3 -I -c '
 import sys
-sys.path.insert(0, "harness")
+sys.path.insert(0, ".")
 sys.path.insert(0, "scripts")
 import importlib.util
 spec = importlib.util.spec_from_file_location("sa", "scripts/sync-agents.py")
 sa = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sa)
-from gate._lib import iter_agent_dirs
+from gates._lib import iter_agent_dirs
 
 root = sa.harness_root()
 if not root.startswith("/"):
@@ -1248,7 +1248,7 @@ if not root.startswith("/"):
 
 bad = 0
 for d in iter_agent_dirs():
-    text = sa.assemble_prompt(d, __import__("gate._lib", fromlist=["prompt_tiers"]).prompt_tiers(d))
+    text = sa.assemble_prompt(d, __import__("gates._lib", fromlist=["prompt_tiers"]).prompt_tiers(d))
     left = sa._HARNESS_PATH_RE.search(text)
     if left:
         print("%s: bare relative harness path survived: %r" % (d.name, left.group(0)))
@@ -1270,7 +1270,7 @@ for d in iter_agent_dirs():
 # A token in a source file is fine; one that reaches the assembled prompt is
 # not. Catch the case where someone adds @SOMETHING@ and nothing substitutes it.
 for d in iter_agent_dirs():
-    text = sa.assemble_prompt(d, __import__("gate._lib", fromlist=["prompt_tiers"]).prompt_tiers(d))
+    text = sa.assemble_prompt(d, __import__("gates._lib", fromlist=["prompt_tiers"]).prompt_tiers(d))
     for tok in ("@QUANT_", "@HOOKS_", "@WORKSPACES_"):
         if tok in text:
             print("%s: unsubstituted token %s" % (d.name, tok))
@@ -1291,7 +1291,7 @@ done
 # PAS-848 failure one level down.
 echo "trace writer"
 TT="$(mktemp -d)"
-TW=harness/tools/trace_writer.py
+TW=tools/trace_writer.py
 
 tw() { python3 -I "$TW" "$@"; }
 
@@ -1367,7 +1367,7 @@ rm -rf "$TT"
 # decision procedure; the tree-level run of G11/G12 proves the wiring is real.
 echo "gates"
 NGATE=0
-for g in harness/gate/g[0-9][0-9]_*.py; do
+for g in gates/g[0-9][0-9]_*.py; do
   [ -e "$g" ] || continue
   NGATE=$((NGATE + 1))
   if python3 -I "$g" --self-test >/tmp/quant-gate-selftest.$$ 2>&1; then
@@ -1382,7 +1382,7 @@ done
 GAP="$(python3 -I - <<'PY'
 import re, sys
 from pathlib import Path
-ids = sorted(int(m.group(1)) for p in Path("harness/gate").glob("g[0-9][0-9]_*.py")
+ids = sorted(int(m.group(1)) for p in Path("gates").glob("g[0-9][0-9]_*.py")
              for m in [re.match(r"g(\d+)_", p.name)] if m)
 want = list(range(1, len(ids) + 1))
 print("ok" if ids == want else f"ids {ids} do not run 1..{len(ids)}")
@@ -1400,11 +1400,11 @@ rm -f /tmp/quant-gate-selftest.$$
 # prompts/_prefix.core.md is actually wired, and that the prompts stayed small
 # enough to be read.
 for g in g11_no_orphan_gates g12_gates_wired g21_prompt_budget g22_contract_wired; do
-  if python3 -I -B "harness/gate/${g}.py" --workspace harness >/dev/null 2>&1; then
+  if python3 -I -B "gates/${g}.py" --workspace harness >/dev/null 2>&1; then
     ok "$g passes on the real tree"
   else
     bad "$g fails on the real tree"
-    python3 -I -B "harness/gate/${g}.py" --workspace harness 2>&1 | while read -r l; do note "$l"; done
+    python3 -I -B "gates/${g}.py" --workspace harness 2>&1 | while read -r l; do note "$l"; done
   fi
 done
 
@@ -1413,8 +1413,8 @@ done
 # fires. G20 catches the draft that never left.
 DP=$(python3 -I -c '
 import sys
-sys.path.insert(0, "harness")
-from gate import g20_dispatch_mention as g20
+sys.path.insert(0, ".")
+from gates import g20_dispatch_mention as g20
 bad = []
 def ev(a, actor, seq, **d):
     return {"action": a, "actor": actor, "phase": "P0", "seq": seq, "data": d}
@@ -1439,8 +1439,8 @@ print("ok" if not bad else "; ".join(bad))
 # still in progress.
 AG=$(python3 -I -c '
 import json, sys
-sys.path.insert(0, "harness")
-from gate import g23_assignment_dispatched as g23
+sys.path.insert(0, ".")
+from gates import g23_assignment_dispatched as g23
 def ev(a, actor, seq, **d):
     return {"action": a, "actor": actor, "phase": "P0", "seq": seq, "data": d}
 ok = {"task": "S3-T3", "agent": "dev", "brief_ref": "ac#2"}
@@ -1464,8 +1464,8 @@ print("ok" if not bad else "; ".join(bad))
 # close-out landed on a human.
 MO=$(python3 -I -c '
 import json, sys
-sys.path.insert(0, "harness")
-from gate import g24_finalize_monopoly as g24
+sys.path.insert(0, ".")
+from gates import g24_finalize_monopoly as g24
 def ev(a, actor, seq, **d):
     return {"action": a, "actor": actor, "phase": "P7", "seq": seq, "data": d}
 merged = ev("pr_merged", "finalize", 2,
@@ -1512,24 +1512,24 @@ echo "contracts"
 CT="$(mktemp -d)"
 export QUANT_CONTEXT_DIR="$CT/issue-context"
 mkdir -p "$QUANT_CONTEXT_DIR"
-bash harness/bin/ctx init DEV-1 --id x --title "t" --agent orchestrator >/dev/null 2>&1
+bash bin/ctx init DEV-1 --id x --title "t" --agent orchestrator >/dev/null 2>&1
 
-if python3 -I harness/gate/contract.py --agent dev --phase pre \
+if python3 -I gates/contract.py --agent dev --phase pre \
      --workspace "$CT" --no-escalate >/dev/null 2>&1; then
   bad "contract pre passed with no acceptance criteria on record"
 else
   ok "contract pre refuses to start without its input"
 fi
 
-bash harness/bin/ctx set DEV-1 --key acceptance --value "pv0 matches" >/dev/null 2>&1
-if python3 -I harness/gate/contract.py --agent dev --phase pre \
+bash bin/ctx set DEV-1 --key acceptance --value "pv0 matches" >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev --phase pre \
      --workspace "$CT" --no-escalate >/dev/null 2>&1; then
   ok "contract pre passes once the input exists"
 else
   bad "contract pre still refused after its input arrived"
 fi
 
-if python3 -I harness/gate/contract.py --agent test --phase post \
+if python3 -I gates/contract.py --agent test --phase post \
      --workspace "$CT" --no-escalate >/dev/null 2>&1; then
   bad "contract post passed with no test_run on record"
 else
@@ -1537,7 +1537,7 @@ else
 fi
 
 # a failed pre escalates rather than starting badly
-python3 -I harness/gate/contract.py --agent review --phase pre --workspace "$CT" >/dev/null 2>&1 || true
+python3 -I gates/contract.py --agent review --phase pre --workspace "$CT" >/dev/null 2>&1 || true
 if grep -q 'contract_input_missing' "$CT/task/execution_trace.jsonl" 2>/dev/null; then
   ok "a missing input emits escalate_request instead of starting anyway"
 else
@@ -1545,10 +1545,10 @@ else
 fi
 
 # cross-field constraints only fire when their premise holds
-python3 -I harness/tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
   --action plan_finalized \
   --data '{"delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
-if python3 -I harness/gate/contract.py --agent dev --phase post \
+if python3 -I gates/contract.py --agent dev --phase post \
      --workspace "$CT" --no-escalate >/dev/null 2>&1; then
   bad "contract accepted complete_single_turn with three iterations"
 else
@@ -1563,9 +1563,9 @@ rm -rf "$CT"
 BOUNCE="$(python3 -I - <<'PY'
 import sys
 from pathlib import Path
-sys.path.insert(0, str(Path("harness")))
-from gate import _lib
-from gate import finalize as fin
+sys.path.insert(0, str(Path(".").resolve()))
+from gates import _lib
+from gates import finalize as fin
 
 bad = []
 for mod in _lib.iter_gate_modules():
@@ -1609,17 +1609,17 @@ fi
 # that fails must print an addressee, and finalize must name the first failure's
 # reject_reason and bounce_to.
 BT="$(mktemp -d)"
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor dev \
   --action task_started --data '{"issue_key":"K","agent":"dev","role":"dev"}' >/dev/null 2>&1
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
   --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
-G3JSON="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+G3JSON="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$G3JSON" | grep -q '"bounce_to": *"dev"'; then
   ok "a failing gate emits its bounce_to"
 else
   bad "a failing gate emits no bounce_to: $(printf '%s' "$G3JSON" | tr -d '\n' | head -c 160)"
 fi
-FJSON="$(python3 -I harness/gate/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+FJSON="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
 if printf '%s' "$FJSON" | grep -q '"bounce_to": *"dev"' && printf '%s' "$FJSON" | grep -q '"reject_reason"'; then
   ok "a failing finalize run names reject_reason and bounce_to"
 else
@@ -1631,46 +1631,46 @@ rm -rf "$BT"
 # issue, so a person can override one — on the record, with an expiry. The
 # gate's own verdict is never rewritten; the override rides alongside it.
 BT="$(mktemp -d)"
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
   --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
 
 # An override with no end date is a permanent hole wearing an escape hatch's
 # clothes, so the writer requires expires_at and the CLI insists on a future one.
-if python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
+if python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
     --action gate_bypass_set --data '{"gate":"G3","reason":"x","by":"nachuan","evidence":"HUM-1"}' >/dev/null 2>&1; then
   bad "trace_writer accepted a bypass with no expires_at"
 else
   ok "trace_writer requires an expiry on a bypass"
 fi
 
-bash harness/bin/gate-bypass set QUANT-1 --gate G3 --reason "comment API down; HUM-2" \
+bash bin/gate-bypass set QUANT-1 --gate G3 --reason "comment API down; HUM-2" \
     --by nachuan --evidence "HUM-2" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1 \
   && ok "gate-bypass records the override" || bad "gate-bypass set failed"
 
-BJ="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+BJ="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$BJ" | grep -q '"effective": *"pass"' && printf '%s' "$BJ" | grep -q '"passed": *false'; then
   ok "a live bypass unblocks without rewriting the gate's verdict"
 else
   bad "bypass did not take effect correctly: $(printf '%s' "$BJ" | tr -d '\n' | head -c 200)"
 fi
 
-if bash harness/bin/gate-bypass set QUANT-1 --gate G3 --reason "x" --by nachuan \
+if bash bin/gate-bypass set QUANT-1 --gate G3 --reason "x" --by nachuan \
      --evidence "HUM-1" --expires-at 2000-01-01 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
   bad "gate-bypass accepted an expiry already in the past"
 else
   ok "gate-bypass refuses a stale expiry"
 fi
 
-if bash harness/bin/gate-bypass set QUANT-1 --gate G3 --by nachuan \
+if bash bin/gate-bypass set QUANT-1 --gate G3 --by nachuan \
      --evidence "HUM-1" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
   bad "gate-bypass accepted an override with no reason"
 else
   ok "gate-bypass refuses an override with no reason"
 fi
 
-bash harness/bin/gate-bypass clear QUANT-1 --gate G3 --by nachuan \
+bash bin/gate-bypass clear QUANT-1 --gate G3 --by nachuan \
     --workspace "$BT" --no-metadata >/dev/null 2>&1
-BJ="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+BJ="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
   ok "a cleared bypass stops applying"
 else
@@ -1678,9 +1678,9 @@ else
 fi
 
 # An expired bypass is history, not permission.
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
   --action gate_bypass_set --data '{"gate":"G3","reason":"stale","by":"nachuan","evidence":"HUM-3","expires_at":"2020-01-01"}' >/dev/null 2>&1
-BJ="$(python3 -I harness/gate/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
+BJ="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
   ok "an expired bypass does not apply"
 else
@@ -1688,9 +1688,9 @@ else
 fi
 
 # finalize has to surface whatever is in force: an override nobody sees is a hole.
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
   --action gate_bypass_set --data '{"gate":"H3","reason":"metadata path down","by":"nachuan","evidence":"HUM-4","expires_at":"2099-12-31"}' >/dev/null 2>&1
-FJSON="$(python3 -I harness/gate/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+FJSON="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
 if printf '%s' "$FJSON" | grep -q '"live_bypasses"' && printf '%s' "$FJSON" | grep -q 'metadata path down'; then
   ok "finalize surfaces a live bypass with who and why"
 else
@@ -1703,7 +1703,7 @@ rm -rf "$BT"
 # live-trading config, or a write to a production store. Those need a person
 # to have said yes first — and the approval has to come before the action.
 BT="$(mktemp -d)"
-PA=harness/bin/prod-approve
+PA=bin/prod-approve
 
 if bash "$PA" check backfill --workspace "$BT" --no-metadata >/dev/null 2>&1; then
   bad "prod-approve check passed with no approval on record"
@@ -1736,18 +1736,18 @@ else
   bad "prod-approve check did not see the approval it just granted"
 fi
 
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
   --action prod_op_executed --data '{"operation":"backfill","target":"positions/x","exit_code":0}' >/dev/null 2>&1
-if python3 -I harness/gate/g18_prod_op_approval.py --workspace "$BT" >/dev/null 2>&1; then
+if python3 -I gates/g18_prod_op_approval.py --workspace "$BT" >/dev/null 2>&1; then
   ok "G18 accepts a pre-authorised production operation"
 else
   bad "G18 refused an operation that was approved first"
 fi
 
 # The order is the point: permission written after the fact is not permission.
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
   --action prod_op_executed --data '{"operation":"prod_ddl","target":"public.orders","exit_code":0}' >/dev/null 2>&1
-G18="$(python3 -I harness/gate/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
+G18="$(python3 -I gates/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
 if printf '%s' "$G18" | grep -q "prod_ddl ran with no human approval"; then
   ok "G18 refuses a production operation nobody approved"
 else
@@ -1756,7 +1756,7 @@ fi
 
 bash "$PA" grant QUANT-1 --operation prod_ddl --by nachuan --reason "late" \
     --ticket HUM-5 --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
-G18="$(python3 -I harness/gate/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
+G18="$(python3 -I gates/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
 if printf '%s' "$G18" | grep -q "before its approval"; then
   ok "G18 refuses an approval written after the operation"
 else
@@ -1770,8 +1770,8 @@ rm -rf "$BT"
 HONESTY="$(python3 -I - <<'PY'
 import sys
 from pathlib import Path
-sys.path.insert(0, "harness")
-from gate import finalize as fin
+sys.path.insert(0, ".")
+from gates import finalize as fin
 
 bad = []
 
@@ -1865,15 +1865,15 @@ fi
 # a wash-trade, and it bounces to the orchestrator — not to whoever happens to
 # be next in the list.
 BT="$(mktemp -d)"
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
   --action task_started --data '{"issue_key":"K","agent":"orchestrator","role":"orchestrator"}' >/dev/null 2>&1
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
   --action writeback --data '{"field":"contract_terminal_intent","value":"cancelled","target":"K","issue_id":"K"}' >/dev/null 2>&1
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
   --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
-python3 -I harness/tools/trace_writer.py emit --workspace "$BT" --phase P6 --actor dev \
+python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P6 --actor dev \
   --action pr_merged --data '{"url":"https://github.com/o/r/pull/9","merge_commit_sha":"deadbeef"}' >/dev/null 2>&1
-FJSON="$(python3 -I harness/gate/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+FJSON="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
 if printf '%s' "$FJSON" | grep -q '"first_fail": *"H7"' && printf '%s' "$FJSON" | grep -q '"bounce_to": *"orchestrator"'; then
   ok "a wash-trade bounces to the orchestrator as first_fail"
 else
@@ -1888,9 +1888,9 @@ rm -rf "$BT"
 TPR="$(python3 -I - <<'PY'
 import sys
 from pathlib import Path
-sys.path.insert(0, "harness")
-from gate import finalize as fin
-from gate import g19_thirdparty_review as g19
+sys.path.insert(0, ".")
+from gates import finalize as fin
+from gates import g19_thirdparty_review as g19
 
 bad = []
 
@@ -1971,7 +1971,7 @@ chmod +x "$BT/stub/ocr"
 # Exit codes: 0 recorded and approved, 1 recorded and needs_changes, 2 the
 # run itself broke. A refused change is a result, not a tooling failure.
 set +e
-PATH="$BT/stub:$PATH" bash harness/bin/third-party-review --workspace "$BT" \
+PATH="$BT/stub:$PATH" bash bin/third-party-review --workspace "$BT" \
   --from main --to feat >/dev/null 2>&1
 TPR_RC=$?
 set -e
@@ -1985,14 +1985,14 @@ if printf '%s' "$V" | grep -q 'needs_changes'; then
 else
   bad "a high finding did not become needs_changes"
 fi
-if python3 -I harness/gate/g19_thirdparty_review.py --workspace "$BT" >/dev/null 2>&1; then
+if python3 -I gates/g19_thirdparty_review.py --workspace "$BT" >/dev/null 2>&1; then
   ok "G19 accepts an honestly-graded second opinion"
 else
   bad "G19 rejected a correctly-graded second opinion"
 fi
 
 # and the dry run must not spend a review
-if bash harness/bin/third-party-review --workspace "$BT" --from main --to feat \
+if bash bin/third-party-review --workspace "$BT" --from main --to feat \
      --dry-run >/dev/null 2>&1; then
   ok "third-party-review dry-run spends nothing"
 else
@@ -2005,14 +2005,14 @@ rm -rf "$BT"
 # running a test, and the verdict must be reject with the missing action
 # named.
 GT="$(mktemp -d)"
-gtemit() { python3 -I harness/tools/trace_writer.py emit --workspace "$GT" --phase "$1" --actor "$2" --action "$3" --data "$4" >/dev/null 2>&1; }
+gtemit() { python3 -I tools/trace_writer.py emit --workspace "$GT" --phase "$1" --actor "$2" --action "$3" --data "$4" >/dev/null 2>&1; }
 
 # A — writeback only: analysis, and a pass is available.
 rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
 gtemit P0 dev    context_read  '{"issue_key":"K"}'
 gtemit P7 dev    writeback     '{"field":"decision","value":"x","target":"K","issue_id":"K"}'
-V="$(python3 -I harness/gate/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q '"task_type": *"analysis"' && printf '%s' "$V" | grep -q '"verdict": *"pass"'; then
   ok "verdict: writeback-only run is a passing analysis"
 else
@@ -2024,7 +2024,7 @@ rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
 gtemit P1 dev    plan_drafted  '{"path":"task/plan.md","sections":3,"ac_count":2}'
 gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
-V="$(python3 -I harness/gate/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q '"verdict": *"reject"' \
    && printf '%s' "$V" | grep -q '"task_type": *"development"' \
    && printf '%s' "$V" | grep -q 'test_run'; then
@@ -2039,7 +2039,7 @@ rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev","verdict":"pass"}'
 gtemit P1 dev    plan_drafted  '{"path":"task/plan.md","sections":3,"ac_count":2,"verdict":"pass"}'
 gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +","verdict":"pass"}'
-V="$(python3 -I harness/gate/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q '"verdict": *"reject"'; then
   ok "verdict: a self-awarded pass in the data is ignored"
 else
@@ -2065,7 +2065,7 @@ gtemit P6 dev    iteration_completed '{"round":2,"verdict":"fail"}'
 gtemit P6 dev    iteration_completed '{"round":3,"verdict":"fail"}'
 gtemit P6 dev    iteration_completed '{"round":4,"verdict":"fail"}'
 gtemit P6 dev    iteration_completed '{"round":5,"verdict":"fail"}'
-F="$(python3 -I harness/gate/finalize.py --workspace "$GT" --no-gh 2>&1 || true)"
+F="$(python3 -I gates/finalize.py --workspace "$GT" --no-gh 2>&1 || true)"
 for want in "FAIL H1" "ok   H2" "ok   H3" "FAIL H4" "FAIL H5"; do
   if printf '%s' "$F" | grep -qF "$want"; then
     ok "finalize reports '$want'"
@@ -2073,14 +2073,14 @@ for want in "FAIL H1" "ok   H2" "ok   H3" "FAIL H4" "FAIL H5"; do
     bad "finalize did not report '$want'; got: $(printf '%s' "$F" | tr '\n' ';' | head -c 220)"
   fi
 done
-if python3 -I harness/gate/finalize.py --workspace "$GT" --no-gh >/dev/null 2>&1; then
+if python3 -I gates/finalize.py --workspace "$GT" --no-gh >/dev/null 2>&1; then
   bad "finalize passed a run with an open block and 5 rounds"
 else
   ok "finalize exits non-zero on objective failures"
 fi
 
 # G15 wraps finalize; it must reach the same conclusion.
-if python3 -I harness/gate/g15_finalize_hard.py --workspace "$GT" >/dev/null 2>&1; then
+if python3 -I gates/g15_finalize_hard.py --workspace "$GT" >/dev/null 2>&1; then
   bad "G15 passed a run finalize refuses"
 else
   ok "G15 agrees with finalize"
@@ -2099,9 +2099,9 @@ rm -rf "$GT"
 #       expensive bug this replaces is a reconcile that silently return 0 on
 #       a failed lookup and looked like it had run.
 echo "orchestration reconcile"
-OR=harness/bin/orch-reconcile
+OR=bin/orch-reconcile
 
-if python3 -I harness/bin/orch_reconcile.py --self-test >/tmp/quant-orch-selftest.$$ 2>&1; then
+if python3 -I bin/orch_reconcile.py --self-test >/tmp/quant-orch-selftest.$$ 2>&1; then
   ok "orch-reconcile pure-function fixtures ($(grep -c '^ok' /tmp/quant-orch-selftest.$$))"
 else
   bad "orch-reconcile self-test failed"
