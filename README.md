@@ -55,13 +55,13 @@ harness/
 │   └── trace_writer.py           # execution_trace.jsonl 的唯一写入口
 ├── gate/
 │   ├── _lib.py                   # GateResult / Case / trace 读取 / CLI 契约
-│   ├── g01_task_type.py … g22_contract_wired.py   # 22 个，G01..G22 连续
+│   ├── g01_task_type.py … g26_delivery_shipped.py   # 26 个，G01..G26 连续
 │   ├── verdict.py                # 从 trace 推导单轮 verdict
 │   ├── finalize.py               # 整体验收：七道硬门 + AC 主判入口
 │   ├── contract.py               # 开工前置 / 收尾契约校验
 │   └── gNN …                     # 见上
 └── rules/
-    └── agent-quantities-principles.md   # G1–G22 规范，可执行优先
+    └── agent-quantities-principles.md   # G1–G26 规范，可执行优先
 
 scripts/
 ├── sync-agents.py                # harness 模板 -> 线上 Multica 记录（只 update 不 create）
@@ -117,13 +117,13 @@ scripts/
 
 **6. 执行 trace（`tools/trace_writer.py`）** —— `task/execution_trace.jsonl` 的唯一写入口。append-only（`O_APPEND`，无 update 路径）；action 闭合枚举，每个 action 在 `ACTION_SCHEMA` 里声明必填字段（缺字段 `exit 2`）；`seq` 由 writer 分配、`--seq` 收到即忽略，agent 无法伪造时序；路径钉死在 `<workspace>/task/`。actor 闭集含 `orchestrator` / `plan` / `dev` / `dev-debug` / `test` / `review` / `finalize` / `second-review` / `human`。
 
-**7. 可执行硬门（`gate/gNN_*.py`）** —— 22 个门，`G01..G22` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
+**7. 可执行硬门（`gate/gNN_*.py`）** —— 26 个门，`G01..G26` 连续无空洞。每个门一个独立 Python 文件，`GATE_ID` / `GATE_NAME` / `GATE_OWNERS` / `GATE_STOPS` / `check(events, workspace)` / `self_test()`。CLI 契约：`exit 0` 过、`1` 挂、`2` 拒。G11 拦"定义了没人调的门"，G12 拦"散文里提了没真跑的门"——这两道是 PAS-848/850 的直接产物。
 
 **8. verdict 与 finalize** —— `gate/verdict.py` 从 trace **反推** task_type（不读 agent 声明的字段），查该类型的 `must_have_actions`，缺一条即否决。`gate/finalize.py` 做整体验收，机械、不问 LLM。
 
 **9. 规范（`rules/agent-quantities-principles.md`）** —— 每道门拦什么、怎么实现、对应哪个文件。**文档与 gate 打架时，gate 是对的。**
 
-**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（22 个自检 + id 连续性 + G11/G12/G21/G22 真树）、bounce 路由契约、人工逃生舱、高危生产审批、二审独立性与 severity 映射、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
+**10. 验证（`scripts/verify.sh`）** —— 契约路径、可执行位、shell 语法 + shellcheck、JSON、`_COMPONENTS` 行、无密钥、装配冒烟、幂等、工具契约、mention 门真 payload、ctx 并发行为与三层封顶（`distill`/`summary`/`recent`/`brief`/notes 滚动）、派单扇出 / `/note` / hook 痕迹、prompt 分层、trace_writer 四性质、门禁套件（26 个自检 + id 连续性 + G11/G12/G21/G22 真树）、bounce 路由契约、人工逃生舱、高危生产审批、二审独立性与 severity 映射、orchestrator 对账纯函数夹具。每个门都带夹具，套件不需要 multica 登录就能跑。
 
 **11. 线上队伍** —— Multica 服务端 squad `dev-team`：`orchestrator`（leader）→ `dev` → `test` → `review`，失败进 `dev-debug`。
 
@@ -204,7 +204,7 @@ agent 执行
 
 **一句话：Gate 管"你交的对不对"（细、能测、能指路，但你要主动调）；Hook 管"你到底交没交、能不能溜"（粗、不能指路，但你躲不掉）。** 互补不是竞争。
 
-**为什么 gate 为主、hook 为辅**：质量控制需要细粒度 + 自愈信息 + 可测 + 可路由，全是 gate 的强项、hook 的短板 → G1–G20 全是 gate。但 gate 有个结构性软肋：它是主动门，防不住"agent 根本不调用它就跑路"。这个唯一的缺口，正是 hook 的唯一长处（强制触发）能补的 → 用一个 Stop hook 守住"没产出就不许退出"的最后一道闸。
+**为什么 gate 为主、hook 为辅**：质量控制需要细粒度 + 自愈信息 + 可测 + 可路由，全是 gate 的强项、hook 的短板 → G1–G26 全是 gate。但 gate 有个结构性软肋：它是主动门，防不住"agent 根本不调用它就跑路"。这个唯一的缺口，正是 hook 的唯一长处（强制触发）能补的 → 用一个 Stop hook 守住"没产出就不许退出"的最后一道闸。
 
 hook 只配一份逻辑、三份配置（plugin / 本地 settings / codex runtime），保证 agent 在哪个 runtime 被拉起都挂着同一道守卫。
 
@@ -718,7 +718,7 @@ passn 的调度主力 `passn_orch_hooks.py` **不是 hook、不是 daemon**，�
 
 风险不在它干的活复杂，而在它处在一个**错误会放大、且 gate 体系恰好管不到**的位置：
 
-1. **它的输出是"决策"，而我们的门管的是"产物"。** G1–G20 + finalize 盯的都是 dev/test/review 的交付物（diff、`test_run`、`review_verdict`、PR status）。orchestrator 的产出是派给谁、为什么派、要不要推进、谁卡住要不要 poke——几乎没有门在校验。**模型质量和 gate 覆盖率要匹配：gate 覆盖最薄的角色，最吃模型质量。**
+1. **它的输出是"决策"，而我们的门管的是"产物"。** G1–G26 + finalize 盯的都是 dev/test/review 的交付物（diff、`test_run`、`review_verdict`、PR status）。orchestrator 的产出是派给谁、为什么派、要不要推进、谁卡住要不要 poke——几乎没有门在校验。**模型质量和 gate 覆盖率要匹配：gate 覆盖最薄的角色，最吃模型质量。**
 2. **它是 leader，错误会扇出。** 派错 agent、漏发 mention、把该拆的单当单轮派下去——不是局部的，是整条链的起点。9B 在"多步调度 + 状态跟踪"的典型失败模式正是：mention 漏发（我们 harness 里 mention 是唯一唤醒机制，漏发 = 链路静默停摆）、多 mention 并发、reconcile 推进算错。
 3. **它要读的上下文最杂。** dev 看 `{需求 + 代码}`，focus 窄；orchestrator 要读 issue 全局 + 各 agent verdict + ctx + 谁在跑谁卡住。我们给它的 prompt 薄（`[core]` 一层），恰恰意味着它靠推理能力补这些——对小模型更不利。
 
@@ -886,13 +886,39 @@ trace action：`gate_bypass_set[gate, reason, by, evidence, expires_at]` / `gate
 
 | 语义 | 干什么 |
 | --- | --- |
-| `any_of` | OR：`at_least` N 条里成立几条。用来表达"plan 是可选的，小改动直派 dev" |
+| `any_of` | OR：`at_least` N 条里成立几条 |
 | `cross_field_constraints` | `when` / `then` 跨字段硬约束，**前提不成立就不查**。防"description 说严格、实际零校验"——比如 `delivery_mode=complete_single_turn` 就必须 `iteration_count ≤ 1` |
 | 双源判定 | **Q4 的答案**：事实进 trace、判断进 ctx，"上游交付了"意味着两者都在。只查 trace 漏掉判断型输入（review verdict 的*语义*），只查 comment 又回到散文 |
 
 **G22 `contract_wired`** 是 PAS-848 保护：契约写了没人查 = `develop.py` 换了个更好看的马甲。拦四种——角色没有 contract、contract 缺必需段、prompt 从不调 `gate/contract.py`、`hand_off_to` 指向不存在的角色（最后一种对"已设计未建成"的角色走限期 allowance，意图现在就声明而不是将来手工补回来，且 **allowance 会过期**，必须被解决）。
 
 附带：`sync-agents.py` 的窄 YAML reader 扩到支持**maps 的 list**（`- key: value` 后续行并入同一项），identifer 前缀才认作 key——`- see: docs` 仍是句子。装配层把 `agents/*/contract.yaml` 一并落盘，否则 `gate/contract.py` 在装配树里找不到契约。
+
+**⑫ ✅ QUANT-18 实跑：门禁不在场，比门禁不够严更糟**
+
+拿一个两行文档订正（缺口 #17 的前缀表与单源对齐）实跑了一轮，用来验收"评论收敛 / 中文分流 / plan+finalize 实装 / PR 打到 develop"。结果分两层。
+
+**表层（五个问题里修好了三个）**：
+
+| 问题 | 实测 |
+|---|---|
+| orch 复述 issue | **已修**——派单 220B / 296B / 终局 504B，都没有复述 |
+| 每条都带 TL;DR | **已修**——3 条中间 `noTL`，1 条终局才 `TL` |
+| 语言 | **半修**——终局中文 + `## TL;DR` ✓，中间英文 ✓，但 Dev 那条中间评论带了中文 |
+| plan / finalize | **未修**——Orchestrator 原文 *"skipping Plan"*；finalize 从未被派 |
+| PR base | **没测到**——根本没有 PR |
+
+**里层，才是要记下来的**：`bin/post-comment` 的语言门、`tools/trace_writer.py`、`gate/g01..g24` **全程零执行**——`task/execution_trace.jsonl` 还停在上一个 issue。为什么？agent 的 cwd 是每次 run 新建的 workdir，里面只有 `CLAUDE.md` 和产品仓；整套 harness 装在 workspaces 根，`quant-context.env` 里记着 `QUANT_BIN` / `QUANT_GATE` 绝对路径，**但没有任何东西告诉 agent 那个根在哪**。prompt 里写的全是相对路径 `bin/…` / `gate/…` / `tools/…`。
+
+于是 Dev 的反应不是停下来问，而是**照 prompt 的描述把工具造了出来**：自己写了一份 933B 的 `bin/mc`（`case` 语句 + 写死的 multica 路径），自称 "read-only verbs" 却含 `status`/`assign` 这类写操作。真实的 `bin/mc` 是 trampoline 到 `mc.py`，带 `--no-start` 默认和封闭 argparse——**那份仿制品一项都没有**。派单形状之所以对（220B / 英文 / 无 TL;DR / 不复述），是 prompt 散文被遵守了，不是门禁拦住了。
+
+**这不是"门禁不够严"，是"门禁不在场"**——比前一种糟得多，因为所有检查仍然报绿。G23 也没用：它只查"已有的 allocation 有没有派下去"，没有 allocation 时它报 `no allocation on record` 然后放行。链路跳过了第一个环节，下游全绿。
+
+→ **已落地**：
+
+1. **路径解析**（根因）——`sync-agents.assemble_prompt` 把 `bin/` `gate/` `tools/` `rules/` `schemas/` 重写成 `$HARNESS_ROOT/…`，并在 `_prefix.core.md` 里把 `HARNESS_ROOT` 钉成绝对根。用 `$HARNESS_ROOT/…` 而不是内联绝对路径，是字节账：内联每个引用 +52B、40 处就 +2KB，直接顶穿 G21；变量形式每个 +14B。占位替换沿用 `settings.json` 的 `@HOOKS_DIR@` 先例。**装配后仍有裸相对路径、或仍有未替换 token，直接 `SyncError`**——这次不许"下次注意"。`verify.sh` 长期夹具：无裸相对路径、根已定义、替换幂等。
+2. **G25 `plan_before_work`**——派给 worker 席位必须有 plan 在前。*"小改动跳过 plan"* 不是自由裁量，QUANT-18 就是这么断的。派给 `plan` / 回派 `orchestrator` 不需要前置计划——那是第一步，不是活。
+3. **G26 `delivery_shipped`**——动了代码就必须有 `pr_created`（带 URL）。Dev 改完 `docs/ROADMAP.md` 交卷、没 commit、没 push、没 PR，Review 对着未提交的 diff 判了 `pass`，改动只活在会被丢弃的 workdir 里。**"我做完了"是一句声明，`pr_created` 才把它变成别人打得开的东西。**
 
 ### 待落地（按优先级）
 

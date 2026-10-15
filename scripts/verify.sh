@@ -1106,6 +1106,65 @@ printf '%s\n' "$TIERS_OUT" | while read -r l; do
   if [ -n "$l" ]; then note "$l"; fi
 done
 
+# An agent's cwd is a per-run workdir. A prompt that names `bin/post-comment`
+# relatively points at a file that is not there, and QUANT-18 showed what a run
+# does then: it writes its own 933B imitation of `bin/mc` and every gate behind
+# the real one stays dark. Assembly must rewrite those paths to
+# `$HARNESS_ROOT/…` and pin `HARNESS_ROOT` to an absolute root.
+echo "harness path resolution"
+PATHS_OUT="$(python3 -I -c '
+import sys
+sys.path.insert(0, "harness")
+sys.path.insert(0, "scripts")
+import importlib.util
+spec = importlib.util.spec_from_file_location("sa", "scripts/sync-agents.py")
+sa = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sa)
+from gate._lib import iter_agent_dirs
+
+root = sa.harness_root()
+if not root.startswith("/"):
+    print("harness_root() is not absolute: %r" % root)
+    raise SystemExit(1)
+
+bad = 0
+for d in iter_agent_dirs():
+    text = sa.assemble_prompt(d, __import__("gate._lib", fromlist=["prompt_tiers"]).prompt_tiers(d))
+    left = sa._HARNESS_PATH_RE.search(text)
+    if left:
+        print("%s: bare relative harness path survived: %r" % (d.name, left.group(0)))
+        bad += 1
+    if "@HARNESS_ROOT@" in text:
+        print("%s: @HARNESS_ROOT@ was not substituted" % d.name)
+        bad += 1
+    if ("HARNESS_ROOT=" + root) not in text:
+        print("%s: does not define HARNESS_ROOT=%s" % (d.name, root))
+        bad += 1
+    again = sa.rewrite_harness_paths(text)
+    if again != text:
+        print("%s: rewrite is not idempotent" % d.name)
+        bad += 1
+    if "$HARNESS_ROOT/" not in text:
+        print("%s: no $HARNESS_ROOT/ path at all — rewrite did nothing" % d.name)
+        bad += 1
+
+# A token in a source file is fine; one that reaches the assembled prompt is
+# not. Catch the case where someone adds @SOMETHING@ and nothing substitutes it.
+for d in iter_agent_dirs():
+    text = sa.assemble_prompt(d, __import__("gate._lib", fromlist=["prompt_tiers"]).prompt_tiers(d))
+    for tok in ("@QUANT_", "@HOOKS_", "@WORKSPACES_"):
+        if tok in text:
+            print("%s: unsubstituted token %s" % (d.name, tok))
+            bad += 1
+
+print("root=%s" % root)
+raise SystemExit(1 if bad else 0)
+' 2>&1)" && ok "every assembled prompt resolves its harness paths" \
+  || bad "harness path resolution is wrong"
+printf '%s\n' "$PATHS_OUT" | while read -r l; do
+  if [ -n "$l" ]; then note "$l"; fi
+done
+
 # ── 14. Trace writer ─────────────────────────────────────────────────
 # Four properties make the trace trustworthy: append-only, closed action
 # enum, schema-validated data, system-assigned seq. Each is asserted here

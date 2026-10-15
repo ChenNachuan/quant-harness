@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -232,12 +233,72 @@ def run_json(args: list[str]):
 # ── template loading ─────────────────────────────────────────────────────────
 
 
+#: Directory names that only ever mean the assembled harness. A prompt writes
+#: them relative (`bin/post-comment`) so the source in git reads naturally;
+#: assembly rewrites them to `$HARNESS_ROOT/<dir>/…` because an agent's cwd is
+#: a per-run workdir that holds none of them. QUANT-18 proved the cost of not
+#: doing this: `bin/mc` was missing, so Dev wrote its own 933B imitation of it
+#: and every gate behind it stayed dark.
+HARNESS_DIR_PREFIXES = ("bin", "gate", "tools", "rules", "schemas")
+
+#: `(?<![\w./$-])` is what makes the rewrite idempotent: it refuses to match the
+#: `bin/` already inside `$HARNESS_ROOT/bin/`, and refuses a path that is a
+#: segment of something longer (`foo/bin/`, `./bin/`, `/usr/bin/`).
+_HARNESS_PATH_RE = re.compile(
+    r"(?<![\w./$-])(" + "|".join(HARNESS_DIR_PREFIXES) + r")/"
+)
+_HARNESS_PATH_LEFTOVER_RE = _HARNESS_PATH_RE
+
+
+def harness_root() -> str:
+    """Absolute root of the assembled harness.
+
+    Overridable with `QUANT_HARNESS_ROOT`; otherwise read from
+    `quant-context.env`, which `daemon-harness.sh` writes at assembly time and
+    which records `QUANT_BIN` as `<root>/bin`. The fallback is this profile's
+    workspaces root, so a prompt can still be assembled off-box.
+    """
+    env = os.environ.get("QUANT_HARNESS_ROOT", "").strip()
+    if env:
+        return env.rstrip("/")
+    candidates = []
+    if os.environ.get("QUANT_CONTEXT_ENV"):
+        candidates.append(Path(os.environ["QUANT_CONTEXT_ENV"]))
+    candidates.append(
+        Path.home() / "multica_workspaces_desktop-api.multica.ai" / "quant-context.env"
+    )
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            for line in candidate.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("QUANT_BIN="):
+                    raw = line.split("=", 1)[1].strip().strip("'\"")
+                    if raw:
+                        return str(Path(raw).parent)
+        except OSError:
+            continue
+    return str(Path.home() / "multica_workspaces_desktop-api.multica.ai")
+
+
+def rewrite_harness_paths(text: str) -> str:
+    """`bin/ctx` -> `$HARNESS_ROOT/bin/ctx`. Idempotent."""
+    return _HARNESS_PATH_RE.sub(r"$HARNESS_ROOT/\1/", text)
+
+
 def assemble_prompt(agent_dir: Path, tiers: list[str]) -> str:
     """Prefixes in declared order, then the agent's own prompt.
 
     The concatenation is what Multica receives as `--instructions`. Keeping it
     here rather than in a template engine means the prompt a reader sees in
-    git is exactly the prompt the agent gets, modulo the join.
+    git is exactly the prompt the agent gets, modulo the join and the path
+    rewrite below.
+
+    The rewrite is not cosmetic. A relative `bin/`, `gate/`, `tools/` or
+    `rules/` path resolves against the agent's cwd — a per-run workdir — and
+    the harness does not live there. Left relative, the tools are unfindable
+    and a run invents its own, which is strictly worse than a hard failure.
     """
     parts: list[str] = []
     for tier in tiers:
@@ -247,7 +308,23 @@ def assemble_prompt(agent_dir: Path, tiers: list[str]) -> str:
         parts.append(f.read_text(encoding="utf-8").rstrip() + "\n")
     instr = agent_dir / "instructions.md"
     parts.append(instr.read_text(encoding="utf-8").rstrip() + "\n")
-    return "\n".join(parts)
+    text = rewrite_harness_paths("\n".join(parts))
+    text = text.replace("@HARNESS_ROOT@", harness_root())
+
+    # An unsubstituted path or token reaching Multica is the bug this rewrite
+    # exists to prevent, so it is a hard error here rather than a note.
+    leftover = _HARNESS_PATH_LEFTOVER_RE.search(text)
+    if leftover:
+        raise SyncError(
+            f"{agent_dir.name}: relative harness path survived assembly at "
+            f"{leftover.group(0)!r} — it must be rewritten to $HARNESS_ROOT/…"
+        )
+    if "@HARNESS_ROOT@" in text:
+        raise SyncError(
+            f"{agent_dir.name}: @HARNESS_ROOT@ was not substituted; "
+            f"resolved to {harness_root()!r}"
+        )
+    return text
 
 
 def load_agents() -> list[dict]:
