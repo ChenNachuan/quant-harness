@@ -124,6 +124,7 @@ tests/                            # 单元测试（python3 -I -m unittest discov
 | 装配契约与 prompt 预算 | [docs/features/assembly.md](docs/features/assembly.md) |
 | 信息载体（四类记录） | [docs/features/information-carriers.md](docs/features/information-carriers.md) |
 | 设计取舍 | [docs/decisions.md](docs/decisions.md) |
+| issue 描述体模板 | [docs/features/issue-template.md](docs/features/issue-template.md) |
 
 ## 实验与复盘
 

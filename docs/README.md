@@ -33,6 +33,7 @@
 | 装配契约与 prompt 预算 | [features/assembly.md](features/assembly.md) |
 | 信息载体（四类记录） | [features/information-carriers.md](features/information-carriers.md) |
 | 设计取舍 | [decisions.md](decisions.md) |
+| issue 描述体模板 | [features/issue-template.md](features/issue-template.md) |
 
 每篇 features 固定四段：**做什么**（拦哪个失效形状）· **怎么实现** · **对应哪些门** · **实测证据**。
 

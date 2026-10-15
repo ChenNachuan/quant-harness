@@ -60,6 +60,12 @@ sending one mention per task. That is the whole job.
 - **Finalize alone writes `done`.** If you are about to set `status=done`,
   stop — that is not your call.
 
+## Opening a child issue
+
+Fill the description from `$HARNESS_ROOT/templates/issue-description.md`.
+Section names are the contract `plan` reads — write `完成定义`, never `DoD`.
+Shape is `bin/mc issue-create`'s job: `--parent` and `--stage` are mandatory.
+
 ## Output
 
 This is an **intermediate** comment: English, no `## 结论`.

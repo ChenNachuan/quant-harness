@@ -46,10 +46,37 @@ for f in \
   harness/daemon/CLAUDE.md \
   harness/daemon/_COMPONENTS \
   harness/daemon/settings.json \
-  harness/daemon/env
+  harness/daemon/env \
+  templates/issue-description.md
 do
   [ -e "$f" ] && ok "$f exists" || bad "$f is missing"
 done
+
+# The issue description is what Plan reads to write ac_checklist and
+# assignment. Its section names are the contract between whoever opens the
+# issue and Plan — a renamed section is a field Plan silently stops reading,
+# and the failure shape is "Plan invented the acceptance criteria", which
+# nothing downstream can see. So the names are pinned here, not in prose.
+echo "issue template"
+IT=templates/issue-description.md
+if [ -f "$IT" ]; then
+  for s in '## 目标' '## 交付物' '## 完成定义' '## 边界' '## 红线'; do
+    if grep -qF "$s" "$IT"; then
+      ok "issue-template carries $s"
+    else
+      bad "issue-template-missing-$(printf '%s' "$s" | tr -d '# '): no $s section — Plan will read it as free prose"
+    fi
+  done
+  # "DoD" is the shorthand the template exists to retire. It resurfaces the
+  # moment anyone copies an older issue body forward.
+  if grep -qE '^#{1,4}[[:space:]]*DoD\b' "$IT"; then
+    bad "issue-template-uses-jargon: a DoD heading is in the template — say 完成定义"
+  else
+    ok "issue template says 完成定义, not DoD"
+  fi
+else
+  bad "issue-template-missing-entirely: $IT is gone, Plan has no section names to read"
+fi
 
 # ── 2. Executable bits ───────────────────────────────────────────────
 echo "exec bits"
