@@ -441,7 +441,7 @@ memory, which is what makes it idempotent and restartable.
 | `maybe-dispatch-next-dev` | dependency topology → the next dev to wake |
 | `maybe-dispatch-finalize` | everything merged → dispatch finalize |
 | `stuck-scan` | an in-flight run went quiet → poke it |
-| `finalize-stale-scan` | finalize kept failing → make it visible |
+| `finalize-stale-scan` | finalize 反复失败 → 幂等升人(G24 兜底) |
 
 Three rules it enforces that are really G1, G2 and G7 wearing different hats:
 
@@ -823,6 +823,8 @@ auditable. An agent declaring its own work finished is not.
 
 **对应文件.** `gates/g24_finalize_monopoly.py` · `agents/finalize/instructions.md` ·
 `bin/mc status` · `tools/trace_writer.py` (`pr_merged`, `writeback`).
+
+**兜底.** G24 把收口收成 finalize 独占后，引入了一个新失效模式：finalize 若不可达（不在 roster / runtime offline），issue 无声烂在 `in_review`。`bin/orch-reconcile finalize-stale-scan` 是这个缺口的兜底——扫 `finalize_dispatch_attempts >= 3` 的单，幂等升人（同 attempts 值只升一次）。attempts 只计「派不动 finalize」（基础设施不可达），不计「finalize 判不过」（质量门正常 bounce）。
 
 ## G25 — nobody works before someone plans
 

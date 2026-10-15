@@ -87,6 +87,7 @@ META_MR_ENTRIES = "mr_entries"
 META_ITER_PLAN = "mr_iteration_plan"
 META_FINALIZE_DISPATCH_SHA = "finalize_dispatch_sha"
 META_FINALIZE_ATTEMPTS = "finalize_dispatch_attempts"
+META_FINALIZE_STALE_LATCH = "finalize_stale_escalated_attempts"
 META_TASK_TYPE = "task_type"
 
 # Long-form mention is the only thing that wakes a worker. A bare @name posts
@@ -212,23 +213,54 @@ def is_stuck(updated_at_epoch: float | None, now_epoch: float, threshold_sec: in
     return (now_epoch - float(updated_at_epoch)) >= threshold_sec
 
 
-def find_finalize_stale(issues: list[dict], attempts_limit: int) -> list[dict]:
-    """Issues whose finalize dispatch has failed too many times.
+def _as_int(raw) -> int:
+    """metadata 值可能是 None / "" / "3" / 3。拿不到干净整数一律当 0。"""
+    if raw in (None, ""):
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
 
-    Dispatch failure is recoverable and gets retried on the next wake; past
-    the limit it is a human problem. This exists because an unreachable
-    finalize otherwise leaves an issue rotting silently in in_review.
+
+def next_attempts(metadata: dict) -> int:
+    """派单失败后 attempts 的下一个值。脏值当 0 起算，绝不抛。"""
+    return _as_int(metadata.get(META_FINALIZE_ATTEMPTS)) + 1
+
+
+def find_finalize_stale(issues: list[dict], attempts_limit: int) -> list[dict]:
+    """从 issues 里找「派 finalize 反复失败、已烂在 in_review」的单。
+
+    判据(三个全真才需升人):
+      1. status == "in_review"           只有卡在收口的才算
+      2. attempts >= threshold           偶发一次失败不升人
+      3. 首次升人(already==0) 或持续恶化(attempts >= already + threshold)
+
+    第 3 条用 threshold 间隔而非严格大于:attempts 每次 wake +1,
+    严格大于会在稳态下每个 wake 都触发一次升人——闩起不到去重作用。
+    用 threshold 间隔,升一次后要再积满一轮失败才二次升。
+
+    Returns: [{"issue_id", "attempts", "already_at", "need_escalate"}, ...]
     """
     out = []
     for i in issues:
+        # 防御式 status 过滤:key 存在且不匹配才拒;key 缺失时信调用方
+        # (list_issues 已按 REVIEW_STATE 过滤,冗余判断若遇到 key 改名会静默扫零)
+        _st = i.get("status") or i.get("state") or ""
+        if _st and _st != REVIEW_STATE:
+            continue
         meta = i.get("metadata") or {}
-        try:
-            attempts = int(meta.get(META_FINALIZE_ATTEMPTS) or 0)
-        except (TypeError, ValueError):
-            attempts = 0
-        if attempts >= attempts_limit:
-            out.append(i)
-    return out
+        attempts = _as_int(meta.get(META_FINALIZE_ATTEMPTS))
+        if attempts < attempts_limit:
+            continue
+        already = _as_int(meta.get(META_FINALIZE_STALE_LATCH))
+        out.append({
+            "issue_id": i.get("id"),
+            "attempts": attempts,
+            "already_at": already,
+            "need_escalate": already == 0 or attempts >= already + attempts_limit,
+        })
+    return [x for x in out if x["issue_id"]]
 
 
 def find_upstream_pin(mr_entries: list[dict], iteration: int | None) -> str | None:
@@ -447,26 +479,28 @@ def _post_comment_path() -> str | None:
 
 def add_comment(issue_id: str, body: str, *, terminal: bool = False,
                 action: str = "updated", agent: str = "orchestrator",
-                summary: str = "") -> None:
-    """Post a comment through the one sanctioned path.
+                summary: str = "") -> bool:
+    """Post a comment through the one sanctioned path. True when it landed.
 
     This used to shell `multica issue comment add` directly, which made it the
     only route around every comment gate — the length caps, the language rule
     and the mention check never saw a word of it. Going through post-comment
     is not tidiness; it is the difference between a rule and a suggestion.
 
-    Failure here must never abort the reconcile.
+    Failure here must never abort the reconcile — but the caller gets the
+    truth: a comment that did not land is not the same as one that did.
     """
     pc = _post_comment_path()
     if not pc:
-        return
+        return False
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False,
                                          encoding="utf-8") as fh:
             fh.write(body if body.endswith("\n") else body + "\n")
             path = fh.name
     except OSError:
-        return
+        return False
+    ok = False
     try:
         cmd = ["bash", pc, issue_id, "--content-file", path,
                "--agent", agent, "--action", action]
@@ -474,21 +508,23 @@ def add_comment(issue_id: str, body: str, *, terminal: bool = False,
             cmd.append("--terminal")
         if summary:
             cmd += ["--summary", summary]
-        subprocess.run(cmd, capture_output=True, text=True,
-                       timeout=_MULTICA_TIMEOUT, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=_MULTICA_TIMEOUT, check=False)
+        ok = proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
-        pass
+        ok = False
     finally:
         try:
             os.unlink(path)
         except OSError:
             pass
+    return ok
 
 
-def add_escalation(issue_id: str, body: str, summary: str) -> None:
-    """A terminal ask: Chinese, opens with a TL;DR, goes to a human."""
-    add_comment(issue_id, body, terminal=True, action="escalated",
-                agent="orchestrator", summary=summary)
+def add_escalation(issue_id: str, body: str, summary: str) -> bool:
+    """A terminal ask: Chinese, opens with a 结论, goes to a human. True when it landed."""
+    return add_comment(issue_id, body, terminal=True, action="escalated",
+                       agent="orchestrator", summary=summary)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -551,7 +587,7 @@ def action_reconcile_mr_merged(dry: bool) -> dict:
                 "delivery route; no merge_commit_sha recorded")
             add_escalation(
                 iss["id"],
-                "## TL;DR\n"
+                "## 结论\n"
                 f"PR {url} 合入了 `{base or 'unknown'}`，而不是 `{INTEGRATION_BRANCH}`。"
                 "这是违规合并，我没有写入 merge_commit_sha。\n\n"
                 "**需要你决定**：回滚该合并，或确认接受并让我按例外记录。",
@@ -592,54 +628,93 @@ def action_reconcile_mr_merged(dry: bool) -> dict:
             report["errors"].append(f"{iss.get('identifier') or iss['id']}: writeback failed: {exc}")
             continue
 
-        # Dispatch. The latch goes down only when the dispatch actually
-        # succeeded: a failed dispatch must retry on the next wake, a
-        # successful one must never fire twice.
-        ok = _dispatch_finalize(iss, sha)
-        if ok:
-            set_metadata(iss["id"], META_FINALIZE_DISPATCH_SHA, sha)
+        # Dispatch via the shared single point — 幂等/清零/累加只有一处.
+        outcome = dispatch_finalize(iss["id"], sha, meta,
+                                    reason="mr_merged", dry=False)
+        if outcome == "dispatched":
+            dispatched += 1
             report["dispatched"] += 1
-        else:
-            try:
-                attempts = int(meta.get(META_FINALIZE_ATTEMPTS) or 0) + 1
-            except (TypeError, ValueError):
-                attempts = 1
-            set_metadata(iss["id"], META_FINALIZE_ATTEMPTS, str(attempts))
+        elif outcome == "failed":
+            attempts = next_attempts(meta)
             add_comment(iss.get("id", ""),
-                        f"Reconcile: dispatching finalize failed (attempt {attempts}). "
-                        "It will be retried on the next wake.")
-            report["errors"].append(f"{iss.get('identifier') or iss['id']}: finalize dispatch failed")
+                        f"Reconcile: finalize dispatch FAILED (attempt {attempts}); "
+                        "will escalate if it keeps failing")
+            report["errors"].append(
+                f"{iss.get('identifier') or iss['id']}: finalize dispatch failed")
+        # outcome == "already": 幂等跳过,不留噪声
 
     return report
 
 
-def _dispatch_finalize(iss: dict, sha: str) -> bool:
-    """Wake finalize for a merge. True when the dispatch landed."""
+def dispatch_finalize(iid: str, sha: str, metadata: dict, reason: str,
+                      dry: bool = False) -> str:
+    """派 finalize 收口。单点，被两个入口共用。
+
+    幂等:同一 sha 已派过就不再派(finalize_dispatch_sha 闩)
+    成功:记 sha + del 清零 attempts(本单不再算滞留)
+    失败:累加 finalize_dispatch_attempts —— finalize-stale-scan 的数据源
+
+    Returns "dispatched" / "already" / "failed".
+    """
+    if dry:
+        print(f"[dry-run] would dispatch finalize for {iid} "
+              f"(sha={sha[:12] or 'EMPTY'})", file=sys.stderr)
+        return "dispatched"
+
+    if finalize_already_dispatched(metadata, sha):
+        return "already"
+
+    ok = _dispatch_finalize_by_id(iid, sha, reason)
+    if ok:
+        if sha:
+            try:
+                set_metadata(iid, META_FINALIZE_DISPATCH_SHA, sha)
+            except ReconcileError as exc:
+                print(f"[dispatch-finalize] sha latch write failed for {iid}: {exc}",
+                      file=sys.stderr)
+        # del 清零而非 set 0 —— 让 find_finalize_stale 的 _as_int 直接拿到 0,
+        # 也使 metadata 不残留历史噪声。闩和 counter 一起清,
+        # 否则残留的 latch 会推迟下一轮升人一个周期。
+        try:
+            set_metadata(iid, META_FINALIZE_ATTEMPTS, "")
+            set_metadata(iid, META_FINALIZE_STALE_LATCH, "")
+        except ReconcileError as exc:
+            print(f"[dispatch-finalize] clear failed for {iid}: {exc}",
+                  file=sys.stderr)
+        return "dispatched"
+
+    # 失败:累加 attempts。这是 finalize-stale-scan 唯一的数据源。
+    # 不累加,滞留单永远扫不出来,整条兜底链是死的。
+    attempts = next_attempts(metadata)
+    try:
+        set_metadata(iid, META_FINALIZE_ATTEMPTS, str(attempts))
+    except ReconcileError as exc:
+        print(f"[dispatch-finalize] attempts write failed for {iid}: {exc}",
+              file=sys.stderr)
+    return "failed"
+
+
+def _dispatch_finalize_by_id(iid: str, sha: str, reason: str) -> bool:
+    """发 mention 派 finalize。True = 派成功。"""
     body = (
-        f"Merge recorded (`{sha[:12]}`). Ready for close-out.\n\n"
+        f"Merge recorded (`{sha[:12] or 'N/A'}`). Ready for close-out.\n\n"
+        f"Reason: {reason}\n\n"
         "[@Finalize](mention://agent/__FINALIZE_UUID__) please run the hard gates "
         "and the AC judgement."
     )
-    # The mention UUID is resolved at dispatch time from the roster; a
-    # placeholder here would be a comment that wakes nobody.
     body = body.replace("__FINALIZE_UUID__", _resolve_agent_uuid("Finalize") or "")
     if not MENTION_RE.search(body):
-        # The mention UUID did not resolve — no server agent named `Finalize`.
-        # Silently returning False is what made every close-out land on a
-        # human: three failed attempts and then a quiet escalation. Say it,
-        # in the language the person reading it judges in.
         add_escalation(
-            iss.get("id", ""),
-            "## TL;DR\n"
+            iid,
+            "## 结论\n"
             "收口派单失败：找不到名为 `Finalize` 的 agent，mention 发不出去。\n\n"
             "**需要你决定**：在 Multica 建一条 `Finalize` 记录，或由你手工收口。",
             "finalize dispatch could not resolve a roster uuid",
         )
         return False
     try:
-        add_comment(iss.get("id", ""), body)
-        return True
-    except Exception:  # noqa: BLE001 - dispatch failure is reported, not fatal
+        return add_comment(iid, body)
+    except Exception:  # noqa: BLE001
         return False
 
 
@@ -696,20 +771,50 @@ def action_stuck_scan(dry: bool, now: float | None = None) -> dict:
 
 
 def action_finalize_stale_scan(dry: bool) -> dict:
-    """Make repeated finalize failures visible instead of merely logged."""
-    report: dict = {"action": "finalize-stale-scan", "scanned": 0, "stale": 0}
+    """扫 in_review 里派 finalize 反复失败的滞留单 → 升人(G24 兜底)。"""
+    report: dict = {"action": "finalize-stale-scan", "scanned": 0,
+                    "stale": 0, "escalated": 0, "ids": []}
     issues = list_issues(REVIEW_STATE)
     report["scanned"] = len(issues)
     stale = find_finalize_stale(issues, FINALIZE_STALE_ATTEMPTS)
     report["stale"] = len(stale)
-    report["ids"] = [i.get("identifier") or i.get("id") for i in stale]
-    if stale and not dry:
-        for i in stale:
-            add_comment(
-                i.get("id", ""),
-                f"Reconcile: finalize has been dispatched and failed "
-                f"{FINALIZE_STALE_ATTEMPTS}+ times on this issue. Escalating to a human.",
-            )
+    report["ids"] = [s["issue_id"] for s in stale]
+
+    to_escalate = [s for s in stale if s["need_escalate"]]
+    if not to_escalate:
+        return report  # 没有新恶化的单。已升过且未再恶化的被幂等门挡住,不重发
+
+    for s in to_escalate:
+        iid, attempts = s["issue_id"], s["attempts"]
+        if dry:
+            report["escalated"] += 1
+            continue
+        # 终局评论:读者是要排查的人 → 中文 + ## 结论,走唯一合法评论路径
+        body = (
+            "## 结论\n"
+            f"本单派 finalize 已连续失败 {attempts} 次，卡在 in_review 无法收口，需人工排查。\n\n"
+            "**最可能原因**：`finalize` 不在本 squad roster 内，或其 runtime offline，"
+            "派单请求无人可唤醒。\n\n"
+            "**人工三步**：\n"
+            "1. 确认 `finalize` 在 roster 内且 runtime online\n"
+            "2. 修好后本单会在下次对账自动重派；或用 `bin/gate-bypass` 带证据人工放行\n"
+            "3. 升级原因：G24 把收口收成 finalize 独占后，派不动会静默滞留，本告警把它暴露出来"
+        )
+        posted = add_escalation(iid, body,
+                                f"finalize dispatch failed {attempts}x, unreachable")
+        if posted:
+            report["escalated"] += 1
+            # 落门:记下"在 attempts=几 时升过人",下次同值不再发,涨了才再发。
+            # 只在 escalation 确实落地后才写 —— add_comment 失败是静默的,
+            # 写了闩就等于告诉自己"升过了",human 永远收不到。
+            try:
+                set_metadata(iid, META_FINALIZE_STALE_LATCH, str(attempts))
+            except ReconcileError as exc:
+                print(f"[finalize-stale] latch write failed for {iid}: {exc}",
+                      file=sys.stderr)
+        else:
+            report.setdefault("errors", []).append(
+                f"{iid}: escalation comment did not land; will retry")
     return report
 
 
@@ -735,13 +840,14 @@ def action_maybe_dispatch_finalize(dry: bool) -> dict:
         sha = meta.get(META_MERGE_SHA) or ""
         if finalize_already_dispatched(meta, sha) and sha:
             continue
-        if dry:
+        # 与 reconcile-mr-merged 共用同一派单单点,幂等/累加/清零逻辑只有一处
+        outcome = dispatch_finalize(iss["id"], str(sha), meta,
+                                    reason=reason, dry=dry)
+        if outcome == "dispatched":
             report["dispatched"] += 1
-            continue
-        if _dispatch_finalize(iss, str(sha)):
-            if sha:
-                set_metadata(iss["id"], META_FINALIZE_DISPATCH_SHA, str(sha))
-            report["dispatched"] += 1
+        elif outcome == "failed":
+            report.setdefault("errors", []).append(
+                f"{iss.get('identifier') or iss['id']}: finalize dispatch failed")
     return report
 
 
@@ -880,13 +986,46 @@ def self_test() -> int:
     check("fresh is not stuck", is_stuck(9_990, 10_000, 60), False)
     check("stale is stuck", is_stuck(9_000, 10_000, 60), True)
 
-    # stale finalize
-    check("attempts under limit are not stale",
-          [i["id"] for i in find_finalize_stale(
-              [{"id": "a", "metadata": {META_FINALIZE_ATTEMPTS: 2}}], 3)], [])
-    check("attempts at limit are stale",
-          [i["id"] for i in find_finalize_stale(
-              [{"id": "a", "metadata": {META_FINALIZE_ATTEMPTS: 3}}], 3)], ["a"])
+    # stale finalize — three conditions: in_review + over threshold + not yet escalated
+    def _child(iid, status, attempts=None, latch=None):
+        meta = {}
+        if attempts is not None:
+            meta[META_FINALIZE_ATTEMPTS] = attempts
+        if latch is not None:
+            meta[META_FINALIZE_STALE_LATCH] = latch
+        return {"id": iid, "status": status, "metadata": meta}
+
+    T = FINALIZE_STALE_ATTEMPTS
+    # finalize-unreachable-rots-in-review: 过阈值且从未升过 → 必须被抓
+    r = find_finalize_stale([_child("QU-1", "in_review", attempts=T)], T)
+    check("stale in_review is caught",
+          len(r) == 1 and r[0]["need_escalate"], True)
+    # below-threshold-not-escalated: 偶发一次失败不升人
+    check("below threshold is not stale",
+          find_finalize_stale([_child("QU-2", "in_review", attempts=T - 1)], T), [])
+    # not-in-review-is-not-stale: in_progress 归 stuck-scan 管
+    check("non in_review is not stale",
+          find_finalize_stale([_child("QU-3", "in_progress", attempts=T + 5)], T), [])
+    # already-escalated-same-attempts-no-refire: 同一 attempts 值只升一次
+    r = find_finalize_stale([_child("QU-4", "in_review", attempts=T, latch=T)], T)
+    check("already escalated same value is latched",
+          len(r) == 1 and not r[0]["need_escalate"], True)
+    # attempts-increased-but-below-gap: 涨了但不到 threshold 间隔,不复升
+    r = find_finalize_stale([_child("QU-5", "in_review", attempts=T + 2, latch=T)], T)
+    check("small growth does not re-escalate",
+          len(r) == 1 and not r[0]["need_escalate"], True)
+    # attempts-grew-by-full-threshold: 持续恶化(积满一轮)必须二次升
+    r = find_finalize_stale([_child("QU-5b", "in_review", attempts=T * 2, latch=T)], T)
+    check("escalation refires after full threshold gap",
+          len(r) == 1 and r[0]["need_escalate"], True)
+    # garbage-attempts-value-is-zero: 脏值当 0,不炸、不误升
+    check("garbage attempts is zero",
+          find_finalize_stale([_child("QU-6", "in_review", attempts="oops")], T), [])
+
+    # next_attempts / _as_int
+    check("next_attempts from empty is 1", next_attempts({}), 1)
+    check("next_attempts from garbage is 1", next_attempts({META_FINALIZE_ATTEMPTS: "oops"}), 1)
+    check("next_attempts increments", next_attempts({META_FINALIZE_ATTEMPTS: "2"}), 3)
 
     # dispatch mention: three failure modes that all look fine in review
     good = "go [@Dev](mention://agent/aaaaaaaa-1111-1111-1111-111111111111) please"
