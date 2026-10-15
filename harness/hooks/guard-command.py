@@ -16,6 +16,7 @@ about **command position** rather than about the text appearing anywhere:
 Both must separate a real call from the string appearing as data:
 
     deny   multica issue status QUANT-1 done
+    deny   multica issue create --title x --parent K --stage 2
     deny   FOO=bar multica issue get X
     deny   x && multica squad activity …
     deny   $(multica issue list)
@@ -23,7 +24,10 @@ Both must separate a real call from the string appearing as data:
     allow  grep multica README.md
     allow  echo multica
     allow  bin/mc status QUANT-1 done
+    allow  bin/mc issue-create --title x --parent QUANT-3 --stage 2
+    allow  bin/mc children QUANT-3
     allow  gh pr create --base develop --title "x"
+    allow  git push origin --delete agent/dev/x
     allow  python3 -c "import multica"
 
 So the matcher tokenises the command, drops quoted strings and comments, then
@@ -168,9 +172,12 @@ def self_test() -> int:
         ("nohup multica issue get K &", "raw-multica"),
         ("/usr/local/bin/multica issue get K", "raw-multica"),
         ("multica issue comment add K --content-file ./r.md", "raw-multica"),
+        ("multica issue create --title x --parent K --stage 2", "raw-multica"),
         ("grep multica README.md", ""),
         ("echo multica", ""),
         ("bin/mc status QUANT-1 done", ""),
+        ("bin/mc issue-create --title x --parent QUANT-3 --stage 2", ""),
+        ("bin/mc children QUANT-3", ""),
         ("python3 -c \"import multica\"", ""),
         ("cat multica.txt", ""),
         ("command -v multica", ""),
@@ -183,6 +190,7 @@ def self_test() -> int:
         ("gh pr create --base develop --title x", ""),
         ("gh pr view 12 --json state", ""),
         ("git push origin HEAD:refs/heads/develop", ""),
+        ("git push origin --delete agent/dev/QUANT-18-x", ""),
     ]
     failed = 0
     for cmd, want in cases:

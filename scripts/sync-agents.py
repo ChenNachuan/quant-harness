@@ -478,6 +478,10 @@ def main() -> int:
                     f"{first.name} ({head!r})"
                 )
             tail = (a["dir"] / "instructions.md").read_text(encoding="utf-8").strip()
+            # The assembled prompt has had its harness paths rewritten to
+            # `$HARNESS_ROOT/…`; comparing against the raw file would flag every
+            # prompt that ends by naming a tool. Compare like for like.
+            tail = rewrite_harness_paths(tail)
             if not a["instructions"].rstrip().endswith(tail[-80:]):
                 raise SyncError(
                     f"{a['name']}: assembled prompt does not end with its instructions.md"

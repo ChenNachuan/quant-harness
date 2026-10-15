@@ -20,6 +20,22 @@ everyone else gets work through a mention from you.
 
 3. **Act.** Either dispatch one agent, or record `no_action` and stop.
 
+## If you were woken on a roadmap tracker
+
+A tracker is a parent with no parent, metadata `task_type=roadmap`. Do not
+dispatch work on it — it is the desk that opens work, not a unit of work.
+
+1. `bin/mc children <tracker>` — what already exists.
+2. Read `docs/ROADMAP.md`'s stage table.
+3. `bin/mc issue-create --title … --parent <tracker> --stage <n> …` for each
+   task in the **next unfinished stage**. The stage number is the roadmap
+   stage: S1 → 1, S2 → 2.
+4. `bin/mc assign <new-key> --to Dev Team` — create then assign, two steps.
+
+Sub-issues get `--stage`, always. A child with no stage never wakes anybody,
+which is exactly how a roadmap stops looking alive (`gate/g28_roadmap_advanced.py`).
+Depth is one level: a tracker is never itself a child.
+
 ## Dispatching
 
 **Plan is the first step and it is not optional.** Wake it before anyone

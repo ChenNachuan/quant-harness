@@ -10,6 +10,8 @@ is `exit 2`.
 
     bin/mc issue-get    <key>
     bin/mc comment-list <key> [read flags]
+    bin/mc children     <key>
+    bin/mc issue-create --title ... --parent <key> --stage <n> [...]
     bin/mc status       <key> <status> [--start]
     bin/mc assign       <key> --to <name> [--start]
     bin/mc metadata     <key> set <k> <v> | del <k>
@@ -18,6 +20,21 @@ is `exit 2`.
 
 Anything else prints the closed set and exits 2 — the same refusal style as
 `tools/trace_writer.ACTION_SCHEMA`.
+
+`issue-create` is the one write that makes a new record, and it is narrow on
+purpose. It only ever opens a **child** of an existing issue, it always takes
+a `--stage`, and its parent may not itself be a child. Three refusals, three
+reasons:
+
+- no `--parent` — top-level issues are opened by a person, not by an agent.
+- no `--stage` — an unstaged child never wakes anybody. QUANT-3's eleven
+  children all sat in `unstaged` and the roadmap simply stopped; the platform
+  rule is "the parent assignee is woken only when every sub-issue in a stage
+  finishes", so a child with no stage has no wake point at all.
+- a parent that has a parent — that is the PAS-37 -> 40 -> 42 nesting accident.
+
+`--assignee` is deliberately absent: create, then `mc assign`, two steps.
+`--allow-duplicate` stays unreachable.
 
 `multica` is resolved only when a command is actually run, so every gate and
 every fixture here works without a login. `--output json` is accepted on the
@@ -28,6 +45,7 @@ one that wants to create a record cannot.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -49,6 +67,19 @@ VERBS = {
                   "--thread", "--tail", "--recent", "--since", "--full",
                   "--before", "--before-id"},
         "impl": ["issue", "comment", "list"],
+    },
+    "children": {
+        "help": "list an issue's sub-issues grouped by stage",
+        "positionals": ["key"],
+        "flags": {"--output", "--json"},
+        "impl": ["issue", "children"],
+    },
+    "issue-create": {
+        "help": "open a CHILD issue (needs --parent and --stage; never a top-level issue)",
+        "positionals": [],
+        "flags": {"--title", "--description-file", "--parent", "--stage",
+                  "--status", "--priority", "--output", "--json"},
+        "impl": ["issue", "create"],
     },
     "status": {
         "help": "set the issue status (does not start a run unless --start)",
@@ -92,8 +123,65 @@ VALUE_FLAGS = {
     "--output", "--key", "--value", "--type", "--to", "--to-id",
     "--thread", "--tail", "--recent", "--since", "--before",
     "--before-id", "--reason",
+    "--title", "--description-file", "--parent", "--stage", "--priority",
 }
 META_OPS = {"set": "set", "del": "delete", "delete": "delete"}
+
+
+def create_shape_error(title, parent, stage) -> str | None:
+    """Pure pre-flight for `issue-create`. Returns a reason, or None when ok.
+
+    Kept pure so the refusals are testable without a login and without a
+    server: the three mistakes this verb exists to stop are all visible in the
+    arguments themselves.
+    """
+    if not title or not str(title).strip():
+        return "issue-create needs --title"
+    if not parent or not str(parent).strip():
+        return ("issue-create needs --parent — top-level issues are opened by "
+                "a person, not by an agent")
+    if stage is None or str(stage).strip() == "":
+        return ("issue-create needs --stage — a child with no stage never "
+                "wakes its parent")
+    try:
+        n = int(str(stage).strip())
+    except (TypeError, ValueError):
+        return f"--stage must be an integer >= 1, got {stage!r}"
+    if n < 1:
+        return f"--stage must be an integer >= 1, got {stage!r}"
+    return None
+
+
+def parent_is_nested(parent_record) -> bool:
+    """True when the parent is itself a child — the nesting accident.
+
+    `parent_record` is the decoded `issue get` payload. A missing or unreadable
+    record returns False: a lookup failure must not be mistaken for "safe to
+    nest", so the caller reports it separately.
+    """
+    if not isinstance(parent_record, dict):
+        return False
+    return bool(parent_record.get("parent_issue_id"))
+
+
+def fetch_issue_json(mc: str, key: str) -> dict | None:
+    """`multica issue get <key> --output json`, decoded. None on any failure."""
+    try:
+        proc = subprocess.run(
+            [mc, "issue", "get", key, "--output", "json"],
+            check=False, capture_output=True, text=True,
+        )
+    except OSError:
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(data, list):
+        data = data[0] if data else None
+    return data if isinstance(data, dict) else None
 
 
 class McError(Exception):
@@ -142,6 +230,15 @@ def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]
                 refuse("metadata del needs --key")
             out += ["delete", "--key", args.key]
         return out + extra
+
+    if verb == "issue-create":
+        err = create_shape_error(getattr(args, "title", None),
+                                 getattr(args, "parent", None),
+                                 getattr(args, "stage", None))
+        if err:
+            refuse(err)
+        if getattr(args, "status", None) and args.status not in STATUS_VALUES:
+            refuse(f"status must be one of {sorted(STATUS_VALUES)}, got {args.status!r}")
 
     if verb == "status" and args.status not in STATUS_VALUES:
         refuse(f"status must be one of {sorted(STATUS_VALUES)}, got {args.status!r}")
@@ -208,6 +305,23 @@ def main(argv: list[str] | None = None) -> int:
     except McError as exc:
         print(f"mc: {exc}", file=sys.stderr)
         return 2
+
+    # Depth guard, live: a parent that is itself a child would nest. A lookup
+    # failure is not a pass — it is a refusal, because "could not check" is
+    # exactly the state in which PAS-37 -> 40 -> 42 happened.
+    if verb == "issue-create":
+        parent_key = str(ns.parent)
+        record = fetch_issue_json(mc, parent_key)
+        if record is None:
+            print(f"mc: cannot read parent {parent_key!r} — refusing to create "
+                  f"a child under an unverified parent", file=sys.stderr)
+            return 2
+        if parent_is_nested(record):
+            grand = record.get("parent_issue_id")
+            print(f"mc: parent {parent_key!r} is itself a child of {grand!r} — "
+                  f"issue-create allows exactly one level of nesting",
+                  file=sys.stderr)
+            return 2
 
     return subprocess.run([mc, *argv_out], check=False).returncode
 
