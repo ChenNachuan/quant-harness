@@ -232,6 +232,8 @@ metadata · activity · runs
 
 **allow-list 而不是 deny-list**——deny 列表每当地方 CLI 加一个 verb 就多一个洞。
 
+`metadata` 的形态是 `mc metadata <issue> set|del --key <k> [--value <v>]`：**issue 号和 metadata 键是两个东西**，前者是位置参数、后者是 `--key`。两者曾共用同一个 argparse dest，flag 静默覆盖了位置参数，于是每一次写入都写错地方——这条夹具现在钉着 argv 形状本身。
+
 `issue-create` 是唯一能造记录的 verb，窄到三重拒绝：
 
 1. **不带 `--parent` → 拒**。顶层 issue 由人开，不由 agent 开。
@@ -351,7 +353,7 @@ G21 管预算：`_prefix.*` ≤ 5120B、`instructions.md` ≤ 4096B、拼接 ≤
 |---|---|---|
 | 子 issue vs 单工单迭代 | **按层级分** | roadmap 层用真 `--parent`+`--stage`；issue 内层用 `mr_iteration`。混用会让 handoff 成本 ×N 且终态归属不清 |
 | 二审要不要新 agent | **不要，ocr 当门** | 独立性要的是新上下文不是新座位；外层再套一层 LLM 是纯冗余 |
-| 17 个门用 gate 还是 hook | **gate 为主** | 质量控制要细粒度 + 可测 + 能指路；hook 只补「能不能溜」这一个缺口 |
+| 门用 gate 还是 hook | **gate 为主** | 质量控制要细粒度 + 可测 + 能指路；hook 只补「能不能溜」这一个缺口 |
 | `backfill` 要不要专门角色 | **不设** | 真要防回刷出事，该加的是 G18 旁边的数据完整性门，不是「一个专门的人」。靠专家这种信任关系，正是本项目反对的 |
 | helper 角色 | **不设** | 职责模糊的万能 agent 违反 one-task 原则，契约化编排最怕它 |
 | 文档与 gate 打架 | **gate 是对的** | 散文没有后果 |

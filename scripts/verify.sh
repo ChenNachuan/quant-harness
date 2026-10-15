@@ -1101,6 +1101,52 @@ printf '%s\n' "$MC_GUARD" | while read -r l; do
   if [ -n "$l" ]; then note "$l"; fi
 done
 
+MC_META="$(python3 -I -c '
+import sys, argparse
+sys.path.insert(0, "harness/bin")
+import mc
+spec = mc.VERBS["metadata"]
+p = argparse.ArgumentParser(add_help=False)
+for name in sorted(spec["flags"]):
+    p.add_argument(name, dest=name.lstrip("-").replace("-", "_"), default=None)
+for pos in spec["positionals"]:
+    p.add_argument(pos, nargs="?")
+bad = 0
+def want(label, argv, expected):
+    global bad
+    ns, _ = p.parse_known_args(argv)
+    try:
+        got = mc.build_argv("metadata", spec, ns, [])
+    except SystemExit:
+        got = "REFUSED"
+    ok = (got == expected)
+    print("%s %s -> %s" % ("ok  " if ok else "FAIL", label, got))
+    if not ok:
+        bad += 1
+
+# The issue key and the metadata key are different things. When both landed
+# on the same argparse dest the flag silently overwrote the positional and
+# every write went to the wrong place — the verb had never worked.
+want("metadata set argv",
+     ["QUANT-3", "set", "--key", "task_type", "--value", "roadmap"],
+     ["issue", "metadata", "set", "QUANT-3",
+      "--key", "task_type", "--value", "roadmap"])
+want("metadata delete argv",
+     ["QUANT-3", "del", "--key", "task_type"],
+     ["issue", "metadata", "delete", "QUANT-3", "--key", "task_type"])
+want("metadata refuses no issue", ["set", "--key", "k", "--value", "v"], "REFUSED")
+want("metadata refuses unknown op",
+     ["QUANT-3", "frob", "--key", "k", "--value", "v"], "REFUSED")
+want("metadata refuses set without value",
+     ["QUANT-3", "set", "--key", "k"], "REFUSED")
+want("metadata refuses delete without key", ["QUANT-3", "del"], "REFUSED")
+raise SystemExit(1 if bad else 0)
+' 2>&1)" && ok "mc metadata argv is correct and its dests do not collide" \
+  || bad "mc metadata argv fixtures failed"
+printf '%s\n' "$MC_META" | while read -r l; do
+  if [ -n "$l" ]; then note "$l"; fi
+done
+
 MCOUT="$(bash harness/bin/mc 2>&1 || true)"
 for want in issue-get comment-list children issue-create status assign metadata activity runs; do
   printf '%s' "$MCOUT" | grep -q "$want" \

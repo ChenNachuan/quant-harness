@@ -97,7 +97,10 @@ VERBS = {
     },
     "metadata": {
         "help": "read or write one metadata key",
-        "positionals": ["key", "op"],
+        # `issue` is the issue key. It is deliberately NOT called `key`: the
+        # flag `--key` names the metadata key, and argparse would otherwise
+        # put both on the same dest and let one overwrite the other.
+        "positionals": ["issue", "op"],
         "flags": {"--key", "--value", "--type", "--output", "--json"},
         "impl": ["issue", "metadata"],
     },
@@ -210,26 +213,33 @@ def refuse(msg: str) -> "None":
 
 def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]) -> list[str]:
     """Turn the closed shape into the underlying multica command."""
-    out = list(spec["impl"])
-
-    for pos in spec["positionals"]:
-        out.append(str(getattr(args, pos.replace("-", "_"))))
-
+    # `issue metadata` puts the subcommand before the issue id
+    # (`issue metadata set <id> --key --value`), so it builds its own argv
+    # instead of falling through the generic positional append below.
     if verb == "metadata":
-        op = META_OPS.get(str(args.op))
+        op = META_OPS.get(str(args.op or ""))
         if not op:
             refuse(f"metadata op must be one of {sorted(META_OPS)}, got {args.op!r}")
+        issue = str(getattr(args, "issue", "") or "")
+        if not issue:
+            refuse("metadata needs the issue key")
+        out = list(spec["impl"]) + [op, issue]
         if op == "set":
             if not args.key or args.value is None:
                 refuse("metadata set needs --key and --value")
-            out += ["set", "--key", args.key, "--value", str(args.value)]
+            out += ["--key", args.key, "--value", str(args.value)]
             if args.type:
                 out += ["--type", args.type]
         else:
             if not args.key:
-                refuse("metadata del needs --key")
-            out += ["delete", "--key", args.key]
+                refuse("metadata delete needs --key")
+            out += ["--key", args.key]
         return out + extra
+
+    out = list(spec["impl"])
+
+    for pos in spec["positionals"]:
+        out.append(str(getattr(args, pos.replace("-", "_"))))
 
     if verb == "issue-create":
         err = create_shape_error(getattr(args, "title", None),
