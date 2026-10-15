@@ -186,7 +186,7 @@ enough and neither is one reviewer's. `bin/third-party-review` runs `ocr`
 against the diff and records the second `review_verdict`. Do not grade the
 change yourself and call it a second opinion — `gate/g19_thirdparty_review.py`
 checks the sources are different.
-`rules/agent-quantities-principles.md` states what the seventeen gates refuse.
+`rules/agent-quantities-principles.md` states what the gates refuse.
 They are executable, and a gate that fails is a real failure — fix the fact
 rather than the wording.
 

@@ -865,6 +865,58 @@ turns it into something a person can open.
 **对应文件.** `gate/g26_delivery_shipped.py` · `bin/mc` ·
 `tools/trace_writer.py` (`code_changed`, `pr_created`, `pr_merged`).
 
+## G27 — the branch a PR came from is gone once the PR is in
+
+**拦什么.** A `pr_merged` whose source branch has no `branch_deleted` · a
+`branch_deleted` from an actor that is not `finalize` or `human`.
+
+**怎么实现.** Sixteen merged pull requests on the product repo left sixteen
+`agent/*` branches behind. Nothing deleted them: `finalize` ran
+`gh pr merge --merge` and stopped. The repo filled with the husks of
+delivered work, and after a few weeks nobody could tell a live branch from a
+corpse without checking each one's PR by hand.
+
+Deleting is an action with evidence, like merging. `pr_created` already
+carries `source_branch`, so there is no ambiguity about which ref is in
+question. Order is merge → delete → `pr_merged` → `done`; this gate asks the
+simpler question, which is whether anyone cleaned up at all.
+
+`gate/finalize.py`'s H1 does the live cross-check: it fetches `headRefName`
+and asks the GitHub API whether the ref still exists. G27 reads the trace;
+H1 confirms the ref really disappeared. A human tidying up by hand is
+recorded as `human`, which is honest.
+
+**对应文件.** `gate/g27_branch_cleaned.py` · `gate/finalize.py` (`H1`) ·
+`agents/finalize/instructions.md` · `tools/trace_writer.py` (`branch_deleted`).
+
+## G28 — a stage that finished opens the next one
+
+**拦什么.** A fully-`done` stage whose successor stage has no sub-issues.
+
+**怎么实现.** QUANT-3 held eleven development sub-issues cut from the
+roadmap. They all completed. The roadmap stopped. Nothing looked wrong — the
+children were `done`, the parent was `done`, and every check on the way out
+was green.
+
+Two facts made it invisible. The children were created without `--stage`, so
+they all sat in `unstaged` and the platform's stage barrier never had a wake
+point; and nothing anywhere asked "a stage finished — where is the next
+one?" The first is fixed at creation time — `bin/mc issue-create` refuses a
+child with no `--stage`. This gate is the second.
+
+Stated as an absence, like G25, because that is the only shape that catches
+it. A finished stage with no successor is a finding, not a rest state. The
+last stage of the roadmap is a legitimate end and is not a gap.
+
+The gate reads a `roadmap_children` snapshot (`{stages, known_stages}`) from
+a `writeback`, so the decision is made from recorded facts. With no snapshot
+on record it passes honestly — a run that is not driving a roadmap has
+nothing to advance, and inventing a gap would bounce every ordinary run.
+
+**对应文件.** `gate/g28_roadmap_advanced.py` · `bin/mc issue-create` ·
+`agents/orchestrator/instructions.md` (tracker branch) ·
+`tools/trace_writer.py` (`writeback`).
+
 ## Adding a gate
 
 1. Write `gate/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,

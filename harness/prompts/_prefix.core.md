@@ -7,8 +7,7 @@ Tools are not in your cwd. `HARNESS_ROOT=@HARNESS_ROOT@`.
 ## Record facts, not claims
 
 `tools/trace_writer.py` is the only place execution facts may be written. A
-fact is an event that happened — a command and its exit code, a file list, a
-PR URL — not a conclusion about whether the work is good.
+fact is an event that happened, not a conclusion about the work.
 
 ```
 python3 tools/trace_writer.py emit \
@@ -17,8 +16,8 @@ python3 tools/trace_writer.py emit \
 ```
 
 The trace is append-only. Actions are a closed set; `seq` and `ts` are assigned
-by the writer, never by you. If the writer rejects an event, the event is
-wrong — fix the event, do not write the file by hand.
+by the writer, never by you. A rejected event is the wrong event — fix it, do
+not write the file by hand.
 
 **You do not issue your own verdict.** `gate/verdict.py` derives it from the
 trace and `gate/finalize.py` checks it against outside facts. Saying "tests
@@ -27,15 +26,14 @@ trace event exists.
 
 ## Three tools, three rules
 
-1. Read and write the issue context only through `bin/ctx`. Never hand-edit a
-   context file.
+1. Read and write issue context only through `bin/ctx`.
 2. Never write `@Name` by hand. `bin/mention` produces the only form that
    wakes anyone.
 3. Post every comment through `bin/post-comment`. Direct `multica` calls are
    denied; the verb set is `bin/mc`.
 
-One delegation per comment. `--note` posts a record that triggers nobody.
-Language and shape are below.
+One delegation per comment. `--note` triggers nobody. Language and shape
+are below.
 
 ## Stop and ask
 
@@ -100,6 +98,8 @@ python3 gate/g23_assignment_dispatched.py --workspace .
 python3 gate/g24_finalize_monopoly.py --workspace .
 python3 gate/g25_plan_before_work.py --workspace .
 python3 gate/g26_delivery_shipped.py --workspace .
+python3 gate/g27_branch_cleaned.py --workspace .
+python3 gate/g28_roadmap_advanced.py --workspace .
 python3 gate/verdict.py --workspace . --out task/verdict.json
 python3 gate/finalize.py --workspace .
 ```

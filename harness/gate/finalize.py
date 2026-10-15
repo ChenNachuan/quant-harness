@@ -147,7 +147,7 @@ def _gh_pr(url: str) -> dict | None:
     try:
         out = subprocess.run(
             ["gh", "pr", "view", num, "--repo", f"{owner}/{repo}",
-             "--json", "baseRefName,isDraft,state,mergeCommit"],
+             "--json", "baseRefName,headRefName,isDraft,state,mergeCommit"],
             capture_output=True, text=True, timeout=20, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -160,6 +160,28 @@ def _gh_pr(url: str) -> dict | None:
         return None
 
 
+def _branch_exists(owner: str, repo: str, branch: str) -> bool | None:
+    """True / False for a known answer, None when the lookup could not run.
+
+    `gh api` 404s on a missing ref and exits non-zero, same as an auth
+    failure — so None is reported as unverified rather than guessed.
+    """
+    if not (shutil.which("gh") and branch):
+        return None
+    try:
+        out = subprocess.run(
+            ["gh", "api", f"repos/{owner}/{repo}/branches/{branch}"],
+            capture_output=True, text=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode == 0:
+        return True
+    if "Not Found" in (out.stderr or "") or out.returncode == 1:
+        return False
+    return None
+
+
 def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
     prs = _lib.events_with(events, "pr_created")
     if not prs:
@@ -167,12 +189,16 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
                 "evidence": "no PR opened in this run"}
     merged = {str((e.get("data") or {}).get("url", "")) for e in _lib.events_with(events, "pr_merged")}
     handed = _lib.has(events, "handoff_enqueued")
+    cleaned = {str((e.get("data") or {}).get("branch", "")).strip()
+               for e in _lib.events_with(events, "branch_deleted")}
+    cleaned.discard("")
     problems, notes = [], []
 
     for e in prs:
         d = e.get("data") or {}
         url = str(d.get("url", ""))
         target = str(d.get("target_branch", "")).strip()
+        source = str(d.get("source_branch", "")).strip()
 
         if not PR_URL_RE.match(url):
             problems.append(f"PR url {url!r} is not a GitHub pull request URL")
@@ -184,8 +210,10 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
         if live is None:
             notes.append(f"{url}: UNVERIFIED (gh unavailable or unreachable)")
         else:
+            head = str(live.get("headRefName", "")).strip()
             notes.append(f"{url}: verified state={live.get('state')} "
-                         f"base={live.get('baseRefName')} draft={live.get('isDraft')}")
+                         f"base={live.get('baseRefName')} head={head or '?'} "
+                         f"draft={live.get('isDraft')}")
             if live.get("isDraft"):
                 problems.append(f"PR {url} is still a draft")
             if not _lib.base_is_deliverable(str(live.get("baseRefName", ""))):
@@ -194,6 +222,21 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
                     f"not {_lib.INTEGRATION_BRANCH} or a release/* branch")
             if str(live.get("state", "")).lower() != "merged" and not handed:
                 problems.append(f"PR {url} is not merged and nothing was handed off")
+
+            # A merged PR's source branch should be gone. G27 checks the trace;
+            # this is the live cross-check that the ref really disappeared.
+            if str(live.get("state", "")).lower() == "merged":
+                ref = head or source
+                if ref and ref not in cleaned:
+                    owner_repo = re.match(
+                        r"https://github\.com/([^/]+)/([^/]+)/pull/", url)
+                    if owner_repo:
+                        still = _branch_exists(owner_repo.group(1),
+                                               owner_repo.group(2), ref)
+                        if still:
+                            problems.append(
+                                f"PR {url} is merged but branch {ref!r} still "
+                                f"exists and no branch_deleted is on record")
 
         if url not in merged and not handed:
             problems.append(f"PR {url} has no pr_merged event and no handoff")

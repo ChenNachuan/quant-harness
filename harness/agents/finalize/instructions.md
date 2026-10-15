@@ -27,20 +27,35 @@ so, then land it.
    it is the issue's own close-out — not a production operation, so G18 does
    not gate it:
    ```bash
-   gh pr merge <n> --repo <owner>/<repo> --merge
+   gh pr merge <n> --repo <owner>/<repo> --merge --delete-branch
    ```
    Agent PRs land on `develop`; a PR that landed anywhere else is a
    violation and you escalate rather than merge it.
 
-4. **Record and close.**
+4. **Delete the branch every PR came from.** `--delete-branch` handles the one
+   you just merged. A run that opened several PRs has several source branches
+   and each one needs cleaning, so walk the trace and remove whatever is left:
+   ```bash
+   git -C <repo> push origin --delete <source_branch>
+   ```
+   Idempotent by design: a branch that is already gone is success, not
+   failure. `gate/g27_branch_cleaned.py` refuses a merge whose branch was left
+   behind. Sixteen merged PRs once left sixteen `agent/*` branches in the
+   product repo — that is what this step exists to prevent.
+
+5. **Record and close.**
    ```bash
    python3 tools/trace_writer.py emit --workspace . --phase P7 \
      --actor finalize --action pr_merged \
      --data '{"url":"…","merge_commit_sha":"…"}'
+   python3 tools/trace_writer.py emit --workspace . --phase P7 \
+     --actor finalize --action branch_deleted \
+     --data '{"branch":"<source_branch>","url":"…"}'
    bin/mc status <key> done
    ```
+   `branch_deleted` is evidence, not bookkeeping. One per source branch.
 
-5. **Post the terminal comment** — the last one on the issue.
+6. **Post the terminal comment** — the last one on the issue.
 
 ## Output
 
@@ -72,3 +87,5 @@ in the language the reader of that bounce uses.
   human decision, not yours.
 - Don't re-review the diff. Two independent verdicts already did that.
 - Don't write `done` before the merge is recorded. The order is the evidence.
+- Don't leave the source branch behind. Deleting it is part of landing the
+  change, and `gate/g27_branch_cleaned.py` says so.

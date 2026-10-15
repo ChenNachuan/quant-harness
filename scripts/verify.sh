@@ -1037,8 +1037,118 @@ if bash harness/bin/mc issue-get >/dev/null 2>&1; then
 else
   ok "mc refuses a missing positional"
 fi
+
+# `issue-create` is the only verb that makes a record, and it is narrow on
+# purpose. Three refusals, three reasons: no `--parent` (top-level issues are
+# opened by people), no `--stage` (a child with no stage never wakes anybody —
+# QUANT-3's eleven children all sat in `unstaged` and the roadmap stopped), and
+# a parent that is itself a child (the PAS-37 -> 40 -> 42 nesting accident).
+if bash harness/bin/mc issue-create --title x --stage 2 >/dev/null 2>&1; then
+  bad "mc issue-create accepted a child with no --parent"
+else
+  ok "mc issue-create refuses a child with no --parent"
+fi
+if bash harness/bin/mc issue-create --title x --parent QUANT-3 >/dev/null 2>&1; then
+  bad "mc issue-create accepted a child with no --stage"
+else
+  ok "mc issue-create refuses a child with no --stage"
+fi
+if bash harness/bin/mc issue-create --title x --parent QUANT-3 --stage 0 >/dev/null 2>&1; then
+  bad "mc issue-create accepted --stage 0"
+else
+  ok "mc issue-create refuses --stage < 1"
+fi
+if bash harness/bin/mc issue-create --title x --parent QUANT-3 --stage abc >/dev/null 2>&1; then
+  bad "mc issue-create accepted a non-integer --stage"
+else
+  ok "mc issue-create refuses a non-integer --stage"
+fi
+if bash harness/bin/mc issue-create --title x --parent QUANT-3 --stage 2 --assignee Dev >/dev/null 2>&1; then
+  bad "mc issue-create accepted --assignee (create then assign is two steps)"
+else
+  ok "mc issue-create refuses --assignee"
+fi
+MC_GUARD="$(python3 -I -c '
+import sys
+sys.path.insert(0, "harness/bin")
+import mc
+bad = 0
+def want(label, got, expected):
+    global bad
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad += 1
+
+want("shape: a well-formed child is accepted",
+     mc.create_shape_error("T", "QUANT-3", "2"), None)
+want("shape: no parent refused",
+     bool(mc.create_shape_error("T", None, "2")), True)
+want("shape: no stage refused",
+     bool(mc.create_shape_error("T", "QUANT-3", None)), True)
+want("shape: stage 0 refused",
+     bool(mc.create_shape_error("T", "QUANT-3", "0")), True)
+want("nesting: a parent that is a child is refused",
+     mc.parent_is_nested({"parent_issue_id": "x"}), True)
+want("nesting: a top-level parent is allowed",
+     mc.parent_is_nested({"parent_issue_id": None}), False)
+want("nesting: an unreadable record is not a pass",
+     mc.parent_is_nested({"parent_issue_id": "x"}), True)
+raise SystemExit(1 if bad else 0)
+' 2>&1)" && ok "mc issue-create guards are pure and correct" \
+  || bad "mc issue-create guard fixtures failed"
+printf '%s\n' "$MC_GUARD" | while read -r l; do
+  if [ -n "$l" ]; then note "$l"; fi
+done
+
+MC_META="$(python3 -I -c '
+import sys, argparse
+sys.path.insert(0, "harness/bin")
+import mc
+spec = mc.VERBS["metadata"]
+p = argparse.ArgumentParser(add_help=False)
+for name in sorted(spec["flags"]):
+    p.add_argument(name, dest=name.lstrip("-").replace("-", "_"), default=None)
+for pos in spec["positionals"]:
+    p.add_argument(pos, nargs="?")
+bad = 0
+def want(label, argv, expected):
+    global bad
+    ns, _ = p.parse_known_args(argv)
+    try:
+        got = mc.build_argv("metadata", spec, ns, [])
+    except SystemExit:
+        got = "REFUSED"
+    ok = (got == expected)
+    print("%s %s -> %s" % ("ok  " if ok else "FAIL", label, got))
+    if not ok:
+        bad += 1
+
+# The issue key and the metadata key are different things. When both landed
+# on the same argparse dest the flag silently overwrote the positional and
+# every write went to the wrong place — the verb had never worked.
+want("metadata set argv",
+     ["QUANT-3", "set", "--key", "task_type", "--value", "roadmap"],
+     ["issue", "metadata", "set", "QUANT-3",
+      "--key", "task_type", "--value", "roadmap"])
+want("metadata delete argv",
+     ["QUANT-3", "del", "--key", "task_type"],
+     ["issue", "metadata", "delete", "QUANT-3", "--key", "task_type"])
+want("metadata refuses no issue", ["set", "--key", "k", "--value", "v"], "REFUSED")
+want("metadata refuses unknown op",
+     ["QUANT-3", "frob", "--key", "k", "--value", "v"], "REFUSED")
+want("metadata refuses set without value",
+     ["QUANT-3", "set", "--key", "k"], "REFUSED")
+want("metadata refuses delete without key", ["QUANT-3", "del"], "REFUSED")
+raise SystemExit(1 if bad else 0)
+' 2>&1)" && ok "mc metadata argv is correct and its dests do not collide" \
+  || bad "mc metadata argv fixtures failed"
+printf '%s\n' "$MC_META" | while read -r l; do
+  if [ -n "$l" ]; then note "$l"; fi
+done
+
 MCOUT="$(bash harness/bin/mc 2>&1 || true)"
-for want in issue-get comment-list status assign metadata activity runs; do
+for want in issue-get comment-list children issue-create status assign metadata activity runs; do
   printf '%s' "$MCOUT" | grep -q "$want" \
     && ok "mc lists the closed verb '$want'" \
     || bad "mc's closed set is missing '$want'"
@@ -1080,6 +1190,11 @@ echo "prompt tiers"
 TIERS_OUT="$(python3 -I -c '
 import sys
 sys.path.insert(0, "harness")
+sys.path.insert(0, "scripts")
+import importlib.util
+_spec = importlib.util.spec_from_file_location("sa", "scripts/sync-agents.py")
+sa = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(sa)
 from gate._lib import assemble_prompt, iter_agent_dirs, prompt_tiers
 bad = 0
 for d in iter_agent_dirs():
@@ -1094,7 +1209,11 @@ for d in iter_agent_dirs():
             bad += 1
             continue
         pos = i + len(marker)
+    # The prompt has had its harness paths rewritten to `$HARNESS_ROOT/…`, so
+    # compare against the rewritten tail. Against the raw file every prompt
+    # that ends by naming a tool would look wrong.
     tail = (d / "instructions.md").read_text(encoding="utf-8").strip()
+    tail = sa.rewrite_harness_paths(tail)
     if not text.rstrip().endswith(tail[-80:]):
         print("%s: assembled prompt does not end with its instructions.md" % d.name)
         bad += 1

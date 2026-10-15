@@ -66,6 +66,11 @@ ACTION_SCHEMA = {
     # delivery
     "pr_created": ["url", "target_branch", "source_branch", "sha"],
     "pr_merged": ["url", "merge_commit_sha"],
+    # The ref a PR came from is removed once the PR is in. Deleting is an
+    # action with evidence, like merging: without this event a repo fills with
+    # the husks of delivered work and nobody can tell a live branch from a
+    # corpse. G27 is what refuses the gap.
+    "branch_deleted": ["branch", "url"],
     "handoff_enqueued": ["next_agent", "reason"],
     "writeback": ["field", "value", "target", "issue_id"],
     # review
