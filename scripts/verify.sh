@@ -250,7 +250,8 @@ for f in \
   "$WS/prompts/_prefix.dev.md" \
   "$WS/tools/trace_writer.py" \
   "$WS/gates/verdict.py" "$WS/gates/finalize.py" "$WS/gates/_lib.py" \
-  "$WS/rules/agent-quantities-principles.md"
+  "$WS/rules/agent-quantities-principles.md" \
+  "$WS/templates/issue-description.md"
 do
   [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
 done

@@ -59,6 +59,12 @@ GATES_DST="${WORKSPACES_DIR}/gates"
 RULES_SRC="${HARNESS_ROOT}/rules"
 AGENTS_SRC="${HARNESS_ROOT}/agents"
 RULES_DST="${WORKSPACES_DIR}/rules"
+# templates/ is a runtime contract, not a repo document: prompts point at
+# $HARNESS_ROOT/templates/issue-description.md and Plan reads the section names
+# from it. A pointer that resolves to nothing is the QUANT-18 shape — the agent
+# does not stop, it invents.
+TEMPLATES_SRC="${HARNESS_ROOT}/templates"
+TEMPLATES_DST="${WORKSPACES_DIR}/templates"
 QUANT_ENV_DST="${WORKSPACES_DIR}/quant-context.env"
 
 # How many older version directories to keep per component, in addition to the
@@ -368,6 +374,7 @@ copy_tree "$PROMPTS_SRC" "$PROMPTS_DST"
 copy_tree "$TOOLS_SRC" "$TOOLS_DST"
 copy_tree "$GATES_SRC" "$GATES_DST"
 copy_tree "$RULES_SRC" "$RULES_DST"
+copy_tree "$TEMPLATES_SRC" "$TEMPLATES_DST"
 
 # `gates/contract.py` resolves agents/<name>/contract.yaml relative to the
 # gate's parent, so the contracts have to travel with the gates. Only the
@@ -398,6 +405,7 @@ chmod +x "$TOOLS_DST"/trace_writer.py "$GATES_DST"/*.py 2>/dev/null || true
   echo "QUANT_GATE='${GATES_DST}'"
   echo "QUANT_PROMPTS='${PROMPTS_DST}'"
   echo "QUANT_RULES='${RULES_DST}'"
+  echo "QUANT_TEMPLATES='${TEMPLATES_DST}'"
   if command -v multica >/dev/null 2>&1; then
     echo "MULTICA_BIN='$(command -v multica)'"
   fi
