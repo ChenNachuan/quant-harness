@@ -793,7 +793,7 @@ fi
 
 # Language follows the reader. `blocked` and `escalated` are terminal by
 # definition — a human judges them — so they are Chinese and open with a
-# TL;DR. Everything addressed to another agent is English.
+# 结论. Everything addressed to another agent is English.
 printf 'Please approve writing to the production store.\n' > "$GT/zh-absent.md"
 if "$PC" DEV-X --content-file "$GT/zh-absent.md" --agent probe --action escalated --dry-run >/dev/null 2>&1; then
   bad "post-comment accepted an English escalated comment"
@@ -801,14 +801,14 @@ else
   ok "post-comment refuses an escalated comment with no Chinese"
 fi
 
-printf '## TL;DR\n请批准写入生产数据存储。\n' > "$GT/zh-present.md"
+printf '## 结论\n请批准写入生产数据存储。\n' > "$GT/zh-present.md"
 if "$PC" DEV-X --content-file "$GT/zh-present.md" --agent probe --action escalated --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a Chinese escalated comment"
 else
   bad "post-comment refused a Chinese escalated comment"
 fi
 
-printf '## TL;DR\n请先确认方向：是缩小范围重派，还是拆子 issue？\n' > "$GT/zh-blocked.md"
+printf '## 结论\n请先确认方向：是缩小范围重派，还是拆子 issue？\n' > "$GT/zh-blocked.md"
 if "$PC" DEV-X --content-file "$GT/zh-blocked.md" --agent probe --action blocked --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a Chinese blocked comment"
 else
@@ -816,7 +816,7 @@ else
 fi
 
 # A mixed body still counts: this is a language requirement, not a purity one.
-printf '## TL;DR\nbackfill 卡住：生产库回刷失败，请确认是否降级。\n' > "$GT/zh-mixed.md"
+printf '## 结论\nbackfill 卡住：生产库回刷失败，请确认是否降级。\n' > "$GT/zh-mixed.md"
 if "$PC" DEV-X --content-file "$GT/zh-mixed.md" --agent probe --action blocked --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a mixed blocked comment"
 else
@@ -832,7 +832,7 @@ if "$PC" DEV-X --content-file "$GT/en-result.md" --agent probe --action complete
 else
   bad "post-comment forced an English intermediate comment into Chinese"
 fi
-printf '## TL;DR\n全部 15 项标量对拍通过，待人工验收。\n' > "$GT/zh-closeout.md"
+printf '## 结论\n全部 15 项标量对拍通过，待人工验收。\n' > "$GT/zh-closeout.md"
 if "$PC" DEV-X --content-file "$GT/zh-closeout.md" --agent probe --action completed --terminal --dry-run >/dev/null 2>&1; then
   ok "post-comment accepts a Chinese terminal close-out"
 else
@@ -867,10 +867,10 @@ rm -rf "$NOCLI_DIR"
 echo "comment model"
 # The reader decides the language and the shape. These two comments are not
 # interchangeable, and getting it wrong is what made the stream unreadable:
-# a TL;DR on every line, 4KB dispatches restating the issue, and human
+# a 结论 on every line, 4KB dispatches restating the issue, and human
 # acceptance notes in English.
 
-# intermediate: English, short, no TL;DR
+# intermediate: English, short, no 结论
 printf 'Verdict: pass. All 44 green.\n' > "$GT/i.md"
 if "$PC" DEV-X --content-file "$GT/i.md" --agent Test --dry-run >/dev/null 2>&1; then
   ok "an intermediate comment posts"
@@ -878,28 +878,28 @@ else
   bad "post-comment refused a plain intermediate comment"
 fi
 
-# terminal: Chinese, opens with ## TL;DR
-printf '## TL;DR\n待人工验收：PR #14 全绿。\n' > "$GT/t.md"
+# terminal: Chinese, opens with ## 结论
+printf '## 结论\n待人工验收：PR #14 全绿。\n' > "$GT/t.md"
 if "$PC" DEV-X --content-file "$GT/t.md" --agent Finalize --terminal --dry-run >/dev/null 2>&1; then
   ok "a terminal comment posts"
 else
   bad "post-comment refused a well-formed terminal comment"
 fi
 
-# a TL;DR on a non-terminal comment is the exact bug this replaces
-printf '## TL;DR\nDispatching S3-T3 to [@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8).\n' > "$GT/tldr.md"
-if "$PC" DEV-X --content-file "$GT/tldr.md" --agent Orchestrator --dry-run >/dev/null 2>&1; then
-  bad "post-comment accepted a TL;DR on a dispatch comment"
+# a 结论 on a non-terminal comment is the exact bug this replaces
+printf '## 结论\nDispatching S3-T3 to [@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8).\n' > "$GT/conclusion.md"
+if "$PC" DEV-X --content-file "$GT/conclusion.md" --agent Orchestrator --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a 结论 on a dispatch comment"
 else
-  ok "a TL;DR is refused outside the terminal comment"
+  ok "a 结论 is refused outside the terminal comment"
 fi
 
 # and the terminal one must open with it
-printf '待人工验收：PR #14 全绿，请合并。\n' > "$GT/notldr.md"
-if "$PC" DEV-X --content-file "$GT/notldr.md" --agent Finalize --terminal --dry-run >/dev/null 2>&1; then
-  bad "post-comment accepted a terminal comment with no TL;DR"
+printf '待人工验收：PR #14 全绿，请合并。\n' > "$GT/noconclusion.md"
+if "$PC" DEV-X --content-file "$GT/noconclusion.md" --agent Finalize --terminal --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a terminal comment with no 结论"
 else
-  ok "a terminal comment must open with a TL;DR"
+  ok "a terminal comment must open with a 结论"
 fi
 
 # language is bidirectional: Chinese where a human judges, English where an
@@ -919,7 +919,7 @@ fi
 
 # role comes from the agent name now; the old optional --role was omitted by
 # the documented examples, so everyone posted at the dev cap.
-python3 -I -c 'print("## TL;DR"); print("待验收。"); print("x" * 700)' > "$GT/role.md"
+python3 -I -c 'print("## 结论"); print("待验收。"); print("x" * 700)' > "$GT/role.md"
 if "$PC" DEV-X --content-file "$GT/role.md" --agent Test --terminal --dry-run >/dev/null 2>&1; then
   bad "post-comment let 722B through the test cap of 600B"
 else

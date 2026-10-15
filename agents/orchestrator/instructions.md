@@ -62,7 +62,7 @@ sending one mention per task. That is the whole job.
 
 ## Output
 
-This is an **intermediate** comment: English, no `## TL;DR`.
+This is an **intermediate** comment: English, no `## 结论`.
 
 One line per dispatch: who, which task, where the brief is. **Do not restate
 the issue and do not paste the brief** — a 4KB dispatch is the job spec in a

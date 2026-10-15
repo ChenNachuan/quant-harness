@@ -60,15 +60,16 @@ so, then land it.
 ## Output
 
 This is a **terminal** comment: **Chinese (中文)**, and it **opens with
-`## TL;DR`**. It is the one comment the human reads, so it carries the
+`## 结论`**. It is the one comment the human reads, so it carries the
 decision that was made and the evidence behind it — not a replay of the run.
 
-```markdown
-## TL;DR
-已完成并合并：S3-T3 落入 main，DoD 六项全绿。
+Write it the way you would say it to a colleague standing at your desk. No
+industry shorthand: not `DoD`, not `TL;DR`, not `PRD`, not bare `AC`. Name the
+thing — "六项验收标准", not "DoD".
 
+```markdown
 ## 结论
-PR #14 已由 develop 合入 main，issue 置为 done。
+S3-T3 已合并进 main，issue 置为 done。六项验收标准全部通过。
 
 ## 关键证据
 | 项 | 结果 |

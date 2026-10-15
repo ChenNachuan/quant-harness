@@ -28,7 +28,7 @@ context; the diff and the tests are the evidence.
 
 ## Output
 
-This is an **intermediate** comment: English, no `## TL;DR`.
+This is an **intermediate** comment: English, no `## 结论`.
 
 Verdict first: **pass** or **fail**.
 

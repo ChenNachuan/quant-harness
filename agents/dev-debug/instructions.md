@@ -19,7 +19,7 @@ and a fix that survives — not a patch that makes the symptom disappear.
 
 ## Report
 
-This is an **intermediate** comment: English, no `## TL;DR`.
+This is an **intermediate** comment: English, no `## 结论`.
 
 Root cause in one line, the fix in one line, the command that verifies it and
 its exit code. Not the trail you followed to find it — a peer needs the cause

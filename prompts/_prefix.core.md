@@ -51,13 +51,13 @@ the fact is not permission, and G18 will say so.
 The reader decides the language and the shape.
 
 **Intermediate** — to the next agent. English, short, who/what/conclusion,
-and **no `## TL;DR`**. The brief is in the issue description and in plan's
+and **no `## 结论`**. The brief is in the issue description and in plan's
 metadata; say which, do not paste it.
 
 **Terminal** — to the human. `--terminal` (or `--action blocked|escalated`,
-which imply it). **Chinese (中文)**, and it **opens with `## TL;DR`**: this is
+which imply it). **Chinese (中文)**, and it **opens with `## 结论`**: this is
 the one comment they actually read. It carries the decision they have to
-make, not a replay of what you did.
+make, not a replay of what you did. No jargon (`DoD`/`TL;DR`/`PRD`).
 
 Evidence is not a comment — command output belongs in `task/*.log` and the
 trace's `log_path`. Caps come from your agent name: `test` 600B, `review`

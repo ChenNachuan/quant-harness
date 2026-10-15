@@ -159,12 +159,12 @@ fi
 # There are exactly two kinds of comment and they are not interchangeable.
 #
 #   intermediate  agent -> agent. The next agent is the reader. English, short,
-#                 and NO TL;DR — a heading that summarises a three-line
+#                 and NO 结论 — a heading that summarises a three-line
 #                 handoff is noise, and putting one on every comment is what
 #                 made the whole stream unreadable.
 #   terminal      agent -> human. The person reading it has to decide
 #                 something: accept the work, approve an override, unblock a
-#                 direction. Chinese, and it opens with `## TL;DR` because
+#                 direction. Chinese, and it opens with `## 结论` because
 #                 this is the one comment they will actually read.
 #
 # `blocked` and `escalated` are terminal by definition. `--terminal` marks the
@@ -204,21 +204,21 @@ sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
 
   FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
   HAS_TLDR=0
-  printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*TL;DR' && HAS_TLDR=1
+  printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*结论' && HAS_TLDR=1
 
   if [ "$TERMINAL" -eq 1 ]; then
     if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
-      die "a terminal comment opens with \`## TL;DR\` — it is the one comment the human reads. Use --force if this genuinely is not that."
+      die "a terminal comment opens with \`## 结论\` — it is the one comment the human reads. Use --force if this genuinely is not that."
     fi
     if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 1 ]; then
-      echo "post-comment: terminal comment without a TL;DR; --force overrides and the override is recorded" >&2
+      echo "post-comment: terminal comment without a 结论; --force overrides and the override is recorded" >&2
     fi
   else
     if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
-      die "a \`## TL;DR\` belongs on the terminal comment only. This one goes to another agent — drop the heading and lead with the fact. Use --force if this really is the close-out."
+      die "a \`## 结论\` belongs on the terminal comment only. This one goes to another agent — drop the heading and lead with the fact. Use --force if this really is the close-out."
     fi
     if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
-      echo "post-comment: TL;DR on a non-terminal comment; --force overrides and the override is recorded" >&2
+      echo "post-comment: 结论 on a non-terminal comment; --force overrides and the override is recorded" >&2
     fi
   fi
 

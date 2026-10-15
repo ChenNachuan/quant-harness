@@ -74,7 +74,7 @@ write back when the change is done.
 
 ## Output
 
-This is an **intermediate** comment: English, no `## TL;DR`.
+This is an **intermediate** comment: English, no `## 结论`.
 
 A one-line handoff: the mode, the iteration count, how many tasks you
 allocated. **The plan is in metadata, not in the comment.** Cap: 1200 bytes.

@@ -13,7 +13,7 @@ front of the wrong reader is the failure this rule exists to prevent.
 **Intermediate — you are talking to the next agent.**
 
 - English. Short. Who, what, the conclusion.
-- **No `## TL;DR`.** A heading that summarises a three-line handoff is noise.
+- **No `## 结论`.** A heading that summarises a three-line handoff is noise.
 - The brief lives in the issue description and in plan's metadata. Say which;
   do not paste it.
 
@@ -22,12 +22,15 @@ Also terminal by definition: `--action blocked` and `--action escalated`.
 
 - **Chinese (中文).** The person reading it has to decide something, and their
   reasoning is faster in Chinese.
-- **Opens with `## TL;DR`.** This is the one comment they actually read.
+- **Opens with `## 结论`.** This is the one comment they actually read.
+- **Plain words.** No industry shorthand in front of a person: never `DoD`,
+  `TL;DR`, `PRD`, or a bare `AC`. Say "六项验收标准", not "DoD". The person
+  reading this is not in your stand-up.
 - It carries the decision they have to make, not a replay of what you did.
 
 `bin/post-comment` enforces both directions: a terminal comment with no
 Chinese is refused, an intermediate one that carries Chinese is refused, a
-`## TL;DR` on a non-terminal comment is refused.
+`## 结论` on a non-terminal comment is refused.
 
 Length caps come from your agent name — `test` 600B, `review` 2000B,
 `orchestrator` 800B, everything else 1200B. A delegation (`--delegate`) is
@@ -127,7 +130,7 @@ Three commands, three hard rules. These are enforced, not advisory:
    bin/post-comment <issue-key> --content-file ./reply.md \
      --agent <you> --action updated --summary "..."
 
-   # the close-out, addressed to the human: Chinese, opens with ## TL;DR
+   # the close-out, addressed to the human: Chinese, opens with ## 结论
    bin/post-comment <issue-key> --content-file ./closeout.md \
      --agent <you> --terminal --action completed --summary "..."
 

@@ -25,7 +25,7 @@ fragment of one, so the shape of the finished work is yours to own.
 
 ## Before you say you are done
 
-This is an **intermediate** comment: English, no `## TL;DR`.
+This is an **intermediate** comment: English, no `## 结论`.
 
 Run a check someone else could re-run, and paste its output. For this
 repository that is usually:

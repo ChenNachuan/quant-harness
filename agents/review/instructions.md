@@ -32,7 +32,7 @@ trains everyone to ignore the review.
 
 ## Output
 
-This is an **intermediate** comment: English, no `## TL;DR`.
+This is an **intermediate** comment: English, no `## 结论`.
 
 Findings only, severe first — one per issue, each naming `file:line`, the
 failure condition, and the smallest fix that addresses it. Then a verdict:

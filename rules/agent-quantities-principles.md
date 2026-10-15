@@ -372,7 +372,7 @@ are cache prefixes, so a Chinese `CLAUDE.md` makes cache write **and** read
 more expensive.
 
 Why Chinese is still right for the narrow case: those comments are rare,
-capped short by the TL;DR rule, and addressed to someone whose own reasoning is
+capped short by the 结论 rule, and addressed to someone whose own reasoning is
 faster in Chinese. The cost lands exactly where it buys something.
 
 `bin/post-comment` enforces this off the `--action` field, so the language is
@@ -402,7 +402,7 @@ the same for every role:
 
 A single global cap would truncate the reviewer and let the test run ramble.
 
-**A body over 400 bytes must lead with its conclusion** — a `## TL;DR` line or
+**A body over 400 bytes must lead with its conclusion** — a `## 结论` line or
 a first word that is a verdict. This is what `--roots-only --summary --compact`
 scans, so a conclusion in paragraph three is a conclusion nobody reads. Below
 400 bytes nobody has room to hide anything.
