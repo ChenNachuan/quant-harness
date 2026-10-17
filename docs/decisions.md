@@ -103,3 +103,53 @@
 **3. 边界在哪？** `gate-bypass` / `prod-approve` 是唯一的 human 入口（工具构造性保证 actor=human）。G18/G24/G27 读 trace 的 actor 字段做准入。如果一个 agent 能直接调 `trace_writer.py emit --actor human`，整个身份墙就塌了——这不是密码学级别的保证，是路径+权限+封闭集合的工程约束。
 
 **为什么不做成密码学认证？** 这是单机 daemon 环境，没有外部 identity provider。强行做 auth 是把单机问题升级成分布式问题。当前模型的假设是：**agent 沙箱内不能任意执行 shell 命令**（hook 拦截 + CLI 封闭集），所以伪造 actor=human 需要先突破沙箱。如果这个假设失效（比如 agent 绕过了 hook 直接调 Python），那问题不是 actor 伪造，是整个沙箱模型要重想。
+
+---
+
+## 8. 描述体谁有写入权
+
+**议题：** 人开的顶层单缺 plan 要的六段。让 plan 帮人补吗？
+
+**结论：描述体由人持有写入权。** plan 只读不写；缺什么列成**一轮**清单问人，人不贴就是不补。
+
+**被否掉的方案（两个都认真考虑过）：**
+
+1. **扩 `bin/mc`，让 plan 改人写的描述体。** —— agent 侵入了人持有的载体。
+2. **把真相搬进 metadata，描述体给人看个大概。** —— 真相却藏进机器读的层，违反载体分工：metadata 是**结论快照**，不是给人读的完整版。
+
+**理由：** 不是「省代码」，是「**读者决定形状**」这条铁律的延伸。描述体的读者是人，所以它归人写、归人改——与「中间评论给 agent 用英文、终局评论给人用中文」同源。把理由写对很重要：下次有人提「让 plan 自动补描述体多方便」，用「违反读者-持有权」一句能挡，用「省代码」挡不住。
+
+**代价：** 人不贴就真的不贴。原稿把「人确认」和「人贴」赌成同一个动作，会静默滑回残状态——所以必须有一道会说不的门（见 [issue-template](features/issue-template.md)：`plan_finalized` 前描述体真含六段，或 metadata 显式记「人选择不补」）。
+
+**落地位置：** [issue-template](features/issue-template.md) · [plan-intake](features/plan-intake.md)。写入权一句话钉在 [`templates/issue-description.md`](../../templates/issue-description.md)。
+
+---
+
+## 9. plan 的 intake 流程放哪
+
+**议题：** 「读描述体 → 能推的推 → 缺的汇总成一张中文清单 → 发终局评论 → 等人 → 回来写全」这套流程，写进 plan 的 prompt，还是外置？
+
+**结论：外置成 `bin/plan-intake`。** prompt 里只留一行指针。
+
+**被否掉的方案：**
+
+1. **写进 plan 的 prompt 散文。** —— G21 实测 `plan` assembled **10052B / 10240B，只剩 188B**，这套多步流程要几百字节。而且这不是「剪散文」能解决的：散文剪不出来，是**流程本身不属于 prompt**。
+2. **做成 skill。** —— 抽段名、算填充率、生成清单是**机械**动作，不是判断；skill 承载的是判断与做法。且 `sync-agents.py` update-only、verify.sh 静态禁止创建 skill/agent/squad。
+
+**理由：** 与「把 orch 调度外置成 `orch-reconcile`、不塞进 orch prompt」是同一个手法——**prompt 只说做什么，工具负责怎么做**。188B 不是让你去剪散文，是信号：这个功能不属于 prompt，属于工具。
+
+**落地位置：** [`bin/plan-intake`](../../bin/plan-intake) · [plan-intake](features/plan-intake.md)。预算验收：`plan` 改后 10148B，余量 92B。
+
+---
+
+## 10. 人答完谁唤醒 plan（**待实测**）
+
+**议题：** plan 问完人之后，人回了话，谁把 plan 叫醒？
+
+**结论：还没测，不编。** 原稿的硬约束「人评论不会唤醒 agent，只有长文本 mention 会」**高度可疑**——Multica/Cowork 里 human comment 有 assignee 兜底。这条若成立，缺口缩小甚至消失；若不成立，才需要 `orch-reconcile` 加对账兜底。
+
+**已知的前置事实（侦察结果）：** 现网 20 个 issue **没有一个 assignee 是 Plan 个体**，全部挂在 `squad:Dev Team`（`b5824432-…`）身上。所以要测的其实是「人类 comment 唤不唤 **squad**」，而 squad 唤醒的是 leader（orchestrator）。评审给的两个选项都默认 assignee 是个体，与实际平台用法对不上。
+
+**实测方法：** 对一个 assignee 活跃的 issue 发一条**人类 comment**（无任何 mention），看 assignee 醒不醒；记 issue 号 + comment id + 耗时。**该假设目前编码在 [`bin/orch_reconcile.py`](../../bin/orch_reconcile.py) 的 `MENTION_RE` 注释里**（「Long-form mention is the only thing that wakes a worker」），实测推翻的话那句注释要改。
+
+**结论落地前，`resume-waiting-plan` 不写。** 不管那条约束真假，「orch 对账兜底」都不会错，只是决定它是主路还是保险——但为一个不存在的坑造机器是浪费。

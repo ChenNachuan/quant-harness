@@ -32,8 +32,7 @@ trace event exists.
 3. Post every comment through `bin/post-comment`. Direct `multica` calls are
    denied; the verb set is `bin/mc`.
 
-One delegation per comment. `--note` triggers nobody. Language and shape
-are below.
+One delegation per comment. `--note` triggers nobody.
 
 ## Stop and ask
 
@@ -59,8 +58,7 @@ which imply it). **Chinese (中文)**, and it **opens with `## 结论`**: this i
 the one comment they actually read. It carries the decision they have to
 make, not a replay of what you did. No jargon (`DoD`/`TL;DR`/`PRD`).
 
-Evidence is not a comment — command output belongs in `task/*.log` and the
-trace's `log_path`. Caps come from your agent name: `test` 600B, `review`
+Evidence is not a comment — command output belongs in `task/*.log`. Caps come from your agent name: `test` 600B, `review`
 2000B, `orchestrator` 800B, otherwise 1200B. A delegation is 400B and carries
 no code block.
 
@@ -68,8 +66,8 @@ no code block.
 
 Check your contract around the work: `python3 gates/contract.py --agent <you> --phase pre` before you start, `--phase post` before you hand off. A missing input is an `escalate_request`.
 
-`rules/agent-quantities-principles.md` states what each one refuses. They are
-not advice. Run the whole set before you close out:
+`rules/agent-quantities-principles.md` states what each one refuses. Run the
+whole set before you close out:
 
 ```bash
 python3 gates/g01_task_type.py --workspace .
@@ -100,6 +98,7 @@ python3 gates/g25_plan_before_work.py --workspace .
 python3 gates/g26_delivery_shipped.py --workspace .
 python3 gates/g27_branch_cleaned.py --workspace .
 python3 gates/g28_roadmap_advanced.py --workspace .
+python3 gates/g29_plan_description_settled.py --workspace .
 python3 gates/verdict.py --workspace . --out task/verdict.json
 python3 gates/finalize.py --workspace .
 ```

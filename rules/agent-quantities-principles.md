@@ -919,6 +919,50 @@ nothing to advance, and inventing a gap would bounce every ordinary run.
 `agents/orchestrator/instructions.md` (tracker branch) ·
 `tools/trace_writer.py` (`writeback`).
 
+## G29 — plan does not commit to a cut while the description is still open
+
+**拦什么.** A plan commitment — `plan_finalized`, or `plan` writing
+`assignment` — whose `description_backfill` is missing or still `pending`.
+
+**怎么实现.** The failure is silent, and it is the one a whole design can
+depend on. A human is asked for the missing sections, answers "looks fine",
+and never pastes anything. The description sits half-filled, and nothing
+downstream can tell "the human chose not to fill it" from "nobody made sure it
+was filled". That is an action assumed to happen automatically with no check
+that refuses when it does not — the exact shape this harness exists to replace.
+
+So the settlement is a **fact in the trace**, not a feeling in a comment.
+`plan` runs `bin/plan-intake`, gets the gaps, asks the human **once**, and
+writes `description_backfill` back:
+
+| value | means |
+| --- | --- |
+| `filled` | every required section is present and no longer scaffolding |
+| `declined` | the human answered and chose not to fill them |
+| `pending` | the gaps are still open |
+
+Gates read the trace and never the issue body, so this gate checks the record,
+not the prose. A human declining is a **settlement**, not a gap — that is why
+`declined` passes. What is refused is the absence of any record.
+
+"Commitment" is the same pair G25 accepts as proof that planning happened.
+That is not decoration: G25 lets work start on `assignment` alone, so stopping
+only the `plan_finalized` path leaves a door open — plan could write the
+allocation and never settle the description. Closing both is the whole point.
+
+The description body itself is human-owned and is never rewritten by a tool or
+an agent (see `templates/issue-description.md`). This gate does not ask for
+that to change; it only insists the outcome is written down.
+
+With no commitment on record it passes honestly: a run that never planned is
+G25's refusal, not this one's. A gate must stop its own failure shape and no
+other's.
+
+**对应文件.** `gates/g29_plan_description_settled.py` · `bin/plan-intake` ·
+`agents/plan/instructions.md` (Reading the description) ·
+`tools/trace_writer.py` (`writeback`) ·
+`templates/issue-description.md` (write authority).
+
 ## Adding a gate
 
 1. Write `gates/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,

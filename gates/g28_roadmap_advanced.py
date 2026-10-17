@@ -22,7 +22,7 @@ is a finding, not a rest state.
 
 Refuses: a fully-`done` stage whose successor stage has no sub-issues.
 
-**Data source (cross-issue).** Like the other 27 gates, G28 reads the local
+**Data source (cross-issue).** Like the other 28 gates, G28 reads the local
 `execution_trace.jsonl`; unlike them it keys off a `writeback` event with field
 `roadmap_children` — a snapshot of the tracker's sub-issue stages written by
 the orchestrator on a tracker wake. This is a cross-issue judgement: a single

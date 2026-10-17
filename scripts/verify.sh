@@ -231,6 +231,7 @@ fi
 # Quant platform tooling must land where the hooks resolve it.
 for f in \
   "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
+  "$WS/bin/plan-intake" \
   "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
   "$WS/bin/mc" \
   "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
@@ -271,6 +272,7 @@ else
 fi
 
 for f in "$WS/bin/ctx" "$WS/bin/mention" "$WS/bin/post-comment" "$WS/bin/orch-reconcile" \
+         "$WS/bin/plan-intake" \
          "$WS/bin/gate-bypass" "$WS/bin/prod-approve" "$WS/bin/third-party-review" \
          "$WS/bin/mc" \
          "$WS/hooks/guard-mention.sh" "$WS/hooks/require-context.sh" \
@@ -347,7 +349,7 @@ else
 fi
 
 for f in bin/ctx bin/mention bin/post-comment \
-         bin/orch-reconcile bin/gate-bypass bin/prod-approve \
+         bin/orch-reconcile bin/plan-intake bin/gate-bypass bin/prod-approve \
          bin/third-party-review bin/mc \
          hooks/guard-mention.sh hooks/require-context.sh; do
   if [ "$HAVE_GIT" = 1 ]; then
@@ -391,10 +393,10 @@ else
 fi
 
 if python3 -I -m py_compile bin/ctx.py bin/mention.py \
-     bin/orch_reconcile.py 2>/dev/null; then
-  ok "ctx.py / mention.py / orch_reconcile.py compile"
+     bin/orch_reconcile.py bin/plan_intake.py 2>/dev/null; then
+  ok "ctx.py / mention.py / orch_reconcile.py / plan_intake.py compile"
 else
-  bad "ctx.py, mention.py or orch_reconcile.py does not compile"
+  bad "ctx.py, mention.py, orch_reconcile.py or plan_intake.py does not compile"
 fi
 
 # sync-agents.py is repo-side rollout tooling. It is deliberately NOT shipped
@@ -2172,6 +2174,200 @@ if "$OR" --self-test >/dev/null 2>&1; then
   ok "trampoline reaches --self-test"
 else
   bad "bin/orch-reconcile --self-test failed through the trampoline"
+fi
+
+# ── plan intake ──────────────────────────────────────────────────────────────
+# Reads a description against the section-name contract and reports gaps. Two
+# properties are load-bearing:
+#
+#   (a) a RENAMED section is one we stop reading. `## 完成判据` is not
+#       `## 完成定义` — the tool must report the gap, never invent an
+#       acceptance list from a heading it does not know. That invention is the
+#       QUANT-18 shape the template exists to stop.
+#   (b) it never writes the description. The reader of a description is a
+#       human, so a human holds write authority.
+echo "plan intake"
+PI=bin/plan-intake
+
+if python3 -I bin/plan_intake.py --self-test >/tmp/quant-plan-intake.$$ 2>&1; then
+  ok "plan-intake pure-function fixtures ($(grep -c '^ok' /tmp/quant-plan-intake.$$))"
+else
+  bad "plan-intake self-test failed"
+  while read -r line; do note "$line"; done < /tmp/quant-plan-intake.$$
+fi
+rm -f /tmp/quant-plan-intake.$$
+
+if "$PI" --self-test >/dev/null 2>&1; then
+  ok "trampoline reaches plan-intake --self-test"
+else
+  bad "bin/plan-intake --self-test failed through the trampoline"
+fi
+
+# (a) A renamed heading must read as a gap, not as content. Captured first:
+# under `set -o pipefail`, `grep -q` closes the pipe on a match and the writer
+# dies of SIGPIPE, which fails the whole pipeline and inverts the assertion.
+PI_IN="$(mktemp)"
+cat > "$PI_IN" <<'RENAMEDEOF'
+## 目标
+
+做 X。
+
+## 完成判据
+
+- [ ] 逐条跑命令
+
+## 边界
+
+不动 B。
+
+## 红线
+
+不许 C。
+RENAMEDEOF
+
+# (b) The checksum baseline is taken BEFORE any invocation. Anchoring it after
+# a run would bake a first rewrite into the baseline, and then a second
+# idempotent write keeps the check green — which is not the property being
+# asserted. "Never writes the description" is a data-safety invariant.
+PI_SUM_BEFORE="$(cksum "$PI_IN")"
+
+PI_RC=0
+PI_OUT="$("$PI" --description-file "$PI_IN" 2>&1)" || PI_RC=$?
+if grep -q '完成定义 — 整段缺失' <<<"$PI_OUT"; then
+  ok "a renamed section reads as a gap, not as content"
+else
+  bad "plan-intake accepted 完成判据 as 完成定义"
+  while read -r l; do note "$l"; done <<<"$PI_OUT"
+fi
+
+# Exit contract, both halves. A tool that always returns 0 must not pass: 1 is
+# the verdict "gaps remain" and is what a caller may read as a decision.
+if [ "$PI_RC" -eq 1 ]; then
+  ok "a description with gaps exits 1"
+else
+  bad "a description with gaps exited $PI_RC, expected 1"
+fi
+
+# Reading must not mutate the description.
+"$PI" --description-file "$PI_IN" >/dev/null 2>&1 || true
+if [ "$(cksum "$PI_IN")" = "$PI_SUM_BEFORE" ]; then
+  ok "plan-intake never writes the description"
+else
+  bad "plan-intake modified the description it was asked to read"
+fi
+
+# --json is the machine-readable contract plan reads. A renamed or dropped key
+# would keep the text checks green and silently break that reader.
+PI_JSON="$("$PI" --description-file "$PI_IN" --json 2>&1 || true)"
+if printf '%s' "$PI_JSON" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+assert set(d) == {"sections", "checklist"}, sorted(d)
+assert isinstance(d["sections"], dict) and d["checklist"], d
+assert "目标" in d["sections"] and "实施时定稿项" in d["sections"], sorted(d["sections"])
+' 2>/dev/null; then
+  ok "plan-intake --json carries sections and checklist"
+else
+  bad "plan-intake --json contract is broken"
+  while read -r l; do note "$l"; done <<<"$PI_JSON"
+fi
+
+# Exit 2 is usage/IO error — never 1, which means "gaps remain".
+PI_BAD_RC=0
+"$PI" --description-file /nonexistent/plan-intake-$$ >/dev/null 2>&1 || PI_BAD_RC=$?
+if [ "$PI_BAD_RC" -eq 2 ]; then
+  ok "an unreadable description is exit 2, not a gap verdict"
+else
+  bad "an unreadable description exited $PI_BAD_RC, expected 2"
+fi
+rm -f "$PI_IN"
+
+# Exit contract, the filled half.
+PI_FULL="$(mktemp)"
+cat > "$PI_FULL" <<'FULLEOF'
+## 目标
+
+做 X。
+
+## 交付物
+
+- `a.py` — 改 X
+
+## 完成定义
+
+- [ ] 跑 ruff，期望退出码 0
+
+## 边界
+
+不动 B。
+
+## 红线
+
+不许 C。
+FULLEOF
+RC=0; "$PI" --description-file "$PI_FULL" >/dev/null 2>&1 || RC=$?
+if [ "$RC" -eq 0 ]; then
+  ok "a fully-filled description exits 0"
+else
+  bad "a fully-filled description exited $RC, expected 0"
+fi
+rm -f "$PI_FULL"
+
+# The section names are a three-way contract (template table, plan_intake
+# tuples, verify). Drift in any one of them is a silent false green: a renamed
+# heading stops being read. Assert the tuples against the template's own table
+# so the two cannot part company.
+if python3 - <<'SECTEOF'
+import re, sys
+from pathlib import Path
+sys.path.insert(0, "bin")
+import plan_intake as pi
+
+text = Path("templates/issue-description.md").read_text(encoding="utf-8")
+req, opt = [], []
+for name, must in re.findall(r"^\|\s*`(##\s+[^`]+)`\s*\|\s*([是否])\s*\|", text, re.M):
+    name = name.replace("##", "").strip()
+    (req if must == "是" else opt).append(name)
+if tuple(req) != pi.REQUIRED_SECTIONS:
+    print(f"template required {req} != plan_intake {list(pi.REQUIRED_SECTIONS)}")
+    sys.exit(1)
+if tuple(opt) != pi.OPTIONAL_SECTIONS:
+    print(f"template optional {opt} != plan_intake {list(pi.OPTIONAL_SECTIONS)}")
+    sys.exit(1)
+SECTEOF
+then
+  ok "plan_intake section tuples match the template's table"
+else
+  bad "plan_intake section tuples drifted from the template's table"
+fi
+
+# Scaffolding is DERIVED from the template's fenced skeleton. If the fence is
+# deleted or the template moves, `load_template_scaffold()` returns empty and
+# the placeholder rule silently degrades to span-only — the pre-fix behaviour,
+# with no signal. Assert the derivation actually yields something.
+if python3 - <<'SCAFFEOF'
+import sys
+sys.path.insert(0, "bin")
+import plan_intake as pi
+known = pi.load_template_scaffold()
+if not known:
+    print("load_template_scaffold() returned empty — placeholder rule has degraded")
+    sys.exit(1)
+print(f"scaffold lines derived from the template: {len(known)}")
+SCAFFEOF
+then
+  ok "plan_intake derives scaffolding from the template"
+else
+  bad "plan_intake scaffolding derivation returned nothing"
+fi
+
+# The assembled copy is what an agent actually runs. The self-test above runs
+# the repo copy, so a copy regression in daemon-harness.sh would leave verify
+# green while every assembled run failed to find plan_intake.py.
+if [ -x "$WS/bin/plan-intake" ] && "$WS/bin/plan-intake" --self-test >/dev/null 2>&1; then
+  ok "assembled plan-intake runs its self-test"
+else
+  bad "assembled bin/plan-intake cannot run --self-test"
 fi
 
 echo

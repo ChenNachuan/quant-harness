@@ -86,6 +86,21 @@ directory. It holds what every agent shares (goal, acceptance, constraints,
 decisions) and a private section per agent. It is the next agent's starting
 point, so leave it accurate.
 
+The **description** is a different artefact and has a different owner. Its
+reader is a human, so a human holds write authority: never rewrite a human's
+description body. To find out what it actually promises, ask the tool rather
+than reading it as free prose:
+
+```
+bin/plan-intake --description-file ./description.md     # gaps, one line each
+bin/plan-intake --description-file ./description.md --json
+```
+
+It reports which required sections are missing or still template scaffolding.
+A renamed section is one it stops reading — `## 完成判据` is not
+`## 完成定义`, and it says so instead of inventing an acceptance list from a
+heading it does not know. Exit 0 means every required section is filled.
+
 Three commands, three hard rules. These are enforced, not advisory:
 
 1. **Read and write the context only through `bin/ctx`.** Never hand-edit a
