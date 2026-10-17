@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,15 +16,30 @@ concurrency:
 jobs:
   verify:
     name: Verify harness contract
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    # verify.sh 跑 1–3 分钟（含装配冒烟和 29 道门自测）；15 分钟足够吸收
+    # 冷启动 apt/brew 的抖动，又能在挂死时把 run 停住。
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install shellcheck
+      - name: Install shellcheck (Linux)
+        if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
+      - name: Install shellcheck (macOS)
+        if: runner.os == 'macOS'
+        run: command -v shellcheck >/dev/null 2>&1 || brew install shellcheck
 
       - name: Verify
         run: bash scripts/verify.sh
+
+      - name: Unit tests
+        run: python3 -I -m unittest discover tests -v
 
   # Component rows point at real git repos. Resolving them needs network and
   # credentials, so it is a separate job that stays green while _COMPONENTS is
@@ -31,6 +47,8 @@ jobs:
   components:
     name: Resolve component refs
     runs-on: ubuntu-latest
+    # 解析 _COMPONENTS 只是几次 git ls-remote；10 分钟足够，也能拦住网络挂死。
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
 

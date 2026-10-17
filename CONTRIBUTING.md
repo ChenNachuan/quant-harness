@@ -13,10 +13,10 @@ bash scripts/verify.sh        # 确认基线全绿
 ## 提 PR 前
 
 ```bash
-make verify                    # = bash scripts/verify.sh
+make test                      # = bash scripts/verify.sh + 单元测试
 ```
 
-**必须全绿才能提 PR。** CI 跑的也是这一个脚本。
+**必须全绿才能提 PR。** CI 在 Linux 和 macOS 上跑的也是这两个：`verify.sh` 和 `python3 -I -m unittest discover tests`。
 
 ## 改 agent 模板
 

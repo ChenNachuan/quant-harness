@@ -1,5 +1,7 @@
 # Quant Platform Harness
 
+[![CI](https://github.com/ChenNachuan/quant-harness/actions/workflows/ci.yml/badge.svg)](https://github.com/ChenNachuan/quant-harness/actions/workflows/ci.yml)
+
 量化交易平台的 **agent 团队装配层**。它不实现交易逻辑，它管的是：一群 agent 在 Multica 上协作交付代码时，怎么让产物可核验、可路由、可追责。
 
 核心工程思想只有一句：**不信任 agent 的自我声明，用可执行的门禁把质量约束机械化。**

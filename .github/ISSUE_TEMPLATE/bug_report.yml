@@ -1,0 +1,64 @@
+name: "Bug 报告"
+description: 报告一个 bug——哪里坏了、崩了、或行为不对。
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响范围
+      options:
+        - verify.sh / 契约检查
+        - gates/ 门禁
+        - harness/ 装配
+        - agents/ 模板
+        - bin/ CLI
+        - hooks/
+        - prompts/
+        - scripts/sync-agents.py
+        - tools/trace_writer.py
+        - CI / GitHub Actions
+        - 文档
+        - 其他 / 不确定
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 一句话说清现象和期望。
+      placeholder: |
+        我执行 X 时，出现 Y。
+        我期望的是 Z。
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 越具体越好，别人能照着跑出来。
+      placeholder: |
+        1. …
+        2. …
+        3. …
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      description: 操作系统、python3 版本、是否安装 shellcheck。
+      render: shell
+      placeholder: |
+        OS: macOS 15.x / Ubuntu 24.04
+        python3 --version: Python 3.9.x
+        shellcheck: 已装 / 未装
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充上下文
+      description: 可选。相关日志、trace、截图、关联改动。
