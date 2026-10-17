@@ -63,6 +63,7 @@ bin/                              # agent 能用的全部命令
 ├── mention  ->  mention.py       # mention markdown + 裸 @ 门
 ├── post-comment                  # 唯一合法的评论路径
 ├── orch-reconcile                # 无状态对账：扫-判-动
+├── plan-intake  ->  plan_intake.py  # 描述体按段名抽洞，出一轮清单
 ├── mc  ->  mc.py                 # 封闭 verb 的 multica 门面
 ├── gate-bypass                   # 人工逃生舱（只有人能用）
 ├── prod-approve                  # 高危生产操作的人工审批
@@ -79,7 +80,7 @@ tools/trace_writer.py             # execution_trace.jsonl 的唯一写入口
 
 gates/
 ├── _lib.py                       # GateResult / Case / trace 读取 / CLI 契约
-├── g01…g28                       # 28 道可执行硬门，G01..G28 连续
+├── g01…g29                       # 29 道可执行硬门，G01..G29 连续
 ├── verdict.py                    # 从 trace 反推单轮 verdict
 ├── finalize.py                   # 整体验收：硬门 + AC 主判
 └── contract.py                   # 开工前置 / 收尾契约校验
@@ -127,6 +128,7 @@ tests/                            # 单元测试（python3 -I -m unittest discov
 | 信息载体（四类记录） | [docs/features/information-carriers.md](docs/features/information-carriers.md) |
 | 设计取舍 | [docs/decisions.md](docs/decisions.md) |
 | issue 描述体模板 | [docs/features/issue-template.md](docs/features/issue-template.md) |
+| plan intake（描述体抽洞 + 一轮清单） | [docs/features/plan-intake.md](docs/features/plan-intake.md) |
 
 ## 实验与复盘
 

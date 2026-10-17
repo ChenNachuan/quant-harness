@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Plan intake: read an issue description against the section-name contract and
+# print the one-round checklist. Thin trampoline: see plan_intake.py.
+#
+# Not a gate and not a writer. It never edits the description — the reader of a
+# description is a human, so a human holds write authority. It only reports
+# which required sections are missing or still template scaffolding.
+#
+# `python3 -I` keeps a planted json.py in the caller's working directory from
+# shadowing the stdlib while we parse the body.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/plan_intake.py" "$@"

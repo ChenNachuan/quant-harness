@@ -341,7 +341,8 @@ if [[ -d "$BIN_SRC" ]]; then
   # them rather than inside a file that grows.
   cp -R "$BIN_SRC/." "$BIN_DST/"
   chmod +x "$BIN_DST/ctx" "$BIN_DST/mention" "$BIN_DST/post-comment" \
-           "$BIN_DST/orch-reconcile" "$BIN_DST/gate-bypass" \
+           "$BIN_DST/orch-reconcile" "$BIN_DST/plan-intake" \
+           "$BIN_DST/gate-bypass" \
            "$BIN_DST/prod-approve" \
            "$BIN_DST/third-party-review" \
            "$BIN_DST/mc" 2>/dev/null || true

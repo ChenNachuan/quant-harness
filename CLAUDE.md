@@ -16,7 +16,7 @@
 bash scripts/verify.sh    # 或 make verify — 必须全绿
 ```
 
-verify.sh 是 CI 的唯一入口，覆盖 28 道门的自测、装配冒烟、路径断言等 16 个 section。
+verify.sh 是 CI 的唯一入口，覆盖 29 道门的自测、装配冒烟、路径断言等 16 个 section。
 
 ## daemon 合约摘要
 
@@ -32,7 +32,7 @@ verify.sh 是 CI 的唯一入口，覆盖 28 道门的自测、装配冒烟、�
 harness/                  仅 daemon 契约（setup.sh + daemon/）
 agents/                   七个角色模板（agent.yaml + contract.yaml + instructions.md）
 bin/                      agent 唯一 CLI 面
-gates/                    28 道门 + 共享库（gates 包）
+gates/                    29 道门 + 共享库（gates 包）
 hooks/                    PreToolUse / Stop 钩子
 prompts/                  prompt 前缀（_prefix.{core,worker,dev}.md）
 rules/                    门禁规范散文

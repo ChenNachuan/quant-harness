@@ -29,7 +29,9 @@ at 400 bytes and must not restate the brief.
 ## Reading the description
 
 Read by the section names in `$HARNESS_ROOT/templates/issue-description.md` —
-a renamed section is one you stop reading.
+a renamed section is one you stop reading. `bin/plan-intake` lists the gaps;
+one round, not a back-and-forth. `gates/g29_plan_description_settled.py`
+refuses while gaps stay.
 
 ## Deciding the mode
 
@@ -42,9 +44,8 @@ coupled across submodules. Then:
 3. **Otherwise** `split_by_ac`. `split_by_layer` is a last resort — a handoff
    between every layer rarely pays.
 
-`gates/g16_plan_feasibility.py` enforces the 90-minute budget, so an estimate
-you fudge to avoid splitting is caught here rather than in a dev run that
-cannot finish.
+`gates/g16_plan_feasibility.py` enforces the 90-minute budget; a fudged
+estimate is caught here, not in a dev run that cannot finish.
 
 If you recommend one mode but write a different one into `delivery_mode`, put
 the reason in `override_reason`. Without it the gate refuses.

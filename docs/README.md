@@ -34,6 +34,7 @@
 | 信息载体（四类记录） | [features/information-carriers.md](features/information-carriers.md) |
 | 设计取舍 | [decisions.md](decisions.md) |
 | issue 描述体模板 | [features/issue-template.md](features/issue-template.md) |
+| plan intake（描述体抽洞 + 一轮清单） | [features/plan-intake.md](features/plan-intake.md) |
 
 每篇 features 固定四段：**做什么**（拦哪个失效形状）· **怎么实现** · **对应哪些门** · **实测证据**。
 
@@ -75,7 +76,7 @@
 - ctx 并发行为与三层封顶
 - 派单扇出 / `/note` / hook 痕迹
 - prompt 分层、trace_writer 四性质
-- 门禁套件（28 个自检 + id 连续性 + G11/G12/G21/G22 真树）
+- 门禁套件（29 个自检 + id 连续性 + G11/G12/G21/G22 真树）
 - bounce 路由契约、人工逃生舱、高危生产审批
 - 二审独立性与 severity 映射
 - orchestrator 对账纯函数夹具
