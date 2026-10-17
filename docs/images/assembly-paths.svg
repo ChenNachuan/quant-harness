@@ -1,0 +1,308 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 720" data-reader-fit="intrinsic-height" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="classic" data-quality-profile="showcase">
+<style>svg{
+  --bg:#f4f5f7; --grid:#e9edf2; --canvas-dot:#d9dee5;
+  --text:#111827; --text-muted:#5b6474; --text-dim:#9aa3b2; --text-faint:#6b7280;
+  --panel:#ffffff; --panel-border:#e5e7eb;
+  --lane-fill:rgba(248,250,252,0.65); --lane-stroke:#cbd5e1;
+  --arrow:#94a3b8; --arrow-emphasis:#059669;
+  --mask:#ffffff;
+  --frontend-fill:rgba(34,211,238,0.15); --frontend-stroke:#0891b2;
+  --backend-fill:rgba(52,211,153,0.18);  --backend-stroke:#059669;
+  --database-fill:rgba(167,139,250,0.2); --database-stroke:#7c3aed;
+  --cloud-fill:rgba(251,191,36,0.18);    --cloud-stroke:#d97706;
+  --security-fill:rgba(251,113,133,0.15);--security-stroke:#e11d48;
+  --messagebus-fill:rgba(251,146,60,0.15);--messagebus-stroke:#ea580c;
+  --external-fill:rgba(148,163,184,0.18);--external-stroke:#64748b;
+}
+  .c-grid{stroke:var(--grid);fill:none}
+  .c-mask{fill:var(--mask);stroke:none}
+  .c-lane{fill:var(--lane-fill);stroke:var(--lane-stroke);stroke-dasharray:6,6}
+  .c-lane-rule{stroke:var(--panel-border);fill:none;opacity:1}
+  .c-lane-wash{fill:var(--lane-fill);stroke:none}
+  .c-region{fill:rgba(251,191,36,0.05);stroke:var(--cloud-stroke);stroke-dasharray:8,4}
+  .c-security-group{fill:transparent;stroke:var(--security-stroke);stroke-dasharray:4,4}
+  .c-frontend{fill:var(--frontend-fill);stroke:var(--frontend-stroke)}
+  .c-backend{fill:var(--backend-fill);stroke:var(--backend-stroke)}
+  .c-database{fill:var(--database-fill);stroke:var(--database-stroke)}
+  .c-cloud{fill:var(--cloud-fill);stroke:var(--cloud-stroke)}
+  .c-security{fill:var(--security-fill);stroke:var(--security-stroke)}
+  .c-messagebus{fill:var(--messagebus-fill);stroke:var(--messagebus-stroke)}
+  .c-external{fill:var(--external-fill);stroke:var(--external-stroke)}
+  .t-primary{fill:var(--text)}
+  .t-muted{fill:var(--text-muted)}
+  .t-dim{fill:var(--text-dim)}
+  .t-faint{fill:var(--text-faint)}
+  .t-frontend{fill:var(--frontend-stroke)}
+  .t-backend{fill:var(--backend-stroke)}
+  .t-database{fill:var(--database-stroke)}
+  .t-cloud{fill:var(--cloud-stroke)}
+  .t-security{fill:var(--security-stroke)}
+  .t-messagebus{fill:var(--messagebus-stroke)}
+  .t-external{fill:var(--external-stroke)}
+  .t-edge-default{fill:var(--arrow)}
+  .t-edge-emphasis{fill:var(--arrow-emphasis)}
+  .t-edge-security{fill:var(--security-stroke)}
+  .t-edge-dashed{fill:var(--database-stroke)}
+  .a-default{stroke:var(--arrow);fill:none}
+  .a-emphasis{stroke:var(--arrow-emphasis);fill:none}
+  .a-security{stroke:var(--security-stroke);fill:none;stroke-dasharray:5,5}
+  .a-dashed{stroke:var(--database-stroke);fill:none;stroke-dasharray:4,4}
+  .m-default{fill:var(--arrow)}
+  .m-emphasis{fill:var(--arrow-emphasis)}
+  .m-security{fill:var(--security-stroke)}
+  .m-dashed{fill:var(--database-stroke)}
+  .semantic-sigil{fill:none;stroke:currentColor;stroke-width:1.35;stroke-linecap:round;stroke-linejoin:round;opacity:0.76}
+  .semantic-sigil > *{vector-effect:non-scaling-stroke}
+  .semantic-sigil .sigil-fill{fill:currentColor;stroke:none}
+  .s-frontend{color:var(--frontend-stroke)}
+  .s-backend{color:var(--backend-stroke)}
+  .s-database{color:var(--database-stroke)}
+  .s-cloud{color:var(--cloud-stroke)}
+  .s-security{color:var(--security-stroke)}
+  .s-messagebus{color:var(--messagebus-stroke)}
+  .s-external{color:var(--external-stroke)}
+</style>
+
+        <title id="archify-diagram-title">装配产物与路径解析</title>
+        <desc id="archify-diagram-description">由 Archify 生成的数据流图。</desc>
+        <!-- Definitions -->
+        <defs>
+          <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-default" />
+          </marker>
+          <marker id="arrowhead-emphasis" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-emphasis" />
+          </marker>
+          <marker id="arrowhead-security" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-security" />
+          </marker>
+          <marker id="arrowhead-dashed" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-dashed" />
+          </marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" class="c-grid" stroke-width="0.5"/>
+          </pattern>
+        </defs>
+
+        <!-- Background Grid -->
+        <rect width="100%" height="100%" fill="url(#grid)" />
+
+        <!-- Data Stages -->
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="stage" data-composition-frame-id="0" x="16" y="46" width="168" height="600" rx="10" class="c-lane" stroke-width="1"/>
+        <text x="100" y="68" class="t-dim" font-size="9" font-weight="600" text-anchor="middle">01 / 源</text>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="stage" data-composition-frame-id="1" x="231" y="46" width="168" height="600" rx="10" class="c-lane" stroke-width="1"/>
+        <text x="315" y="68" class="t-dim" font-size="9" font-weight="600" text-anchor="middle">02 / 装配</text>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="stage" data-composition-frame-id="2" x="446" y="46" width="168" height="600" rx="10" class="c-lane" stroke-width="1"/>
+        <text x="530" y="68" class="t-dim" font-size="9" font-weight="600" text-anchor="middle">03 / 产物</text>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="stage" data-composition-frame-id="3" x="661" y="46" width="168" height="600" rx="10" class="c-lane" stroke-width="1"/>
+        <text x="745" y="68" class="t-dim" font-size="9" font-weight="600" text-anchor="middle">04 / 运行</text>
+
+        <!-- Flow paths -->
+        <path data-edge-from="components" data-edge-to="daemon" data-edge-label="浅 clone" data-edge-key="0" data-edge-id="comp-daemon" data-composition-points="175,157;240,157" d="M 175 157 L 240 157" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="templates" data-edge-to="sync" data-edge-label="拼 prompt" data-edge-key="1" data-edge-id="tmpl-sync" data-composition-points="175,385;240,385" d="M 175 385 L 240 385" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="daemon" data-edge-to="root" data-edge-label="原子写产物" data-edge-key="2" data-edge-id="daemon-root" data-composition-points="390,157;455,157" d="M 390 157 L 455 157" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="daemon" data-edge-to="copied" data-edge-label="copy 目录树" data-edge-key="3" data-edge-id="daemon-copied" data-composition-points="390,157;422.5,157;422.5,271;455,271" d="M 390 157 L 422.5 157 L 422.5 271 L 455 271" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="sync" data-edge-to="claudeconf" data-edge-label="写 claude-config" data-edge-key="4" data-edge-id="sync-claude" data-composition-points="390,385;455,385" d="M 390 385 L 455 385" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="root" data-edge-to="prompt" data-edge-label="钉绝对根" data-edge-key="5" data-edge-id="root-prompt" data-composition-points="605,157;670,157" d="M 605 157 L 670 157" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="copied" data-edge-to="workdir" data-edge-label="工具可用" data-edge-key="6" data-edge-id="copied-workdir" data-composition-points="605,271;670,271" d="M 605 271 L 670 271" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="claudeconf" data-edge-to="budget" data-edge-label="分层拼接" data-edge-key="7" data-edge-id="claude-budget" data-composition-points="605,385;670,385" d="M 605 385 L 670 385" class="a-security" stroke-width="1.4" marker-end="url(#arrowhead-security)"/>
+        <path data-edge-from="prompt" data-edge-to="workdir" data-edge-label="agent 能找到工具" data-edge-key="8" data-edge-id="prompt-workdir" data-composition-points="745,186;745,242" d="M 745 186 L 745 242" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+
+        <!-- Nodes -->
+        <g id="node-components" data-node-id="components" data-node-label="_COMPONENTS" tabindex="0" role="button" aria-label="聚焦_COMPONENTS，name · repo · ref, 01 / 源" aria-pressed="false" data-node-kind="database" data-node-sublabel="name · repo · ref" data-node-tag="已存在的记录" data-node-context="01 / 源">
+          <title>_COMPONENTS · name · repo · ref · 01 / 源 · 已存在的记录</title>
+          <rect x="25" y="128" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="25" y="128" width="150" height="58" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(31 134) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="100" y="149" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">_COMPONENTS</text>
+          <text data-detail="context" x="100" y="165" class="t-muted" font-size="7" text-anchor="middle">name · repo · ref</text>
+        <text data-detail="fine" x="100" y="175" class="t-database" font-size="7" text-anchor="middle">已存在的记录</text>
+        </g>
+
+        <g id="node-templates" data-node-id="templates" data-node-label="agents / prompts" tabindex="0" role="button" aria-label="聚焦agents / prompts，模板，非运行时读取, 01 / 源" aria-pressed="false" data-node-kind="database" data-node-sublabel="模板，非运行时读取" data-node-context="01 / 源">
+          <title>agents / prompts · 模板，非运行时读取 · 01 / 源</title>
+          <rect x="25" y="356" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="25" y="356" width="150" height="58" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(31 362) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="100" y="389" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">agents / prompts</text>
+          <text data-detail="context" x="100" y="402.4" class="t-muted" font-size="7" text-anchor="middle">模板，非运行时读取</text>
+        </g>
+
+        <g id="node-daemon" data-node-id="daemon" data-node-label="daemon-harness.sh" tabindex="0" role="button" aria-label="聚焦daemon-harness.sh，只做磁盘装配, 02 / 装配" aria-pressed="false" data-node-kind="backend" data-node-sublabel="只做磁盘装配" data-node-tag="绝不 create 记录" data-node-context="02 / 装配">
+          <title>daemon-harness.sh · 只做磁盘装配 · 02 / 装配 · 绝不 create 记录</title>
+          <rect x="240" y="128" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="240" y="128" width="150" height="58" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(246 134) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="315" y="159" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">daemon-harness.sh</text>
+          <text data-detail="context" x="315" y="170" class="t-muted" font-size="7" text-anchor="middle">只做磁盘装配</text>
+        <text data-detail="fine" x="315" y="180.1" class="t-backend" font-size="7" text-anchor="middle">绝不 create 记录</text>
+        </g>
+
+        <g id="node-sync" data-node-id="sync" data-node-label="sync-agents.py" tabindex="0" role="button" aria-label="聚焦sync-agents.py，只 update 不 create, 02 / 装配" aria-pressed="false" data-node-kind="backend" data-node-sublabel="只 update 不 create" data-node-tag="缺记录 → SyncError" data-node-context="02 / 装配">
+          <title>sync-agents.py · 只 update 不 create · 02 / 装配 · 缺记录 → SyncError</title>
+          <rect x="240" y="356" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="240" y="356" width="150" height="58" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(246 362) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="306" y="377" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">sync-agents.py</text>
+          <text data-detail="context" x="315" y="393" class="t-muted" font-size="7" text-anchor="middle">只 update 不 create</text>
+        <text data-detail="fine" x="315" y="403" class="t-backend" font-size="7" text-anchor="middle">缺记录 → SyncError</text>
+        </g>
+
+        <g id="node-root" data-node-id="root" data-node-label="HARNESS_ROOT" tabindex="0" role="button" aria-label="聚焦HARNESS_ROOT，绝对根，copy 不是 symlink, 03 / 产物" aria-pressed="false" data-node-kind="database" data-node-sublabel="绝对根，copy 不是 symlink" data-node-tag="原子写 + 幂等" data-node-context="03 / 产物">
+          <title>HARNESS_ROOT · 绝对根，copy 不是 symlink · 03 / 产物 · 原子写 + 幂等</title>
+          <rect x="455" y="128" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="455" y="128" width="150" height="58" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(461 134) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="527" y="149" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">HARNESS_ROOT</text>
+          <text data-detail="context" x="530" y="165" class="t-muted" font-size="7" text-anchor="middle">绝对根，copy 不是 symlink</text>
+        <text data-detail="fine" x="530" y="175" class="t-database" font-size="7" text-anchor="middle">原子写 + 幂等</text>
+        </g>
+
+        <g id="node-copied" data-node-id="copied" data-node-label="bin · hooks · gate" tabindex="0" role="button" aria-label="聚焦bin · hooks · gate，按 resolved commit 装配, 03 / 产物" aria-pressed="false" data-node-kind="database" data-node-sublabel="按 resolved commit 装配" data-node-context="03 / 产物">
+          <title>bin · hooks · gate · 按 resolved commit 装配 · 03 / 产物</title>
+          <rect x="455" y="242" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="455" y="242" width="150" height="58" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(461 248) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="530" y="275" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">bin · hooks · gate</text>
+          <text data-detail="context" x="530" y="288.4" class="t-muted" font-size="7" text-anchor="middle">按 resolved commit 装配</text>
+        </g>
+
+        <g id="node-claudeconf" data-node-id="claudeconf" data-node-label="claude-config/" tabindex="0" role="button" aria-label="聚焦claude-config/，CLAUDE.md + settings.json, 03 / 产物" aria-pressed="false" data-node-kind="database" data-node-sublabel="CLAUDE.md + settings.json" data-node-context="03 / 产物">
+          <title>claude-config/ · CLAUDE.md + settings.json · 03 / 产物</title>
+          <rect x="455" y="356" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="455" y="356" width="150" height="58" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(461 362) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="521" y="377" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">claude-config/</text>
+          <text data-detail="context" x="530" y="393" class="t-muted" font-size="7" text-anchor="middle">CLAUDE.md + settings.json</text>
+        </g>
+
+        <g id="node-prompt" data-node-id="prompt" data-node-label="prompt 路径重写" tabindex="0" role="button" aria-label="聚焦prompt 路径重写，bin/ → $HARNESS_ROOT/, 04 / 运行" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="bin/ → $HARNESS_ROOT/" data-node-tag="裸相对路径 → SyncError" data-node-context="04 / 运行">
+          <title>prompt 路径重写 · bin/ → $HARNESS_ROOT/ · 04 / 运行 · 裸相对路径 → SyncError</title>
+          <rect x="670" y="128" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="670" y="128" width="150" height="58" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(676 134) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="745" y="159" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">prompt 路径重写</text>
+          <text data-detail="context" x="745" y="170" class="t-muted" font-size="7" text-anchor="middle">bin/ → $HARNESS_ROOT/</text>
+        <text data-detail="fine" x="745" y="180.1" class="t-messagebus" font-size="7" text-anchor="middle">裸相对路径 → SyncError</text>
+        </g>
+
+        <g id="node-workdir" data-node-id="workdir" data-node-label="agent workdir" tabindex="0" role="button" aria-label="聚焦agent workdir，每次 run 新建, 04 / 运行" aria-pressed="false" data-node-kind="backend" data-node-sublabel="每次 run 新建" data-node-tag="只有 CLAUDE.md + 产品仓" data-node-context="04 / 运行">
+          <title>agent workdir · 每次 run 新建 · 04 / 运行 · 只有 CLAUDE.md + 产品仓</title>
+          <rect x="670" y="242" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="670" y="242" width="150" height="58" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(676 248) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="739" y="263" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">agent workdir</text>
+          <text data-detail="context" x="745" y="279" class="t-muted" font-size="7" text-anchor="middle">每次 run 新建</text>
+        <text data-detail="fine" x="745" y="289" class="t-backend" font-size="7" text-anchor="middle">只有 CLAUDE.md + 产品仓</text>
+        </g>
+
+        <g id="node-budget" data-node-id="budget" data-node-label="G21 prompt_budget" tabindex="0" role="button" aria-label="聚焦G21 prompt_budget，prefix ≤5120B 等, 04 / 运行" aria-pressed="false" data-node-kind="security" data-node-sublabel="prefix ≤5120B 等" data-node-tag="cache prefix 复利" data-node-context="04 / 运行">
+          <title>G21 prompt_budget · prefix ≤5120B 等 · 04 / 运行 · cache prefix 复利</title>
+          <rect x="670" y="356" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="670" y="356" width="150" height="58" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(676 362) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="745" y="387" class="t-primary" font-size="10" font-weight="600" text-anchor="middle">G21 prompt_budget</text>
+          <text data-detail="context" x="745" y="398" class="t-muted" font-size="7" text-anchor="middle">prefix ≤5120B 等</text>
+        <text data-detail="fine" x="745" y="408.1" class="t-security" font-size="7" text-anchor="middle">cache prefix 复利</text>
+        </g>
+
+        <!-- Flow labels -->
+        <g data-detail="context" data-edge-from="components" data-edge-to="daemon" data-edge-label="浅 clone" data-edge-key="0" data-edge-id="comp-daemon">
+          <rect x="165.25" y="190" width="85.5" height="27" rx="4" class="c-mask"/>
+          <text x="208" y="201" class="t-edge-default" font-size="8" text-anchor="middle">浅 clone</text>
+        <text data-detail="fine" x="208" y="212" class="t-dim" font-size="7" text-anchor="middle">resolved commit</text>
+        </g>
+        <g data-detail="context" data-edge-from="templates" data-edge-to="sync" data-edge-label="拼 prompt" data-edge-key="1" data-edge-id="tmpl-sync">
+          <rect x="179.95" y="469" width="56.1" height="27" rx="4" class="c-mask"/>
+          <text x="208" y="480" class="t-edge-default" font-size="8" text-anchor="middle">拼 prompt</text>
+        <text data-detail="fine" x="208" y="491" class="t-dim" font-size="7" text-anchor="middle">模板</text>
+        </g>
+        <g data-detail="context" data-edge-from="daemon" data-edge-to="root" data-edge-label="原子写产物" data-edge-key="2" data-edge-id="daemon-root">
+          <rect x="392.5" y="109" width="61" height="27" rx="4" class="c-mask"/>
+          <text x="423" y="120" class="t-edge-emphasis" font-size="8" text-anchor="middle">原子写产物</text>
+        <text data-detail="fine" x="423" y="131" class="t-dim" font-size="7" text-anchor="middle">装配</text>
+        </g>
+        <g data-detail="context" data-edge-from="daemon" data-edge-to="copied" data-edge-label="copy 目录树" data-edge-key="3" data-edge-id="daemon-copied">
+          <rect x="467.05" y="304" width="65.9" height="27" rx="4" class="c-mask"/>
+          <text x="500" y="315" class="t-edge-emphasis" font-size="8" text-anchor="middle">copy 目录树</text>
+        <text data-detail="fine" x="500" y="326" class="t-dim" font-size="7" text-anchor="middle">装配</text>
+        </g>
+        <g data-detail="context" data-edge-from="sync" data-edge-to="claudeconf" data-edge-label="写 claude-config" data-edge-key="4" data-edge-id="sync-claude">
+          <rect x="377.8" y="418" width="90.4" height="27" rx="4" class="c-mask"/>
+          <text x="423" y="429" class="t-edge-default" font-size="8" text-anchor="middle">写 claude-config</text>
+        <text data-detail="fine" x="423" y="440" class="t-dim" font-size="7" text-anchor="middle">配置</text>
+        </g>
+        <g data-detail="context" data-edge-from="root" data-edge-to="prompt" data-edge-label="钉绝对根" data-edge-key="5" data-edge-id="root-prompt">
+          <rect x="600.15" y="190" width="75.7" height="27" rx="4" class="c-mask"/>
+          <text x="638" y="201" class="t-edge-emphasis" font-size="8" text-anchor="middle">钉绝对根</text>
+        <text data-detail="fine" x="638" y="212" class="t-dim" font-size="7" text-anchor="middle">$HARNESS_ROOT</text>
+        </g>
+        <g data-detail="context" data-edge-from="copied" data-edge-to="workdir" data-edge-label="工具可用" data-edge-key="6" data-edge-id="copied-workdir">
+          <rect x="612.4" y="264" width="51.2" height="27" rx="4" class="c-mask"/>
+          <text x="638" y="275" class="t-edge-default" font-size="8" text-anchor="middle">工具可用</text>
+        <text data-detail="fine" x="638" y="286" class="t-dim" font-size="7" text-anchor="middle">运行时</text>
+        </g>
+        <g data-detail="context" data-edge-from="claudeconf" data-edge-to="budget" data-edge-label="分层拼接" data-edge-key="7" data-edge-id="claude-budget">
+          <rect x="612.4" y="418" width="51.2" height="27" rx="4" class="c-mask"/>
+          <text x="638" y="429" class="t-edge-security" font-size="8" text-anchor="middle">分层拼接</text>
+        <text data-detail="fine" x="638" y="440" class="t-dim" font-size="7" text-anchor="middle">G21 预算</text>
+        </g>
+        <g data-detail="context" data-edge-from="prompt" data-edge-to="workdir" data-edge-label="agent 能找到工具" data-edge-key="8" data-edge-id="prompt-workdir">
+          <rect x="714.8" y="304" width="90.4" height="27" rx="4" class="c-mask"/>
+          <text x="760" y="315" class="t-edge-emphasis" font-size="8" text-anchor="middle">agent 能找到工具</text>
+        <text data-detail="fine" x="760" y="326" class="t-dim" font-size="7" text-anchor="middle">防止仿造</text>
+        </g>
+
+        <!-- Legend -->
+        <g data-legend="" data-legend-bridge="">
+          <text x="40" y="664" class="t-primary" font-size="12" font-weight="650">图例</text>
+          <g data-legend-semantic-kind="emphasis" data-legend-x="40" data-legend-baseline="684" data-legend-width="83">
+            <path d="M 40 681 L 74 681" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+            <text x="83" y="684" class="t-muted" font-size="10" font-weight="500">主要数据</text>
+          </g>
+          <g data-legend-semantic-kind="security" data-legend-x="145" data-legend-baseline="684" data-legend-width="93">
+            <path d="M 145 681 L 179 681" class="a-security" stroke-width="1.4" marker-end="url(#arrowhead-security)"/>
+            <text x="188" y="684" class="t-muted" font-size="10" font-weight="500">策略 / PII</text>
+          </g>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="数据存储" data-legend-x="260" data-legend-baseline="684" data-legend-width="83">
+            <rect x="260" y="676" width="14" height="9" rx="2" class="c-database" stroke-width="1"/>
+            <text x="282" y="684" class="t-muted" font-size="10" font-weight="500">数据存储</text>
+          </g>
+          <g data-legend-semantic-kind="default" data-legend-x="365" data-legend-baseline="684" data-legend-width="73">
+            <path d="M 365 681 L 399 681" class="a-default" stroke-width="1.4" marker-end="url(#arrowhead)"/>
+            <text x="408" y="684" class="t-muted" font-size="10" font-weight="500">数据流</text>
+          </g>
+        </g>
+      </svg>

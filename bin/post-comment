@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+# The single sanctioned path for posting a Multica issue comment.
+#
+# Why this exists instead of letting the model call `multica issue comment add`
+# directly:
+#
+#   1. Mention markdown must carry an exact UUID. A bare @Name posts fine and
+#      silently wakes nobody. This script refuses a body with one.
+#   2. A comment carrying agent/squad mentions enqueues work. Multica's pending
+#      dedup is thread-scoped, so two mentions in one comment is two parallel
+#      runs on the same issue. This script refuses a fan-out.
+#   3. Every comment must leave a trace in the issue context. This script writes
+#      the ctx log entry itself, carrying the new comment UUID as the pointer,
+#      so the Stop hook can tell a run that worked from one that just stopped.
+#   4. One path means one gate. hooks/guard-mention.sh denies any other route
+#      to `issue comment add`, so there is nothing to forget.
+#
+# Usage:
+#   post-comment <issue-key|issue-id> --content-file <path>
+#                [--parent <comment-id>] [--agent <name>] [--action <name>]
+#                [--summary "..."] [--role <role>] [--no-log]
+#
+#   post-comment <issue> --content-file <path> --delegate <agent-name> [--force]
+#                Record a delegation: the body must carry exactly that one
+#                mention, and the target must not already be delegated.
+#
+#   post-comment <issue> --content-file <path> --note
+#                Store the comment without waking anyone. Multica treats a
+#                comment whose first token is `/note` as human-only — no agent
+#                triggers, mentions included. Use it for records and for the
+#                squad protocol's no_action fallback.
+#
+# The body goes to multica over stdin (--content-stdin) so a content file
+# outside the working directory is fine: multica's cwd restriction applies to
+# --content-file, not to a pipe.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CTX="$HERE/ctx"
+MENTION="$HERE/mention"
+
+if [ -f "$HERE/../quant-context.env" ]; then
+  # shellcheck disable=SC1091
+  . "$HERE/../quant-context.env"
+fi
+
+die() { echo "post-comment: $*" >&2; exit 2; }
+
+# Resolved only where a comment is actually posted, not at startup: every gate
+# below must be exercisable without a multica login, and a body that fails a
+# gate should fail for that reason rather than for a missing CLI.
+find_multica() {
+  local m="${MULTICA_BIN:-}"
+  if [ -z "$m" ]; then
+    m="$(command -v multica || true)"
+  fi
+  [ -n "$m" ] || die "multica CLI not found (set MULTICA_BIN)"
+  printf '%s\n' "$m"
+}
+
+usage() {
+  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+  exit 2
+}
+
+ISSUE=""
+CONTENT=""
+PARENT=""
+AGENT="${QUANT_AGENT:-${MULTICA_AGENT_NAME:-unknown}}"
+ACTION="updated"
+SUMMARY=""
+ROLE=""
+LOG=1
+NOTE=0
+DELEGATE=""
+TERMINAL=0
+FORCE=0
+DRYRUN=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --content-file)
+      [ $# -ge 2 ] || die "--content-file needs a path"
+      CONTENT="$2"; shift 2 ;;
+    --content-stdin)
+      CONTENT="-"; shift ;;
+    --parent)
+      [ $# -ge 2 ] || die "--parent needs a comment id"
+      PARENT="$2"; shift 2 ;;
+    --agent)
+      [ $# -ge 2 ] || die "--agent needs a name"
+      AGENT="$2"; shift 2 ;;
+    --role)
+      [ $# -ge 2 ] || die "--role needs a name"
+      ROLE="$2"; shift 2 ;;
+    --action)
+      [ $# -ge 2 ] || die "--action needs one of created|routed|delegated|started|updated|completed|blocked|escalated"
+      ACTION="$2"; shift 2 ;;
+    --summary)
+      [ $# -ge 2 ] || die "--summary needs text"
+      SUMMARY="$2"; shift 2 ;;
+    --delegate)
+      [ $# -ge 2 ] || die "--delegate needs an agent name"
+      DELEGATE="$2"; shift 2 ;;
+    --terminal)
+      TERMINAL=1; shift ;;
+    --note)
+      NOTE=1; shift ;;
+    --force)
+      FORCE=1; shift ;;
+    --dry-run)
+      DRYRUN=1; shift ;;
+    --no-log)
+      LOG=0; shift ;;
+    -h|--help)
+      usage ;;
+    -*)
+      die "unknown flag $1" ;;
+    *)
+      [ -z "$ISSUE" ] || die "unexpected argument $1"
+      ISSUE="$1"; shift ;;
+  esac
+done
+
+[ -n "$ISSUE" ]   || die "missing <issue-key|issue-id>"
+[ -n "$CONTENT" ] || die "missing --content-file <path> (or --content-stdin)"
+[ "$NOTE" -eq 0 ] || [ -z "$DELEGATE" ] || die "--note and --delegate are mutually exclusive: a /note comment triggers nobody"
+
+# ── read the body ────────────────────────────────────────────────────────────
+if [ "$CONTENT" = "-" ]; then
+  BODY="$(cat)"
+else
+  [ -f "$CONTENT" ] || die "no such content file: $CONTENT"
+  BODY="$(cat "$CONTENT")"
+fi
+[ -n "${BODY//[[:space:]]/}" ] || die "comment body is empty"
+
+TMPDIR_BODY="$(mktemp)"
+trap 'rm -f "$TMPDIR_BODY"' EXIT
+printf '%s\n' "$BODY" > "$TMPDIR_BODY"
+
+# ── /note: store without waking anyone ──────────────────────────────────────
+# Multica's isNoteComment matches on the first whitespace-delimited token,
+# case-insensitively. Add the prefix only when the body does not already begin
+# with it, so a caller can write either form.
+if [ "$NOTE" -eq 1 ]; then
+  if ! printf '%s' "$BODY" | sed -n '1s/^[[:space:]]*//p' | grep -qiE '^/note([[:space:]]|$)'; then
+    printf '/note\n\n%s\n' "$BODY" > "$TMPDIR_BODY"
+    BODY="$(cat "$TMPDIR_BODY")"
+  fi
+fi
+
+# ── gate 1: no bare @Name may leave this process ─────────────────────────────
+# --cached: this gate must be deterministic and must not reach the network. A
+# cached roster catches real names; the name-shape heuristic catches the rest.
+"$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
+
+# ── gate 1b/1c: the reader decides the language and the shape ───────────────
+# There are exactly two kinds of comment and they are not interchangeable.
+#
+#   intermediate  agent -> agent. The next agent is the reader. English, short,
+#                 and NO 结论 — a heading that summarises a three-line
+#                 handoff is noise, and putting one on every comment is what
+#                 made the whole stream unreadable.
+#   terminal      agent -> human. The person reading it has to decide
+#                 something: accept the work, approve an override, unblock a
+#                 direction. Chinese, and it opens with `## 结论` because
+#                 this is the one comment they will actually read.
+#
+# `blocked` and `escalated` are terminal by definition. `--terminal` marks the
+# rest — the close-out, the request for acceptance.
+#
+# POSIX grep has no \p{Han}, and this must work on BSD grep too.
+case "$ACTION" in
+  blocked|escalated) TERMINAL=1 ;;
+esac
+
+# Role comes from the agent name. It used to be a separate optional flag that
+# the documented examples omitted, so every comment fell through to the dev
+# cap regardless of who was speaking — a reviewer's eight findings were
+# truncated and a test run was allowed to ramble.
+if [ -z "$ROLE" ]; then
+  ROLE="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+fi
+
+if [ "$NOTE" -eq 0 ]; then
+  HAS_CJK=0
+  if printf '%s' "$BODY" | python3 -I -c '
+import re, sys
+sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
+' 2>/dev/null; then
+    HAS_CJK=1
+  fi
+
+  if [ "$TERMINAL" -eq 1 ]; then
+    if [ "$HAS_CJK" -eq 0 ]; then
+      die "this is a terminal comment — the human who reads it has to judge it, and their reasoning is faster in Chinese. It carries no Chinese at all (中文)."
+    fi
+  else
+    if [ "$HAS_CJK" -eq 1 ]; then
+      die "this comment goes to another agent, so it is English. It carries Chinese — use --terminal for the one addressed to the human."
+    fi
+  fi
+
+  FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
+  HAS_TLDR=0
+  printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*结论' && HAS_TLDR=1
+
+  if [ "$TERMINAL" -eq 1 ]; then
+    if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
+      die "a terminal comment opens with \`## 结论\` — it is the one comment the human reads. Use --force if this genuinely is not that."
+    fi
+    if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: terminal comment without a 结论; --force overrides and the override is recorded" >&2
+    fi
+  else
+    if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
+      die "a \`## 结论\` belongs on the terminal comment only. This one goes to another agent — drop the heading and lead with the fact. Use --force if this really is the close-out."
+    fi
+    if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: 结论 on a non-terminal comment; --force overrides and the override is recorded" >&2
+    fi
+  fi
+
+  case "${ROLE:-}" in
+    review|second-review) LIMIT=2000 ;;
+    test)                 LIMIT=600  ;;
+    orchestrator)         LIMIT=800  ;;
+    plan)                 LIMIT=1200 ;;
+    dev|dev-debug|"")     LIMIT=1200 ;;
+    *)                    LIMIT=1200 ;;
+  esac
+  # A delegation is "this job is yours". The job is in the issue description
+  # and in plan's metadata; a 4KB handoff is the job spec pasted into a
+  # comment, which is exactly what made dispatches unreadable.
+  [ -n "$DELEGATE" ] && LIMIT=400
+
+  SIZE=$(printf '%s' "$BODY" | wc -c | tr -d ' ')
+  if [ "$SIZE" -gt "$LIMIT" ]; then
+    if [ "$FORCE" -eq 1 ]; then
+      echo "post-comment: body is ${SIZE}B over the ${ROLE} cap of ${LIMIT}B; --force overrides and the override is recorded" >&2
+    else
+      die "body is ${SIZE}B and the ${ROLE} cap is ${LIMIT}B. Command output belongs in task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
+    fi
+  fi
+
+  if [ -n "$DELEGATE" ] && [ "$FORCE" -eq 0 ]; then
+    if printf '%s' "$BODY" | grep -q '^```'; then
+      die "a delegation carries no code block. The brief is in the issue description and in plan's metadata; say which and go. Use --force if this is not a delegation."
+    fi
+  fi
+fi
+
+# ── gate 2: one delegation per comment ──────────────────────────────────────
+# Multica's pending-task dedup is thread-scoped (issue_id, agent_id,
+# comment_thread_id), so it does NOT stop two mentions in one comment from
+# running in parallel. A delegation is one task, one agent.
+TARGETS=""
+if [ "$NOTE" -eq 0 ]; then
+  TARGETS="$("$MENTION" targets "$TMPDIR_BODY" 2>/dev/null || true)"
+  NT=$(printf '%s\n' "$TARGETS" | grep -c . || true)
+  if [ "$NT" -gt 1 ]; then
+    {
+      echo "post-comment: this comment would enqueue $NT agents in parallel — refused."
+      echo "Multica dedups per comment thread, not per comment, so it will not stop them."
+      echo "Targets found:"
+      printf '%s\n' "$TARGETS" | sed 's/^/    /'
+      echo "Delegate one task to one agent per comment. Split the work, or pick one."
+    } >&2
+    exit 2
+  fi
+fi
+
+# ── gate 3: an explicit delegation must not double-fire ─────────────────────
+if [ -n "$DELEGATE" ]; then
+  [ "$NT" -eq 1 ] || die "--delegate $DELEGATE expects exactly one agent/squad mention in the body, found ${NT:-0}"
+  WANT_KIND=$(printf '%s\n' "$TARGETS" | cut -f1)
+  WANT_ID=$(printf '%s\n' "$TARGETS" | cut -f2)
+  WANT_LABEL=$(printf '%s\n' "$TARGETS" | cut -f3)
+
+  [ "$WANT_KIND" = "agent" ] || die "--delegate expects an agent mention, body carries a $WANT_KIND mention"
+  # Match the delegate against the mention's own display name. No roster lookup:
+  # this gate must run offline, and the body already names the target.
+  if [ "$WANT_LABEL" != "$DELEGATE" ]; then
+    die "body delegates to '$WANT_LABEL' but --delegate names '$DELEGATE'"
+  fi
+
+  # An un-closed delegation is the sequential half of the same problem. The
+  # member's own ctx entry closes it; --force is the human override when a
+  # member went dark.
+  STATE="$("$CTX" get "$ISSUE" --section "agents.$DELEGATE" 2>/dev/null \
+    | python3 -I -c 'import json,sys
+try: print(json.load(sys.stdin).get("state",""))
+except Exception: print("")' || true)"
+  if [ "$STATE" = "in_progress" ] && [ "$FORCE" -eq 0 ]; then
+    die "$DELEGATE already has an open delegation on this issue (state=in_progress). One task at a time — close it, or pass --force to override."
+  fi
+fi
+
+# ── dry-run: stop after the gates, show what would be sent ──────────────────
+# Used by verify.sh and by a caller that wants to see the exact body and target
+# count before spending an enqueue on it.
+if [ "$DRYRUN" -eq 1 ]; then
+  echo "dry-run: gates passed"
+  echo "  targets: $(printf '%s\n' "$TARGETS" | grep -c . 2>/dev/null || true)"
+  [ -n "$TARGETS" ] && printf '%s\n' "$TARGETS" | sed 's/^/    /'
+  [ "$NOTE" -eq 1 ] && echo "  note: yes (triggers nobody)"
+  [ -n "$DELEGATE" ] && echo "  delegate: $DELEGATE"
+  echo "  body:"
+  sed 's/^/    | /' "$TMPDIR_BODY"
+  exit 0
+fi
+
+# ── resolve issue key → id for ctx logging ──────────────────────────────────
+ISSUE_KEY=""
+if "$CTX" path "$ISSUE" >/dev/null 2>&1; then
+  ISSUE_KEY="$("$CTX" path "$ISSUE" | sed 's|.*/||; s|\.json$||')"
+fi
+
+# ── post ────────────────────────────────────────────────────────────────────
+MULTICA="$(find_multica)"
+ARGS=(issue comment add "$ISSUE")
+[ -n "$PARENT" ] && ARGS+=(--parent "$PARENT")
+ARGS+=(--content-stdin --output json)
+
+RESP="$("$MULTICA" "${ARGS[@]}" < "$TMPDIR_BODY")" || die "multica issue comment add failed"
+
+COMMENT_ID="$(printf '%s' "$RESP" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print(""); raise SystemExit(0)
+print(d.get("id") or "")
+' || true)"
+
+# Mention delivery is an admission decision, not a given: a target without
+# invoke permission, or one whose runtime is offline, is recorded and dropped.
+# Purely informational — a failure here must never abort the log write below.
+OUTCOMES="$(printf '%s' "$RESP" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+rows = d.get("trigger_outcomes") or []
+for r in rows:
+    code = r.get("reason_code") or "ok"
+    print("  mention {}: {}".format(r.get("target_id", "?"), code))
+' 2>/dev/null || true)"
+
+if [ "$NOTE" -eq 1 ]; then
+  echo "posted note ${COMMENT_ID:-<id unavailable>} (triggers nobody)"
+else
+  echo "posted comment ${COMMENT_ID:-<id unavailable>}"
+fi
+if [ -n "$OUTCOMES" ]; then
+  printf '%s\n' "$OUTCOMES"
+fi
+
+# ── dual-write: a posted comment is a writeback ──────────────────────────────
+# Reaching the issue IS the writeback. Emitting the trace event from this same
+# path means a comment cannot land without leaving the evidence G3/H3 read —
+# one action, not two steps someone can forget in between.
+#
+# When the body delivers a PR URL, that URL is what reached the issue record, so
+# it is what the event carries. Otherwise the comment itself is the writeback.
+# Non-fatal: a writeback that fails must never undo a comment that posted.
+TW="$HERE/../tools/trace_writer.py"
+if [ -f "$TW" ]; then
+  WB_FIELD="comment"
+  WB_VALUE="${COMMENT_ID:-}"
+  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+  if [ -n "$PR_URL" ]; then
+    WB_FIELD="pr_url"
+    WB_VALUE="$PR_URL"
+  fi
+  if [ -n "$WB_VALUE" ]; then
+    ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+    case "$ACTOR" in
+      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
+      *) ACTOR="human" ;;
+    esac
+    python3 -I "$TW" writeback \
+      --workspace . --actor "$ACTOR" \
+      --field "$WB_FIELD" --value "$WB_VALUE" \
+      --issue-id "${ISSUE_KEY:-$ISSUE}" \
+      >/dev/null 2>&1 || true
+
+    # A --force override of the length or structure gate is a decision, and
+    # decisions leave a record. Silent overrides are how a gate becomes
+    # decoration.
+    if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
+      python3 -I "$TW" writeback \
+        --workspace . --actor "$ACTOR" \
+        --field "comment_gate_override" \
+        --value "${ROLE:-dev}:${SIZE:-0}B" \
+        --issue-id "${ISSUE_KEY:-$ISSUE}" \
+        >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
+# ── gate 4: leave a trace the Stop hook can check ───────────────────────────
+if [ "$LOG" -eq 1 ]; then
+  if [ -z "$ISSUE_KEY" ]; then
+    RECORD="$("$MULTICA" issue get "$ISSUE" --output json 2>/dev/null || true)"
+    eval "$(printf '%s' "$RECORD" | python3 -I -c '
+import json, sys, shlex
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+ident = d.get("identifier") or d.get("key") or d.get("number") or ""
+for k, v in (("KEY", ident),
+             ("ID", d.get("id") or ""),
+             ("TITLE", d.get("title") or "")):
+    print(f"{k}={shlex.quote(str(v))}")
+')"
+    if [ -n "${KEY:-}" ]; then
+      ISSUE_KEY="$KEY"
+      "$CTX" init "$ISSUE_KEY" --id "${ID:-$ISSUE}" --title "${TITLE:-}" --agent "$AGENT" >/dev/null \
+        || die "could not create context for $ISSUE_KEY"
+    else
+      die "no context for $ISSUE and issue get returned no key; run: ctx init <key> --id <issue-id> --title ... "
+    fi
+  fi
+
+  [ -n "$SUMMARY" ] || SUMMARY="comment posted"
+  LOGARGS=(log "$ISSUE_KEY" --agent "$AGENT" --action "$ACTION" --summary "$SUMMARY")
+  [ -n "$ROLE" ] && LOGARGS+=(--role "$ROLE")
+  [ -n "$COMMENT_ID" ] && LOGARGS+=(--comment "$COMMENT_ID")
+  "$CTX" "${LOGARGS[@]}" || die "comment posted but ctx log failed (comment ${COMMENT_ID:-?})"
+fi
+
+# Record the delegation so the next one is gated on this one being closed.
+if [ -n "$DELEGATE" ] && [ -n "$ISSUE_KEY" ]; then
+  "$CTX" state "$ISSUE_KEY" --agent "$DELEGATE" --state in_progress >/dev/null 2>&1 || true
+  if [ "$LOG" -eq 1 ]; then
+    "$CTX" log "$ISSUE_KEY" --agent "$AGENT" --action delegated \
+      --summary "delegated to $DELEGATE" \
+      ${COMMENT_ID:+--comment "$COMMENT_ID"} >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

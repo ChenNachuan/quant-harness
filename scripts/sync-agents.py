@@ -3,7 +3,7 @@
 
 The harness is the reviewed source of truth for what each agent is for.
 Multica holds the live record that actually runs. Multica does not read
-harness/agents/ or harness/squads/ — those directories are templates — so this
+agents/ or squads/ — those directories are templates — so this
 script is what makes a reviewed change take effect.
 
     scripts/sync-agents.py --dry-run     # show what would change
@@ -36,9 +36,9 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-AGENTS_DIR = REPO_ROOT / "harness" / "agents"
-SQUADS_DIR = REPO_ROOT / "harness" / "squads"
-PROMPTS_DIR = REPO_ROOT / "harness" / "prompts"
+AGENTS_DIR = REPO_ROOT / "agents"
+SQUADS_DIR = REPO_ROOT / "squads"
+PROMPTS_DIR = REPO_ROOT / "prompts"
 
 # Prompt tiering: each agent declares the prefixes it loads, in order, and the
 # agent's own instructions.md is appended after them. Tiers are a closed set so
@@ -239,7 +239,7 @@ def run_json(args: list[str]):
 #: a per-run workdir that holds none of them. QUANT-18 proved the cost of not
 #: doing this: `bin/mc` was missing, so Dev wrote its own 933B imitation of it
 #: and every gate behind it stayed dark.
-HARNESS_DIR_PREFIXES = ("bin", "gate", "tools", "rules", "schemas")
+HARNESS_DIR_PREFIXES = ("bin", "gates", "tools", "rules", "schemas")
 
 #: `(?<![\w./$-])` is what makes the rewrite idempotent: it refuses to match the
 #: `bin/` already inside `$HARNESS_ROOT/bin/`, and refuses a path that is a
@@ -295,7 +295,7 @@ def assemble_prompt(agent_dir: Path, tiers: list[str]) -> str:
     git is exactly the prompt the agent gets, modulo the join and the path
     rewrite below.
 
-    The rewrite is not cosmetic. A relative `bin/`, `gate/`, `tools/` or
+    The rewrite is not cosmetic. A relative `bin/`, `gates/`, `tools/` or
     `rules/` path resolves against the agent's cwd — a per-run workdir — and
     the harness does not live there. Left relative, the tools are unfindable
     and a run invents its own, which is strictly worse than a hard failure.
@@ -495,7 +495,7 @@ def main() -> int:
     if args.only:
         agents = [a for a in agents if a["name"] == args.only]
         if not agents:
-            raise SyncError(f"no agent named {args.only!r} under harness/agents/")
+            raise SyncError(f"no agent named {args.only!r} under agents/")
 
     live_agents, live_skills, live_squads = resolve_ids()
     changes = 0

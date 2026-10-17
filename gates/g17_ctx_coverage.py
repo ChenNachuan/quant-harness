@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""G17 — a run that did work leaves its judgement behind.
+
+The issue context is the squad's shared memory, and two different things go
+in it. Facts — mr_url, phase, iteration_count — are derived from the trace by
+`bin/ctx distill` and cost nothing to get right. Judgement — what you decided,
+what you found, what you would tell the next agent — is not derivable, and it
+is the reason the file exists at all.
+
+An agent that writes no judgement section is not "done and tidy". It is a run
+the next agent cannot learn from. This gate refuses that.
+
+The empty section is the tell: `log[]` gets an entry because `post-comment`
+writes it for you, and `agents.<name>.notes` stays empty because nobody
+wrote it. A log entry proves the run happened; a judgement entry proves
+something was understood.
+
+Refuses: a run that emitted work events and left no judgement — no summary
+slot for its actor, and no note in that actor's ctx section.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from gates._lib import (  # noqa: E402
+    Case,
+    GateResult,
+    run_cli,
+)
+
+GATE_ID = "G17"
+GATE_NAME = "ctx_judgement_written"
+GATE_OWNERS = ("plan", "dev", "dev-debug", "test", "review", "orchestrator")
+GATE_STOPS = "a run that did work and left nothing the next agent could learn from"
+BOUNCE_TARGET = "dev"
+
+# Events that mean the agent did something worth writing down. A run of pure
+# bookkeeping — reading, dispatching, recording — is not judged by this gate.
+WORK_ACTIONS = (
+    "code_changed", "code_compiled", "test_run", "plan_drafted", "plan_finalized",
+    "review_verdict", "pr_created", "pr_merged", "escalate_request", "blocked_set",
+)
+
+# Actor names that may legitimately leave no judgement: a human operator is not
+# running through the agent workflow.
+SKIP_ACTORS = {"human"}
+
+
+def _find_ctx(workspace, events: list[dict]) -> dict | None:
+    """Locate the issue context document, if one is reachable."""
+    candidates: list[Path] = []
+    env = os.environ.get("QUANT_CONTEXT_DIR")
+    if env:
+        candidates.append(Path(env))
+    if workspace:
+        ws = Path(workspace)
+        candidates.append(ws / "issue-context")
+        candidates.append(ws.parent / "issue-context")
+
+    for root in candidates:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.glob("*.json")):
+            if p.name in ("index.json", "roster.json"):
+                continue
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(doc, dict) and "issue" in doc:
+                return doc
+    return None
+
+
+def has_judgement(doc: dict, actor: str) -> bool:
+    """Did this actor leave anything only it could have written?"""
+    if not actor:
+        return False
+    per = ((doc.get("summary") or {}).get("per_agent") or {})
+    text = str(per.get(actor) or "").strip()
+    if text:
+        return True
+    notes = ((doc.get("agents") or {}).get(actor) or {}).get("notes") or []
+    for n in notes:
+        if isinstance(n, dict) and str(n.get("text") or "").strip():
+            return True
+    return False
+
+
+def check(events: list[dict], workspace=None) -> GateResult:
+    workers = [e for e in events if e.get("action") in WORK_ACTIONS]
+    if not workers:
+        return GateResult(
+            gate=GATE_ID, passed=True,
+            evidence="no work events in this run — nothing to write up",
+        )
+
+    actors = sorted({str(e.get("actor") or "") for e in workers} - SKIP_ACTORS - {""})
+    if not actors:
+        return GateResult(gate=GATE_ID, passed=True, evidence="only human actors")
+
+    doc = _find_ctx(workspace, events)
+    if doc is None:
+        # No context file reachable is not the same as one with no judgement
+        # in it. Say which it was rather than failing on a missing path.
+        return GateResult(
+            gate=GATE_ID, passed=True,
+            evidence="no issue context file reachable from this workspace",
+            detail={"actors": actors, "ctx_found": False},
+        )
+
+    missing = [a for a in actors if not has_judgement(doc, a)]
+    if missing:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="worked but left no judgement for: " + ", ".join(missing),
+            hint="`bin/ctx summary <key> --agent <you> --text \"…\"` or "
+                 "`bin/ctx note <key> --agent <you> --text \"…\"` — the log entry "
+                 "post-comment writes is not this",
+            # Which actor skipped the write-up is only known here, so name
+            # them rather than falling back to the module default.
+            detail={"missing": missing, "ctx_found": True, "bounce_to": missing[0]},
+        )
+    return GateResult(
+        gate=GATE_ID, passed=True,
+        evidence=f"{len(actors)} actor(s) left judgement in the context",
+        detail={"actors": actors},
+    )
+
+
+def self_test() -> list[Case]:
+    def e(action: str, actor: str = "dev", **data) -> dict:
+        return {"action": action, "actor": actor, "phase": "P2", "data": data}
+
+    def make(label: str, events, expect: bool, doc=None) -> Case:
+        def probe(_events, ws, _doc=doc):
+            if _doc is not None:
+                # Stand in for the context lookup.
+                return check(_events, ws) if _doc is False else _check_with(_doc, _events)
+            return check(_events, ws)
+        return Case(label, events, expect, check_fn=probe)
+
+    def _check_with(doc, events):
+        workers = [x for x in events if x.get("action") in WORK_ACTIONS]
+        actors = sorted({str(x.get("actor") or "") for x in workers} - SKIP_ACTORS - {""})
+        if not workers:
+            return GateResult(gate=GATE_ID, passed=True, evidence="no work")
+        missing = [a for a in actors if not has_judgement(doc, a)]
+        if missing:
+            return GateResult(gate=GATE_ID, passed=False,
+                              evidence="worked but left no judgement for: " + ", ".join(missing))
+        return GateResult(gate=GATE_ID, passed=True, evidence="judgement present")
+
+    no_ctx = {"issue": {}, "summary": {"per_agent": {}}, "agents": {}}
+    with_summary = {"issue": {}, "summary": {"per_agent": {"dev": "found the root cause"}},
+                    "agents": {}}
+    with_notes = {"issue": {}, "summary": {},
+                  "agents": {"dev": {"role": "dev", "state": "done",
+                                     "notes": [{"at": "t", "text": "fixed the parser"}]}}}
+
+    return [
+        make("no-work-events", [], True, doc=no_ctx),
+        make("worked-left-nothing",
+             [e("test_run", cmd="pytest", exit_code=0, log_path="t",
+                test_count=1, failed_count=0)], False, doc=no_ctx),
+        make("summary-slot-counts",
+             [e("test_run", cmd="pytest", exit_code=0, log_path="t",
+                test_count=1, failed_count=0)], True, doc=with_summary),
+        make("ctx-note-counts",
+             [e("code_changed", files=["a.py"], diff_stat="x")], True, doc=with_notes),
+        make("human-actor-is-not-judged",
+             [e("test_run", actor="human", cmd="pytest", exit_code=0, log_path="t",
+                test_count=1, failed_count=0)], True, doc=no_ctx),
+    ]
+
+
+if __name__ == "__main__":
+    sys.exit(run_cli(sys.modules[__name__]))

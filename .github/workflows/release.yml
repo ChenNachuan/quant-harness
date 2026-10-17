@@ -7,17 +7,32 @@ on:
 permissions:
   contents: write
 
+# 同一个 tag 被删掉又重建时可能排进两个发布 run。绝不能让第二个打断
+# 第一个的 gh release create，所以 cancel-in-progress 必须是 false。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: Publish harness release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
+      # release 也要装 shellcheck：否则 verify.sh 的 lint 段会打印 skipped，
+      # tag 就是在没 lint 的情况下发出去的。
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+
       - name: Verify before releasing
         run: bash scripts/verify.sh
+
+      - name: Unit tests
+        run: python3 -I -m unittest discover tests -v
 
       - name: Create GitHub Release
         env:

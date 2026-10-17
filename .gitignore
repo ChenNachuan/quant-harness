@@ -12,3 +12,4 @@ __pycache__/
 issue-context/
 .roster.json
 roster.json
+.archify/

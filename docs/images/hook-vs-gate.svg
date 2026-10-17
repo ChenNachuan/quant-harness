@@ -1,0 +1,304 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 586" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="classic" data-quality-profile="showcase" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
+<style>svg{
+  --bg:#f4f5f7; --grid:#e9edf2; --canvas-dot:#d9dee5;
+  --text:#111827; --text-muted:#5b6474; --text-dim:#9aa3b2; --text-faint:#6b7280;
+  --panel:#ffffff; --panel-border:#e5e7eb;
+  --lane-fill:rgba(248,250,252,0.65); --lane-stroke:#cbd5e1;
+  --arrow:#94a3b8; --arrow-emphasis:#059669;
+  --mask:#ffffff;
+  --frontend-fill:rgba(34,211,238,0.15); --frontend-stroke:#0891b2;
+  --backend-fill:rgba(52,211,153,0.18);  --backend-stroke:#059669;
+  --database-fill:rgba(167,139,250,0.2); --database-stroke:#7c3aed;
+  --cloud-fill:rgba(251,191,36,0.18);    --cloud-stroke:#d97706;
+  --security-fill:rgba(251,113,133,0.15);--security-stroke:#e11d48;
+  --messagebus-fill:rgba(251,146,60,0.15);--messagebus-stroke:#ea580c;
+  --external-fill:rgba(148,163,184,0.18);--external-stroke:#64748b;
+}
+  .c-grid{stroke:var(--grid);fill:none}
+  .c-mask{fill:var(--mask);stroke:none}
+  .c-lane{fill:var(--lane-fill);stroke:var(--lane-stroke);stroke-dasharray:6,6}
+  .c-lane-rule{stroke:var(--panel-border);fill:none;opacity:1}
+  .c-lane-wash{fill:var(--lane-fill);stroke:none}
+  .c-region{fill:rgba(251,191,36,0.05);stroke:var(--cloud-stroke);stroke-dasharray:8,4}
+  .c-security-group{fill:transparent;stroke:var(--security-stroke);stroke-dasharray:4,4}
+  .c-frontend{fill:var(--frontend-fill);stroke:var(--frontend-stroke)}
+  .c-backend{fill:var(--backend-fill);stroke:var(--backend-stroke)}
+  .c-database{fill:var(--database-fill);stroke:var(--database-stroke)}
+  .c-cloud{fill:var(--cloud-fill);stroke:var(--cloud-stroke)}
+  .c-security{fill:var(--security-fill);stroke:var(--security-stroke)}
+  .c-messagebus{fill:var(--messagebus-fill);stroke:var(--messagebus-stroke)}
+  .c-external{fill:var(--external-fill);stroke:var(--external-stroke)}
+  .t-primary{fill:var(--text)}
+  .t-muted{fill:var(--text-muted)}
+  .t-dim{fill:var(--text-dim)}
+  .t-faint{fill:var(--text-faint)}
+  .t-frontend{fill:var(--frontend-stroke)}
+  .t-backend{fill:var(--backend-stroke)}
+  .t-database{fill:var(--database-stroke)}
+  .t-cloud{fill:var(--cloud-stroke)}
+  .t-security{fill:var(--security-stroke)}
+  .t-messagebus{fill:var(--messagebus-stroke)}
+  .t-external{fill:var(--external-stroke)}
+  .t-edge-default{fill:var(--arrow)}
+  .t-edge-emphasis{fill:var(--arrow-emphasis)}
+  .t-edge-security{fill:var(--security-stroke)}
+  .t-edge-dashed{fill:var(--database-stroke)}
+  .a-default{stroke:var(--arrow);fill:none}
+  .a-emphasis{stroke:var(--arrow-emphasis);fill:none}
+  .a-security{stroke:var(--security-stroke);fill:none;stroke-dasharray:5,5}
+  .a-dashed{stroke:var(--database-stroke);fill:none;stroke-dasharray:4,4}
+  .m-default{fill:var(--arrow)}
+  .m-emphasis{fill:var(--arrow-emphasis)}
+  .m-security{fill:var(--security-stroke)}
+  .m-dashed{fill:var(--database-stroke)}
+  .semantic-sigil{fill:none;stroke:currentColor;stroke-width:1.35;stroke-linecap:round;stroke-linejoin:round;opacity:0.76}
+  .semantic-sigil > *{vector-effect:non-scaling-stroke}
+  .semantic-sigil .sigil-fill{fill:currentColor;stroke:none}
+  .s-frontend{color:var(--frontend-stroke)}
+  .s-backend{color:var(--backend-stroke)}
+  .s-database{color:var(--database-stroke)}
+  .s-cloud{color:var(--cloud-stroke)}
+  .s-security{color:var(--security-stroke)}
+  .s-messagebus{color:var(--messagebus-stroke)}
+  .s-external{color:var(--external-stroke)}
+</style>
+
+        <title id="archify-diagram-title">Hook 与 Gate 的分工边界</title>
+        <desc id="archify-diagram-description">由 Archify 生成的架构图。</desc>
+        <!-- Definitions -->
+        <defs>
+          <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-default" />
+          </marker>
+          <marker id="arrowhead-emphasis" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-emphasis" />
+          </marker>
+          <marker id="arrowhead-security" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-security" />
+          </marker>
+          <marker id="arrowhead-dashed" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-dashed" />
+          </marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" class="c-grid" stroke-width="0.5"/>
+          </pattern>
+        </defs>
+
+        <!-- Background Grid -->
+        <rect width="100%" height="100%" fill="url(#grid)" />
+
+        <!-- Boundaries (behind everything) -->
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="Hook 面：防「能不能溜」" x="40" y="30" width="390" height="488" rx="12" class="c-region" stroke-width="1"/>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="1" data-composition-frame-label="Gate 面：防「交得对不对」" x="430" y="30" width="450" height="450" rx="12" class="c-region" stroke-width="1"/>
+
+        <!-- Connection paths (before components for correct z-order) -->
+        <g data-graph-role="automatic-crossover" style="--step:0">
+          <path data-graph-role="automatic-crossover-underlay" d="M 190 232 L 250 232" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="runtime" data-edge-to="hooks" data-edge-label="自动触发" data-edge-key="0" data-edge-id="runtime-hooks" data-composition-points="190,232;250,232" data-composition-crossover="halo" d="M 190 232 L 250 232" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:1">
+          <path data-graph-role="automatic-crossover-underlay" d="M 250 232 L 242.5 232 Q 235 232 235 224.5 L 235 96.5 Q 235 89 227.5 89 L 220 89" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="hooks" data-edge-to="guard-cmd" data-edge-label="PreToolUse" data-edge-key="1" data-edge-id="hooks-guard-cmd" data-composition-points="250,232;235,232;235,89;220,89" data-composition-crossover="halo" d="M 250 232 L 242.5 232 Q 235 232 235 224.5 L 235 96.5 Q 235 89 227.5 89 L 220 89" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:2">
+          <path data-graph-role="automatic-crossover-underlay" d="M 250 232 L 242.5 232 Q 235 232 235 239.5 L 235 361.5 Q 235 369 227.5 369 L 220 369" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="hooks" data-edge-to="guard-mention" data-edge-key="2" data-edge-id="hooks-guard-mention" data-composition-points="250,232;235,232;235,369;220,369" data-composition-crossover="halo" d="M 250 232 L 242.5 232 Q 235 232 235 239.5 L 235 361.5 Q 235 369 227.5 369 L 220 369" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        </g>
+        <path data-edge-from="hooks" data-edge-to="require-ctx" data-edge-label="Stop" data-edge-key="3" data-edge-id="hooks-require" data-composition-points="325,264;325,440" d="M 325 264 L 325 440" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        <g data-graph-role="automatic-crossover" style="--step:4">
+          <path data-graph-role="automatic-crossover-underlay" d="M 610 232 L 680 232" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="prompt" data-edge-to="gates" data-edge-label="显式调用" data-edge-key="4" data-edge-id="prompt-gates" data-composition-points="610,232;680,232" data-composition-crossover="halo" d="M 610 232 L 680 232" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:5">
+          <path data-graph-role="automatic-crossover-underlay" d="M 765 264 L 765 400" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="gates" data-edge-to="trace" data-edge-label="读事实" data-edge-key="5" data-edge-id="gates-read-trace" data-composition-points="765,264;765,400" data-composition-crossover="halo" data-composition-independent="true" d="M 765 264 L 765 400" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:6">
+          <path data-graph-role="automatic-crossover-underlay" d="M 765 200 L 765 118" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="gates" data-edge-to="bounce" data-edge-label="失败时路由" data-edge-key="6" data-edge-id="gates-bounce" data-composition-points="765,200;765,118" data-composition-crossover="halo" data-composition-independent="true" d="M 765 200 L 765 118" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:7">
+          <path data-graph-role="automatic-crossover-underlay" d="M 400 232 L 460 232" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="hooks" data-edge-to="prompt" data-edge-label="缺口互补" data-edge-key="7" data-edge-id="hooks-to-gates" data-composition-points="400,232;460,232" data-composition-crossover="halo" data-composition-independent="true" d="M 400 232 L 460 232" class="a-dashed" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        </g>
+
+        <!-- Components -->
+        <g id="node-runtime" data-node-id="runtime" data-node-label="runtime 生命周期" tabindex="0" role="button" aria-label="聚焦runtime 生命周期，session 起停 / 工具调用, 架构组件" aria-pressed="false" data-node-kind="external" data-node-sublabel="session 起停 / 工具调用" data-node-context="架构组件">
+          <title>runtime 生命周期 · session 起停 / 工具调用 · 架构组件</title>
+          <rect x="40" y="200" width="150" height="64" rx="6" class="c-mask"/>
+          <rect x="40" y="200" width="150" height="64" rx="6" class="c-external" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(46 206) scale(0.6875)">
+            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
+            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="115" y="230" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">runtime 生命周期</text>
+        <text data-detail="context" x="115" y="246" class="t-muted" font-size="9" text-anchor="middle">session 起停 / 工具调用</text>
+        </g>
+
+        <g id="node-hooks" data-node-id="hooks" data-node-label="hooks（被动）" tabindex="0" role="button" aria-label="聚焦hooks（被动），放行 / 阻断 二选一, Hook 面：防「能不能溜」" aria-pressed="false" data-node-kind="security" data-node-sublabel="放行 / 阻断 二选一" data-node-tag="强制触发" data-node-context="Hook 面：防「能不能溜」">
+          <title>hooks（被动） · 放行 / 阻断 二选一 · Hook 面：防「能不能溜」 · 强制触发</title>
+          <rect x="250" y="200" width="150" height="64" rx="6" class="c-mask"/>
+          <rect x="250" y="200" width="150" height="64" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(256 206) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="325" y="230" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">hooks（被动）</text>
+        <text data-detail="context" x="325" y="246" class="t-muted" font-size="9" text-anchor="middle">放行 / 阻断 二选一</text>
+        <text data-detail="fine" x="325" y="256" class="t-security" font-size="7" text-anchor="middle">强制触发</text>
+        </g>
+
+        <g id="node-guard-cmd" data-node-id="guard-cmd" data-node-label="guard-command" tabindex="0" role="button" aria-label="聚焦guard-command，命令位匹配器, Hook 面：防「能不能溜」" aria-pressed="false" data-node-kind="security" data-node-sublabel="命令位匹配器" data-node-context="Hook 面：防「能不能溜」">
+          <title>guard-command · 命令位匹配器 · Hook 面：防「能不能溜」</title>
+          <rect x="70" y="60" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="70" y="60" width="150" height="58" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(76 66) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="145" y="87" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">guard-command</text>
+        <text data-detail="context" x="145" y="103" class="t-muted" font-size="9" text-anchor="middle">命令位匹配器</text>
+        </g>
+
+        <g id="node-guard-mention" data-node-id="guard-mention" data-node-label="guard-mention" tabindex="0" role="button" aria-label="聚焦guard-mention，拒裸 multica / @Name, Hook 面：防「能不能溜」" aria-pressed="false" data-node-kind="security" data-node-sublabel="拒裸 multica / @Name" data-node-context="Hook 面：防「能不能溜」">
+          <title>guard-mention · 拒裸 multica / @Name · Hook 面：防「能不能溜」</title>
+          <rect x="70" y="340" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="70" y="340" width="150" height="58" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(76 346) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="145" y="367" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">guard-mention</text>
+        <text data-detail="context" x="145" y="383" class="t-muted" font-size="9" text-anchor="middle">拒裸 multica / @Name</text>
+        </g>
+
+        <g id="node-require-ctx" data-node-id="require-ctx" data-node-label="require-context" tabindex="0" role="button" aria-label="聚焦require-context，没留记录不许收工, Hook 面：防「能不能溜」" aria-pressed="false" data-node-kind="security" data-node-sublabel="没留记录不许收工" data-node-context="Hook 面：防「能不能溜」">
+          <title>require-context · 没留记录不许收工 · Hook 面：防「能不能溜」</title>
+          <rect x="250" y="440" width="150" height="58" rx="6" class="c-mask"/>
+          <rect x="250" y="440" width="150" height="58" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(256 446) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="325" y="467" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">require-context</text>
+        <text data-detail="context" x="325" y="483" class="t-muted" font-size="9" text-anchor="middle">没留记录不许收工</text>
+        </g>
+
+        <g id="node-prompt" data-node-id="prompt" data-node-label="prompt / checklist" tabindex="0" role="button" aria-label="聚焦prompt / checklist，显式调用门, Gate 面：防「交得对不对」" aria-pressed="false" data-node-kind="backend" data-node-sublabel="显式调用门" data-node-context="Gate 面：防「交得对不对」">
+          <title>prompt / checklist · 显式调用门 · Gate 面：防「交得对不对」</title>
+          <rect x="460" y="200" width="150" height="64" rx="6" class="c-mask"/>
+          <rect x="460" y="200" width="150" height="64" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(466 206) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="535" y="230" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">prompt / checklist</text>
+        <text data-detail="context" x="535" y="246" class="t-muted" font-size="9" text-anchor="middle">显式调用门</text>
+        </g>
+
+        <g id="node-gates" data-node-id="gates" data-node-label="gates/*.py（主动）" tabindex="0" role="button" aria-label="聚焦gates/*.py（主动），code + repair_hint + bounce, Gate 面：防「交得对不对」" aria-pressed="false" data-node-kind="security" data-node-sublabel="code + repair_hint + bounce" data-node-tag="可单测" data-node-context="Gate 面：防「交得对不对」">
+          <title>gates/*.py（主动） · code + repair_hint + bounce · Gate 面：防「交得对不对」 · 可单测</title>
+          <rect x="680" y="200" width="170" height="64" rx="6" class="c-mask"/>
+          <rect x="680" y="200" width="170" height="64" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(686 206) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="765" y="230" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">gates/*.py（主动）</text>
+        <text data-detail="context" x="765" y="246" class="t-muted" font-size="9" text-anchor="middle">code + repair_hint + bounce</text>
+        <text data-detail="fine" x="765" y="256" class="t-security" font-size="7" text-anchor="middle">可单测</text>
+        </g>
+
+        <g id="node-trace" data-node-id="trace" data-node-label="execution_trace.jsonl" tabindex="0" role="button" aria-label="聚焦execution_trace.jsonl，事实事件流, Gate 面：防「交得对不对」" aria-pressed="false" data-node-kind="database" data-node-sublabel="事实事件流" data-node-context="Gate 面：防「交得对不对」">
+          <title>execution_trace.jsonl · 事实事件流 · Gate 面：防「交得对不对」</title>
+          <rect x="680" y="400" width="170" height="60" rx="6" class="c-mask"/>
+          <rect x="680" y="400" width="170" height="60" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(686 406) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="765" y="428" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">execution_trace.jsonl</text>
+        <text data-detail="context" x="765" y="444" class="t-muted" font-size="9" text-anchor="middle">事实事件流</text>
+        </g>
+
+        <g id="node-bounce" data-node-id="bounce" data-node-label="BOUNCE_TARGET" tabindex="0" role="button" aria-label="聚焦BOUNCE_TARGET，修不好给谁, Gate 面：防「交得对不对」" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="修不好给谁" data-node-context="Gate 面：防「交得对不对」">
+          <title>BOUNCE_TARGET · 修不好给谁 · Gate 面：防「交得对不对」</title>
+          <rect x="680" y="60" width="170" height="58" rx="6" class="c-mask"/>
+          <rect x="680" y="60" width="170" height="58" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(686 66) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="765" y="87" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">BOUNCE_TARGET</text>
+        <text data-detail="context" x="765" y="103" class="t-muted" font-size="9" text-anchor="middle">修不好给谁</text>
+        </g>
+
+        <!-- Connection labels -->
+        <g data-detail="context" data-edge-from="runtime" data-edge-to="hooks" data-edge-label="自动触发" data-edge-key="0" data-edge-id="runtime-hooks">
+          <rect x="150.8" y="165" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="175" y="175" class="t-edge-emphasis" font-size="8" text-anchor="middle">自动触发</text>
+        </g>
+        <g data-detail="context" data-edge-from="hooks" data-edge-to="guard-cmd" data-edge-label="PreToolUse" data-edge-key="1" data-edge-id="hooks-guard-cmd">
+          <rect x="131" y="122" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="160" y="132" class="t-edge-security" font-size="8" text-anchor="middle">PreToolUse</text>
+        </g>
+
+        <g data-detail="context" data-edge-from="hooks" data-edge-to="require-ctx" data-edge-label="Stop" data-edge-key="3" data-edge-id="hooks-require">
+          <rect x="289" y="345" width="30" height="14" rx="3" class="c-mask"/>
+          <text x="304" y="355" class="t-edge-security" font-size="8" text-anchor="middle">Stop</text>
+        </g>
+        <g data-detail="context" data-edge-from="prompt" data-edge-to="gates" data-edge-label="显式调用" data-edge-key="4" data-edge-id="prompt-gates">
+          <rect x="550.8" y="165" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="575" y="175" class="t-edge-emphasis" font-size="8" text-anchor="middle">显式调用</text>
+        </g>
+        <g data-detail="context" data-edge-from="gates" data-edge-to="trace" data-edge-label="读事实" data-edge-key="5" data-edge-id="gates-read-trace">
+          <rect x="720.2" y="325" width="38.8" height="14" rx="3" class="c-mask"/>
+          <text x="739.6" y="335" class="t-edge-default" font-size="8" text-anchor="middle">读事实</text>
+        </g>
+        <g data-detail="context" data-edge-from="gates" data-edge-to="bounce" data-edge-label="失败时路由" data-edge-key="6" data-edge-id="gates-bounce">
+          <rect x="736" y="180" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="765" y="190" class="t-edge-security" font-size="8" text-anchor="middle">失败时路由</text>
+        </g>
+        <g data-detail="context" data-edge-from="hooks" data-edge-to="prompt" data-edge-label="缺口互补" data-edge-key="7" data-edge-id="hooks-to-gates">
+          <rect x="405.8" y="212" width="48.4" height="14" rx="3" class="c-mask"/>
+          <text x="430" y="222" class="t-edge-dashed" font-size="8" text-anchor="middle">缺口互补</text>
+        </g>
+
+        <!-- Boundary labels (foreground masks keep routes out of titles) -->
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="Hook 面：防「能不能溜」">
+          <rect data-graph-role="structural-frame-label-mask" x="44" y="40" width="134.2" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="48" y="53" class="t-cloud" font-size="9" font-weight="600">Hook 面：防「能不能溜」</text>
+        </g>
+
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="region" data-composition-frame-label="Gate 面：防「交得对不对」">
+          <rect data-graph-role="structural-frame-label-mask" x="434" y="40" width="145" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="438" y="53" class="t-cloud" font-size="9" font-weight="600">Gate 面：防「交得对不对」</text>
+        </g>
+
+        <!-- Legend -->
+        <g data-legend="" data-legend-bridge="">
+          <text x="40" y="550" class="t-primary" font-size="12" font-weight="650">图例</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="后端" data-legend-x="40" data-legend-baseline="570" data-legend-width="63">
+            <rect x="40" y="561" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="62" y="570" class="t-muted" font-size="10" font-weight="500">后端</text>
+          </g>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="数据库" data-legend-x="125" data-legend-baseline="570" data-legend-width="73">
+            <rect x="125" y="561" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="147" y="570" class="t-muted" font-size="10" font-weight="500">数据库</text>
+          </g>
+          <g data-legend-semantic-kind="security" data-legend-kind="security" data-legend-label="安全" data-legend-x="220" data-legend-baseline="570" data-legend-width="63">
+            <rect x="220" y="561" width="16" height="10" rx="2.5" class="c-security" stroke-width="1"/>
+            <text x="242" y="570" class="t-muted" font-size="10" font-weight="500">安全</text>
+          </g>
+          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="消息总线" data-legend-x="305" data-legend-baseline="570" data-legend-width="83">
+            <rect x="305" y="561" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
+            <text x="327" y="570" class="t-muted" font-size="10" font-weight="500">消息总线</text>
+          </g>
+          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="外部系统" data-legend-x="410" data-legend-baseline="570" data-legend-width="83">
+            <rect x="410" y="561" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
+            <text x="432" y="570" class="t-muted" font-size="10" font-weight="500">外部系统</text>
+          </g>
+        </g>
+      </svg>

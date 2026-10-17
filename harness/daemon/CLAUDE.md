@@ -13,7 +13,7 @@ front of the wrong reader is the failure this rule exists to prevent.
 **Intermediate — you are talking to the next agent.**
 
 - English. Short. Who, what, the conclusion.
-- **No `## TL;DR`.** A heading that summarises a three-line handoff is noise.
+- **No `## 结论`.** A heading that summarises a three-line handoff is noise.
 - The brief lives in the issue description and in plan's metadata. Say which;
   do not paste it.
 
@@ -22,12 +22,15 @@ Also terminal by definition: `--action blocked` and `--action escalated`.
 
 - **Chinese (中文).** The person reading it has to decide something, and their
   reasoning is faster in Chinese.
-- **Opens with `## TL;DR`.** This is the one comment they actually read.
+- **Opens with `## 结论`.** This is the one comment they actually read.
+- **Plain words.** No industry shorthand in front of a person: never `DoD`,
+  `TL;DR`, `PRD`, or a bare `AC`. Say "六项验收标准", not "DoD". The person
+  reading this is not in your stand-up.
 - It carries the decision they have to make, not a replay of what you did.
 
 `bin/post-comment` enforces both directions: a terminal comment with no
 Chinese is refused, an intermediate one that carries Chinese is refused, a
-`## TL;DR` on a non-terminal comment is refused.
+`## 结论` on a non-terminal comment is refused.
 
 Length caps come from your agent name — `test` 600B, `review` 2000B,
 `orchestrator` 800B, everything else 1200B. A delegation (`--delegate`) is
@@ -72,7 +75,7 @@ bin/prod-approve ops           # the closed set
 ```
 
 If `check` says no, stop and ask. Do not proceed and record it afterwards —
-`gate/g18_prod_op_approval.py` compares seq order, and an approval written
+`gates/g18_prod_op_approval.py` compares seq order, and an approval written
 after the fact is reported as a violation, not as permission. You cannot
 approve your own production work: the approver has to be a human.
 
@@ -102,7 +105,7 @@ Three commands, three hard rules. These are enforced, not advisory:
 
    The file has three layers and they have different writers. **Do not retype
    facts the trace already has** — `bin/ctx distill` derives them mechanically.
-   Your job is the judgement layer, and `gate/g17_ctx_coverage.py` fails a run
+   Your job is the judgement layer, and `gates/g17_ctx_coverage.py` fails a run
    that worked and left it empty:
    ```
    bin/ctx distill  <key> --trace task/execution_trace.jsonl --metadata meta.json
@@ -127,7 +130,7 @@ Three commands, three hard rules. These are enforced, not advisory:
    bin/post-comment <issue-key> --content-file ./reply.md \
      --agent <you> --action updated --summary "..."
 
-   # the close-out, addressed to the human: Chinese, opens with ## TL;DR
+   # the close-out, addressed to the human: Chinese, opens with ## 结论
    bin/post-comment <issue-key> --content-file ./closeout.md \
      --agent <you> --terminal --action completed --summary "..."
 
@@ -171,20 +174,20 @@ The trace is append-only. Actions are a closed set and every action names its
 required fields; a rejected event means the event is wrong, not the writer.
 `seq` is assigned by the writer — `--seq` is ignored.
 
-You do not issue your own verdict. `gate/verdict.py` derives it from the trace
-and `gate/finalize.py` checks it against outside facts. Saying "tests pass" or
+You do not issue your own verdict. `gates/verdict.py` derives it from the trace
+and `gates/finalize.py` checks it against outside facts. Saying "tests pass" or
 "review approved" in a comment is not evidence until the matching trace event
 exists. Before you close out:
 
 ```
-python3 gate/verdict.py  --workspace . --out task/verdict.json
-python3 gate/finalize.py --workspace .
+python3 gates/verdict.py  --workspace . --out task/verdict.json
+python3 gates/finalize.py --workspace .
 ```
 
 A development close-out needs **two** independent approvals: yours is not
 enough and neither is one reviewer's. `bin/third-party-review` runs `ocr`
 against the diff and records the second `review_verdict`. Do not grade the
-change yourself and call it a second opinion — `gate/g19_thirdparty_review.py`
+change yourself and call it a second opinion — `gates/g19_thirdparty_review.py`
 checks the sources are different.
 `rules/agent-quantities-principles.md` states what the gates refuse.
 They are executable, and a gate that fails is a real failure — fix the fact

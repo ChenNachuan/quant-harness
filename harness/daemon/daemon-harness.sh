@@ -40,25 +40,31 @@ ENV_DST="${WORKSPACES_DIR}/harness-env.sh"
 # Quant platform additions: the issue-context memory, the mention gate and the
 # workflow-completeness gate. bin/ and hooks/ land at the workspaces root so a
 # hook can resolve its sibling tools by path, independent of $HOME or cwd.
-BIN_SRC="${HARNESS_ROOT}/harness/bin"
+BIN_SRC="${HARNESS_ROOT}/bin"
 BIN_DST="${WORKSPACES_DIR}/bin"
-HOOKS_SRC="${HARNESS_ROOT}/harness/hooks"
+HOOKS_SRC="${HARNESS_ROOT}/hooks"
 HOOKS_DST="${WORKSPACES_DIR}/hooks"
-SCHEMAS_SRC="${HARNESS_ROOT}/harness/schemas"
+SCHEMAS_SRC="${HARNESS_ROOT}/schemas"
 SCHEMAS_DST="${WORKSPACES_DIR}/schemas"
-# Harness v2: the prompt tiers, the trace writer, the 15 executable gates and
+# Harness v2: the prompt tiers, the trace writer, the executable gates and
 # their normative spec. Prompts are repo-side review artefacts that sync-agents
-# pushes; tools/gate/rules land here so a run can execute the gates from its own
-# workspaces root without reaching back into the harness clone.
-PROMPTS_SRC="${HARNESS_ROOT}/harness/prompts"
+# pushes; tools/gates/rules land here so a run can execute the gates from its
+# own workspaces root without reaching back into the harness clone.
+PROMPTS_SRC="${HARNESS_ROOT}/prompts"
 PROMPTS_DST="${WORKSPACES_DIR}/prompts"
-TOOLS_SRC="${HARNESS_ROOT}/harness/tools"
+TOOLS_SRC="${HARNESS_ROOT}/tools"
 TOOLS_DST="${WORKSPACES_DIR}/tools"
-GATE_SRC="${HARNESS_ROOT}/harness/gate"
-GATE_DST="${WORKSPACES_DIR}/gate"
-RULES_SRC="${HARNESS_ROOT}/harness/rules"
-AGENTS_SRC="${HARNESS_ROOT}/harness/agents"
+GATES_SRC="${HARNESS_ROOT}/gates"
+GATES_DST="${WORKSPACES_DIR}/gates"
+RULES_SRC="${HARNESS_ROOT}/rules"
+AGENTS_SRC="${HARNESS_ROOT}/agents"
 RULES_DST="${WORKSPACES_DIR}/rules"
+# templates/ is a runtime contract, not a repo document: prompts point at
+# $HARNESS_ROOT/templates/issue-description.md and Plan reads the section names
+# from it. A pointer that resolves to nothing is the QUANT-18 shape — the agent
+# does not stop, it invents.
+TEMPLATES_SRC="${HARNESS_ROOT}/templates"
+TEMPLATES_DST="${WORKSPACES_DIR}/templates"
 QUANT_ENV_DST="${WORKSPACES_DIR}/quant-context.env"
 
 # How many older version directories to keep per component, in addition to the
@@ -366,10 +372,11 @@ copy_tree() {
 }
 copy_tree "$PROMPTS_SRC" "$PROMPTS_DST"
 copy_tree "$TOOLS_SRC" "$TOOLS_DST"
-copy_tree "$GATE_SRC" "$GATE_DST"
+copy_tree "$GATES_SRC" "$GATES_DST"
 copy_tree "$RULES_SRC" "$RULES_DST"
+copy_tree "$TEMPLATES_SRC" "$TEMPLATES_DST"
 
-# `gate/contract.py` resolves agents/<name>/contract.yaml relative to the
+# `gates/contract.py` resolves agents/<name>/contract.yaml relative to the
 # gate's parent, so the contracts have to travel with the gates. Only the
 # contracts: agent.yaml and instructions.md are templates for sync-agents.py
 # to push, not runtime state, and copying them would leave a second copy of
@@ -383,7 +390,7 @@ if [ -d "${AGENTS_SRC}" ]; then
     cp "$_c" "${WORKSPACES_DIR}/agents/${_role}/contract.yaml"
   done
 fi
-chmod +x "$TOOLS_DST"/trace_writer.py "$GATE_DST"/*.py 2>/dev/null || true
+chmod +x "$TOOLS_DST"/trace_writer.py "$GATES_DST"/*.py 2>/dev/null || true
 
 # quant-context.env is the single place a tool learns where the issue contexts
 # live and which multica binary to call. Written at assembly time so a tool
@@ -395,9 +402,10 @@ chmod +x "$TOOLS_DST"/trace_writer.py "$GATE_DST"/*.py 2>/dev/null || true
   echo "QUANT_HOOKS='${HOOKS_DST}'"
   echo "QUANT_SCHEMA='${SCHEMAS_DST}/issue-context.schema.json'"
   echo "QUANT_TOOLS='${TOOLS_DST}'"
-  echo "QUANT_GATE='${GATE_DST}'"
+  echo "QUANT_GATE='${GATES_DST}'"
   echo "QUANT_PROMPTS='${PROMPTS_DST}'"
   echo "QUANT_RULES='${RULES_DST}'"
+  echo "QUANT_TEMPLATES='${TEMPLATES_DST}'"
   if command -v multica >/dev/null 2>&1; then
     echo "MULTICA_BIN='$(command -v multica)'"
   fi

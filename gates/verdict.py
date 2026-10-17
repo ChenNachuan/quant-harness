@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Derive a verdict from the trace. The agent does not get a vote.
+
+Decentralised on purpose: there is no single place an agent can reach to flip
+its grade. The verdict is a function of the events, and the events are facts
+with a closed action set and system-assigned ordering.
+
+    python3 gates/verdict.py --workspace . [--json] [--out verdict.json]
+
+exit 0 pass · exit 1 reject · exit 2 refused
+
+What it does:
+  1. Infers `task_type` from the events (never from a field the agent set).
+  2. Looks up that type's `must_have_actions`. Any one missing is a veto —
+     there is no partial pass.
+  3. Runs the gates that speak to the verdict and records which of them
+     disagreed.
+  4. Writes `verdict.json` with the evidence it used, so a reader can see why.
+
+A `verdict=pass` written by an agent into its own trace is ignored entirely;
+that claim is checked by G7, not consumed here.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from gates import _lib  # noqa: E402
+
+GATE_DIR = Path(__file__).resolve().parent
+
+# What a type of work must have produced before a pass is even considered.
+MUST_HAVE: dict[str, tuple[str, ...]] = {
+    "development": ("task_started", "plan_drafted", "code_changed", "test_run",
+                    "pr_created"),
+    "analysis": ("task_started", "context_read", "writeback"),
+    "unknown": ("task_started",),
+}
+
+# Gates whose disagreement vetoes a pass. The rest inform the report but do not
+# decide — otherwise a run cannot finish anything at all.
+VETO_GATES = ("G1", "G2", "G6", "G7", "G14")
+
+
+def infer_task_type(events: list[dict]) -> str:
+    if _lib.has(events, "code_changed") or _lib.has(events, "pr_created"):
+        return "development"
+    if _lib.has(events, "writeback") or _lib.has(events, "handoff_enqueued"):
+        return "analysis"
+    return "unknown"
+
+
+def run_gates(events: list[dict], workspace) -> list[dict]:
+    out = []
+    for mod in sorted(_lib.iter_gate_modules(), key=lambda m: getattr(m, "GATE_ID", "")):
+        try:
+            res = mod.check(events, workspace)
+        except Exception as exc:  # noqa: BLE001
+            out.append({"gate": getattr(mod, "GATE_ID", "?"), "passed": False,
+                        "error": repr(exc)})
+            continue
+        out.append(res.to_json())
+    return out
+
+
+def compute(events: list[dict], workspace=None) -> dict:
+    task_type = infer_task_type(events)
+    missing = [a for a in MUST_HAVE[task_type] if not _lib.has(events, a)]
+
+    gate_results = run_gates(events, workspace)
+    by_id = {g["gate"]: g for g in gate_results}
+    vetoed = [g for gid, g in sorted(by_id.items())
+              if gid in VETO_GATES and not g.get("passed")]
+
+    reasons: list[str] = []
+    if missing:
+        reasons.append("missing required actions: " + ", ".join(missing))
+    for g in vetoed:
+        reasons.append(f"{g['gate']} failed: {g.get('evidence', '')}")
+
+    unverified = [g["gate"] for g in gate_results
+                  if g.get("passed") and "unverified" in str(g.get("evidence", "")).lower()]
+
+    verdict = "pass" if not reasons else "reject"
+    return {
+        "verdict": verdict,
+        "task_type": task_type,
+        "missing_actions": missing,
+        "reasons": reasons,
+        "unverified": unverified,
+        "gates": gate_results,
+        "derived_from": _lib.seqs(events),
+        "event_count": len(events),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="gates/verdict")
+    p.add_argument("--workspace")
+    p.add_argument("--trace")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--out", help="also write the verdict JSON here")
+    a = p.parse_args(argv)
+
+    if not a.workspace and not a.trace:
+        print("verdict: need --workspace or --trace", file=sys.stderr)
+        return 2
+
+    events = _lib.read_events(a.workspace, a.trace)
+    result = compute(events, a.workspace)
+
+    if a.out:
+        out = Path(a.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
+                       encoding="utf-8")
+
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(f"verdict: {result['verdict']}  task_type={result['task_type']}  "
+              f"events={result['event_count']}")
+        for r in result["reasons"]:
+            print(f"  - {r}")
+        if result["unverified"]:
+            print("  unverified: " + ", ".join(result["unverified"]))
+
+    return 0 if result["verdict"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

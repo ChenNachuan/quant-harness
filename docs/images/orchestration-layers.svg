@@ -1,0 +1,353 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 618" role="img" lang="zh-CN" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="classic" data-quality-profile="showcase" data-reader-fit="intrinsic-height" data-reader-min-text="7.5" data-reader-primary-text="14">
+<style>svg{
+  --bg:#f4f5f7; --grid:#e9edf2; --canvas-dot:#d9dee5;
+  --text:#111827; --text-muted:#5b6474; --text-dim:#9aa3b2; --text-faint:#6b7280;
+  --panel:#ffffff; --panel-border:#e5e7eb;
+  --lane-fill:rgba(248,250,252,0.65); --lane-stroke:#cbd5e1;
+  --arrow:#94a3b8; --arrow-emphasis:#059669;
+  --mask:#ffffff;
+  --frontend-fill:rgba(34,211,238,0.15); --frontend-stroke:#0891b2;
+  --backend-fill:rgba(52,211,153,0.18);  --backend-stroke:#059669;
+  --database-fill:rgba(167,139,250,0.2); --database-stroke:#7c3aed;
+  --cloud-fill:rgba(251,191,36,0.18);    --cloud-stroke:#d97706;
+  --security-fill:rgba(251,113,133,0.15);--security-stroke:#e11d48;
+  --messagebus-fill:rgba(251,146,60,0.15);--messagebus-stroke:#ea580c;
+  --external-fill:rgba(148,163,184,0.18);--external-stroke:#64748b;
+}
+  .c-grid{stroke:var(--grid);fill:none}
+  .c-mask{fill:var(--mask);stroke:none}
+  .c-lane{fill:var(--lane-fill);stroke:var(--lane-stroke);stroke-dasharray:6,6}
+  .c-lane-rule{stroke:var(--panel-border);fill:none;opacity:1}
+  .c-lane-wash{fill:var(--lane-fill);stroke:none}
+  .c-region{fill:rgba(251,191,36,0.05);stroke:var(--cloud-stroke);stroke-dasharray:8,4}
+  .c-security-group{fill:transparent;stroke:var(--security-stroke);stroke-dasharray:4,4}
+  .c-frontend{fill:var(--frontend-fill);stroke:var(--frontend-stroke)}
+  .c-backend{fill:var(--backend-fill);stroke:var(--backend-stroke)}
+  .c-database{fill:var(--database-fill);stroke:var(--database-stroke)}
+  .c-cloud{fill:var(--cloud-fill);stroke:var(--cloud-stroke)}
+  .c-security{fill:var(--security-fill);stroke:var(--security-stroke)}
+  .c-messagebus{fill:var(--messagebus-fill);stroke:var(--messagebus-stroke)}
+  .c-external{fill:var(--external-fill);stroke:var(--external-stroke)}
+  .t-primary{fill:var(--text)}
+  .t-muted{fill:var(--text-muted)}
+  .t-dim{fill:var(--text-dim)}
+  .t-faint{fill:var(--text-faint)}
+  .t-frontend{fill:var(--frontend-stroke)}
+  .t-backend{fill:var(--backend-stroke)}
+  .t-database{fill:var(--database-stroke)}
+  .t-cloud{fill:var(--cloud-stroke)}
+  .t-security{fill:var(--security-stroke)}
+  .t-messagebus{fill:var(--messagebus-stroke)}
+  .t-external{fill:var(--external-stroke)}
+  .t-edge-default{fill:var(--arrow)}
+  .t-edge-emphasis{fill:var(--arrow-emphasis)}
+  .t-edge-security{fill:var(--security-stroke)}
+  .t-edge-dashed{fill:var(--database-stroke)}
+  .a-default{stroke:var(--arrow);fill:none}
+  .a-emphasis{stroke:var(--arrow-emphasis);fill:none}
+  .a-security{stroke:var(--security-stroke);fill:none;stroke-dasharray:5,5}
+  .a-dashed{stroke:var(--database-stroke);fill:none;stroke-dasharray:4,4}
+  .m-default{fill:var(--arrow)}
+  .m-emphasis{fill:var(--arrow-emphasis)}
+  .m-security{fill:var(--security-stroke)}
+  .m-dashed{fill:var(--database-stroke)}
+  .semantic-sigil{fill:none;stroke:currentColor;stroke-width:1.35;stroke-linecap:round;stroke-linejoin:round;opacity:0.76}
+  .semantic-sigil > *{vector-effect:non-scaling-stroke}
+  .semantic-sigil .sigil-fill{fill:currentColor;stroke:none}
+  .s-frontend{color:var(--frontend-stroke)}
+  .s-backend{color:var(--backend-stroke)}
+  .s-database{color:var(--database-stroke)}
+  .s-cloud{color:var(--cloud-stroke)}
+  .s-security{color:var(--security-stroke)}
+  .s-messagebus{color:var(--messagebus-stroke)}
+  .s-external{color:var(--external-stroke)}
+</style>
+
+        <title id="archify-diagram-title">编排两层模型：roadmap 层与 issue 内层</title>
+        <desc id="archify-diagram-description">由 Archify 生成的架构图。</desc>
+        <!-- Definitions -->
+        <defs>
+          <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-default" />
+          </marker>
+          <marker id="arrowhead-emphasis" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-emphasis" />
+          </marker>
+          <marker id="arrowhead-security" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-security" />
+          </marker>
+          <marker id="arrowhead-dashed" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+            <polygon points="0 0, 10 3.5, 0 7" class="m-dashed" />
+          </marker>
+          <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" class="c-grid" stroke-width="0.5"/>
+          </pattern>
+        </defs>
+
+        <!-- Background Grid -->
+        <rect width="100%" height="100%" fill="url(#grid)" />
+
+        <!-- Boundaries (behind everything) -->
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="0" data-composition-frame-label="roadmap 层：切「下一个施工单」" x="200" y="30" width="430" height="414" rx="12" class="c-region" stroke-width="1"/>
+
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="region" data-composition-frame-id="1" data-composition-frame-label="issue 内层：切「一个施工单怎么推进」" x="650" y="30" width="210" height="520" rx="12" class="c-region" stroke-width="1"/>
+
+        <!-- Connection paths (before components for correct z-order) -->
+        <g data-graph-role="automatic-crossover" style="--step:0">
+          <path data-graph-role="automatic-crossover-underlay" d="M 170 280 L 230 280" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="human" data-edge-to="roadmap" data-edge-label="开 tracker" data-edge-key="0" data-edge-id="human-open" data-composition-points="170,280;230,280" data-composition-crossover="halo" data-composition-independent="true" d="M 170 280 L 230 280" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:1">
+          <path data-graph-role="automatic-crossover-underlay" d="M 380 266 L 407 266 Q 415 266 415 258 L 415 96 Q 415 88 423 88 L 450 88" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="roadmap" data-edge-to="stage1" data-edge-label="开出 S1" data-edge-key="1" data-edge-id="roadmap-s1" data-composition-points="380,266;415,266;415,88;450,88" data-composition-crossover="halo" data-composition-independent="true" d="M 380 266 L 407 266 Q 415 266 415 258 L 415 96 Q 415 88 423 88 L 450 88" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:2">
+          <path data-graph-role="automatic-crossover-underlay" d="M 291 250 L 291 186 Q 291 178 299 178 L 450 178" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="roadmap" data-edge-to="stage2" data-edge-key="2" data-edge-id="roadmap-s2" data-composition-points="291,250;291,178;450,178" data-composition-crossover="halo" data-composition-independent="true" d="M 291 250 L 291 186 Q 291 178 299 178 L 450 178" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:3">
+          <path data-graph-role="automatic-crossover-underlay" d="M 305 250 L 305 234 Q 305 226 313 226 L 418 226 Q 426 226 426 234 L 426 260 Q 426 268 434 268 L 450 268" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="roadmap" data-edge-to="stageN" data-edge-label="开出下一阶段" data-edge-key="3" data-edge-id="roadmap-sn" data-composition-points="305,250;305,226;426,226;426,268;450,268" data-composition-crossover="halo" data-composition-independent="true" d="M 305 250 L 305 234 Q 305 226 313 226 L 418 226 Q 426 226 426 234 L 426 260 Q 426 268 434 268 L 450 268" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:4">
+          <path data-graph-role="automatic-crossover-underlay" d="M 515 296 L 515 360" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="stageN" data-edge-to="barrier" data-edge-label="stage 全完成" data-edge-key="4" data-edge-id="stage-barrier" data-composition-points="515,296;515,360" data-composition-crossover="halo" data-composition-independent="true" d="M 515 296 L 515 360" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:5">
+          <path data-graph-role="automatic-crossover-underlay" d="M 450 392 L 423 392 Q 415 392 415 384 L 415 306 Q 415 298 407 298 L 380 298" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="barrier" data-edge-to="roadmap" data-edge-label="唤醒父 assignee" data-edge-key="5" data-edge-id="barrier-wake" data-composition-points="450,392;415,392;415,298;380,298" data-composition-crossover="halo" data-composition-independent="true" d="M 450 392 L 423 392 Q 415 392 415 384 L 415 306 Q 415 298 407 298 L 380 298" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:6">
+          <path data-graph-role="automatic-crossover-underlay" d="M 741.95 120 L 741.95 150" fill="none" stroke="var(--mask)" stroke-width="5.8" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="plan" data-edge-to="dev" data-edge-label="assignment" data-edge-key="6" data-edge-id="plan-dev" data-composition-points="741.95,120;741.95,150" data-composition-crossover="halo" data-composition-independent="true" d="M 741.95 120 L 741.95 150" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:7">
+          <path data-graph-role="automatic-crossover-underlay" d="M 750 210 L 750 240" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="dev" data-edge-to="review" data-edge-label="pr_created" data-edge-key="7" data-edge-id="dev-review" data-composition-points="750,210;750,240" data-composition-crossover="halo" data-composition-independent="true" d="M 750 210 L 750 240" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:8">
+          <path data-graph-role="automatic-crossover-underlay" d="M 750 300 L 750 360" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="review" data-edge-to="iteration" data-edge-label="approved + sha" data-edge-key="8" data-edge-id="review-iter" data-composition-points="750,300;750,360" data-composition-crossover="halo" data-composition-independent="true" d="M 750 300 L 750 360" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:9">
+          <path data-graph-role="automatic-crossover-underlay" d="M 762 424 L 762 470" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="iteration" data-edge-to="reconcile" data-edge-label="推进 iteration" data-edge-key="9" data-edge-id="iter-reconcile" data-composition-points="762,424;762,470" data-composition-crossover="halo" data-composition-independent="true" d="M 762 424 L 762 470" class="a-dashed" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        </g>
+        <g data-graph-role="automatic-crossover" style="--step:10">
+          <path data-graph-role="automatic-crossover-underlay" d="M 680 500 L 664 500 Q 656 500 656 492 L 656 98 Q 656 90 664 90 L 680 90" fill="none" stroke="var(--mask)" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" pointer-events="none"/>
+          <path data-edge-from="reconcile" data-edge-to="plan" data-edge-label="对账后派单" data-edge-key="10" data-edge-id="reconcile-plan" data-composition-points="680,500;656,500;656,90;680,90" data-composition-crossover="halo" data-composition-independent="true" d="M 680 500 L 664 500 Q 656 500 656 492 L 656 98 Q 656 90 664 90 L 680 90" class="a-dashed" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        </g>
+
+        <!-- Components -->
+        <g id="node-human" data-node-id="human" data-node-label="人" tabindex="0" role="button" aria-label="聚焦人，开顶层 issue, 架构组件" aria-pressed="false" data-node-kind="external" data-node-sublabel="开顶层 issue" data-node-context="架构组件">
+          <title>人 · 开顶层 issue · 架构组件</title>
+          <rect x="40" y="250" width="130" height="60" rx="6" class="c-mask"/>
+          <rect x="40" y="250" width="130" height="60" rx="6" class="c-external" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(46 256) scale(0.6875)">
+            <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
+            <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="105" y="278" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">人</text>
+        <text data-detail="context" x="105" y="294" class="t-muted" font-size="9" text-anchor="middle">开顶层 issue</text>
+        </g>
+
+        <g id="node-roadmap" data-node-id="roadmap" data-node-label="roadmap tracker" tabindex="0" role="button" aria-label="聚焦roadmap tracker，task_type=roadmap, roadmap 层：切「下一个施工单」" aria-pressed="false" data-node-kind="backend" data-node-sublabel="task_type=roadmap" data-node-tag="父 issue" data-node-context="roadmap 层：切「下一个施工单」">
+          <title>roadmap tracker · task_type=roadmap · roadmap 层：切「下一个施工单」 · 父 issue</title>
+          <rect x="230" y="250" width="150" height="64" rx="6" class="c-mask"/>
+          <rect x="230" y="250" width="150" height="64" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(236 256) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="305" y="280" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">roadmap tracker</text>
+        <text data-detail="context" x="305" y="296" class="t-muted" font-size="9" text-anchor="middle">task_type=roadmap</text>
+        <text data-detail="fine" x="305" y="306" class="t-backend" font-size="7" text-anchor="middle">父 issue</text>
+        </g>
+
+        <g id="node-stage1" data-node-id="stage1" data-node-label="S1 子任务" tabindex="0" role="button" aria-label="聚焦S1 子任务，--stage 1, roadmap 层：切「下一个施工单」" aria-pressed="false" data-node-kind="database" data-node-sublabel="--stage 1" data-node-context="roadmap 层：切「下一个施工单」">
+          <title>S1 子任务 · --stage 1 · roadmap 层：切「下一个施工单」</title>
+          <rect x="450" y="60" width="130" height="56" rx="6" class="c-mask"/>
+          <rect x="450" y="60" width="130" height="56" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(456 66) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="86" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">S1 子任务</text>
+        <text data-detail="context" x="515" y="102" class="t-muted" font-size="9" text-anchor="middle">--stage 1</text>
+        </g>
+
+        <g id="node-stage2" data-node-id="stage2" data-node-label="S2 子任务" tabindex="0" role="button" aria-label="聚焦S2 子任务，--stage 2, roadmap 层：切「下一个施工单」" aria-pressed="false" data-node-kind="database" data-node-sublabel="--stage 2" data-node-context="roadmap 层：切「下一个施工单」">
+          <title>S2 子任务 · --stage 2 · roadmap 层：切「下一个施工单」</title>
+          <rect x="450" y="150" width="130" height="56" rx="6" class="c-mask"/>
+          <rect x="450" y="150" width="130" height="56" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(456 156) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="176" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">S2 子任务</text>
+        <text data-detail="context" x="515" y="192" class="t-muted" font-size="9" text-anchor="middle">--stage 2</text>
+        </g>
+
+        <g id="node-stageN" data-node-id="stageN" data-node-label="Sn 子任务" tabindex="0" role="button" aria-label="聚焦Sn 子任务，--stage N, roadmap 层：切「下一个施工单」" aria-pressed="false" data-node-kind="database" data-node-sublabel="--stage N" data-node-tag="无 stage 则永不唤醒" data-node-context="roadmap 层：切「下一个施工单」">
+          <title>Sn 子任务 · --stage N · roadmap 层：切「下一个施工单」 · 无 stage 则永不唤醒</title>
+          <rect x="450" y="240" width="130" height="56" rx="6" class="c-mask"/>
+          <rect x="450" y="240" width="130" height="56" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(456 246) scale(0.6875)">
+            <ellipse cx="8" cy="4" rx="5" ry="2"/>
+            <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="266" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Sn 子任务</text>
+        <text data-detail="context" x="515" y="282" class="t-muted" font-size="9" text-anchor="middle">--stage N</text>
+        <text data-detail="fine" x="515" y="288" class="t-database" font-size="7" text-anchor="middle">无 stage 则永不唤醒</text>
+        </g>
+
+        <g id="node-barrier" data-node-id="barrier" data-node-label="stage 屏障" tabindex="0" role="button" aria-label="聚焦stage 屏障，该 stage 全完成才唤醒父级, roadmap 层：切「下一个施工单」" aria-pressed="false" data-node-kind="security" data-node-sublabel="该 stage 全完成才唤醒父级" data-node-context="roadmap 层：切「下一个施工单」">
+          <title>stage 屏障 · 该 stage 全完成才唤醒父级 · roadmap 层：切「下一个施工单」</title>
+          <rect x="450" y="360" width="150" height="64" rx="6" class="c-mask"/>
+          <rect x="450" y="360" width="150" height="64" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(456 366) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="525" y="390" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">stage 屏障</text>
+        <text data-detail="context" x="525" y="406" class="t-muted" font-size="9" text-anchor="middle">该 stage 全完成才唤醒父级</text>
+        </g>
+
+        <g id="node-plan" data-node-id="plan" data-node-label="plan" tabindex="0" role="button" aria-label="聚焦plan，固定第一站, issue 内层：切「一个施工单怎么推进」" aria-pressed="false" data-node-kind="backend" data-node-sublabel="固定第一站" data-node-tag="G25 判据是缺失" data-node-context="issue 内层：切「一个施工单怎么推进」">
+          <title>plan · 固定第一站 · issue 内层：切「一个施工单怎么推进」 · G25 判据是缺失</title>
+          <rect x="680" y="60" width="140" height="60" rx="6" class="c-mask"/>
+          <rect x="680" y="60" width="140" height="60" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(686 66) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="750" y="88" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">plan</text>
+        <text data-detail="context" x="750" y="104" class="t-muted" font-size="9" text-anchor="middle">固定第一站</text>
+        <text data-detail="fine" x="750" y="112" class="t-backend" font-size="7" text-anchor="middle">G25 判据是缺失</text>
+        </g>
+
+        <g id="node-dev" data-node-id="dev" data-node-label="dev" tabindex="0" role="button" aria-label="聚焦dev，commit + push + PR, issue 内层：切「一个施工单怎么推进」" aria-pressed="false" data-node-kind="backend" data-node-sublabel="commit + push + PR" data-node-context="issue 内层：切「一个施工单怎么推进」">
+          <title>dev · commit + push + PR · issue 内层：切「一个施工单怎么推进」</title>
+          <rect x="680" y="150" width="140" height="60" rx="6" class="c-mask"/>
+          <rect x="680" y="150" width="140" height="60" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(686 156) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="750" y="178" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">dev</text>
+        <text data-detail="context" x="750" y="194" class="t-muted" font-size="9" text-anchor="middle">commit + push + PR</text>
+        </g>
+
+        <g id="node-review" data-node-id="review" data-node-label="test + review" tabindex="0" role="button" aria-label="聚焦test + review，独立复跑与一审查, issue 内层：切「一个施工单怎么推进」" aria-pressed="false" data-node-kind="backend" data-node-sublabel="独立复跑与一审查" data-node-context="issue 内层：切「一个施工单怎么推进」">
+          <title>test + review · 独立复跑与一审查 · issue 内层：切「一个施工单怎么推进」</title>
+          <rect x="680" y="240" width="140" height="60" rx="6" class="c-mask"/>
+          <rect x="680" y="240" width="140" height="60" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(686 246) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="750" y="268" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">test + review</text>
+        <text data-detail="context" x="750" y="284" class="t-muted" font-size="9" text-anchor="middle">独立复跑与一审查</text>
+        </g>
+
+        <g id="node-iteration" data-node-id="iteration" data-node-label="mr_iteration" tabindex="0" role="button" aria-label="聚焦mr_iteration，compute_next_iteration, issue 内层：切「一个施工单怎么推进」" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="compute_next_iteration" data-node-tag="approved + merge sha" data-node-context="issue 内层：切「一个施工单怎么推进」">
+          <title>mr_iteration · compute_next_iteration · issue 内层：切「一个施工单怎么推进」 · approved + merge sha</title>
+          <rect x="680" y="360" width="150" height="64" rx="6" class="c-mask"/>
+          <rect x="680" y="360" width="150" height="64" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(686 366) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="755" y="390" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">mr_iteration</text>
+        <text data-detail="context" x="755" y="406" class="t-muted" font-size="9" text-anchor="middle">compute_next_iteration</text>
+        <text data-detail="fine" x="755" y="416" class="t-messagebus" font-size="7" text-anchor="middle">approved + merge sha</text>
+        </g>
+
+        <g id="node-reconcile" data-node-id="reconcile" data-node-label="orch-reconcile" tabindex="0" role="button" aria-label="聚焦orch-reconcile，扫-判-动, issue 内层：切「一个施工单怎么推进」" aria-pressed="false" data-node-kind="backend" data-node-sublabel="扫-判-动" data-node-context="issue 内层：切「一个施工单怎么推进」">
+          <title>orch-reconcile · 扫-判-动 · issue 内层：切「一个施工单怎么推进」</title>
+          <rect x="680" y="470" width="150" height="60" rx="6" class="c-mask"/>
+          <rect x="680" y="470" width="150" height="60" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(686 476) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="755" y="498" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">orch-reconcile</text>
+        <text data-detail="context" x="755" y="514" class="t-muted" font-size="9" text-anchor="middle">扫-判-动</text>
+        </g>
+
+        <!-- Connection labels -->
+        <g data-detail="context" data-edge-from="human" data-edge-to="roadmap" data-edge-label="开 tracker" data-edge-key="0" data-edge-id="human-open">
+          <rect x="171" y="260" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="200" y="270" class="t-edge-emphasis" font-size="8" text-anchor="middle">开 tracker</text>
+        </g>
+        <g data-detail="context" data-edge-from="roadmap" data-edge-to="stage1" data-edge-label="开出 S1" data-edge-key="1" data-edge-id="roadmap-s1">
+          <rect x="393.2" y="157" width="43.6" height="14" rx="3" class="c-mask"/>
+          <text x="415" y="167" class="t-edge-default" font-size="8" text-anchor="middle">开出 S1</text>
+        </g>
+
+        <g data-detail="context" data-edge-from="roadmap" data-edge-to="stageN" data-edge-label="开出下一阶段" data-edge-key="3" data-edge-id="roadmap-sn">
+          <rect x="331.7" y="206" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="365.5" y="216" class="t-edge-default" font-size="8" text-anchor="middle">开出下一阶段</text>
+        </g>
+        <g data-detail="context" data-edge-from="stageN" data-edge-to="barrier" data-edge-label="stage 全完成" data-edge-key="4" data-edge-id="stage-barrier">
+          <rect x="521" y="321" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="554.8" y="331" class="t-edge-security" font-size="8" text-anchor="middle">stage 全完成</text>
+        </g>
+        <g data-detail="context" data-edge-from="barrier" data-edge-to="roadmap" data-edge-label="唤醒父 assignee" data-edge-key="5" data-edge-id="barrier-wake">
+          <rect x="374" y="325" width="82" height="14" rx="3" class="c-mask"/>
+          <text x="415" y="335" class="t-edge-emphasis" font-size="8" text-anchor="middle">唤醒父 assignee</text>
+        </g>
+        <g data-detail="context" data-edge-from="plan" data-edge-to="dev" data-edge-label="assignment" data-edge-key="6" data-edge-id="plan-dev">
+          <rect x="677.95" y="128" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="706.95" y="138" class="t-edge-emphasis" font-size="8" text-anchor="middle">assignment</text>
+        </g>
+        <g data-detail="context" data-edge-from="dev" data-edge-to="review" data-edge-label="pr_created" data-edge-key="7" data-edge-id="dev-review">
+          <rect x="686" y="218" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="715" y="228" class="t-edge-default" font-size="8" text-anchor="middle">pr_created</text>
+        </g>
+        <g data-detail="context" data-edge-from="review" data-edge-to="iteration" data-edge-label="approved + sha" data-edge-key="8" data-edge-id="review-iter">
+          <rect x="666.8" y="323" width="77.2" height="14" rx="3" class="c-mask"/>
+          <text x="705.4" y="333" class="t-edge-default" font-size="8" text-anchor="middle">approved + sha</text>
+        </g>
+        <g data-detail="context" data-edge-from="iteration" data-edge-to="reconcile" data-edge-label="推进 iteration" data-edge-key="9" data-edge-id="iter-reconcile">
+          <rect x="678.8" y="440" width="77.2" height="14" rx="3" class="c-mask"/>
+          <text x="717.4" y="450" class="t-edge-dashed" font-size="8" text-anchor="middle">推进 iteration</text>
+        </g>
+        <g data-detail="context" data-edge-from="reconcile" data-edge-to="plan" data-edge-label="对账后派单" data-edge-key="10" data-edge-id="reconcile-plan">
+          <rect x="592" y="288" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="621" y="298" class="t-edge-dashed" font-size="8" text-anchor="middle">对账后派单</text>
+        </g>
+
+        <!-- Boundary labels (foreground masks keep routes out of titles) -->
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="region" data-composition-frame-label="roadmap 层：切「下一个施工单」">
+          <rect data-graph-role="structural-frame-label-mask" x="204" y="40" width="172" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="208" y="53" class="t-cloud" font-size="9" font-weight="600">roadmap 层：切「下一个施工单」</text>
+        </g>
+
+        <g data-graph-role="structural-frame-label" data-composition-frame-id="1" data-composition-frame-kind="region" data-composition-frame-label="issue 内层：切「一个施工单怎么推进」">
+          <rect data-graph-role="structural-frame-label-mask" x="654" y="40" width="202" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="658" y="52.888888888888886" class="t-cloud" font-size="8.88888888888889" font-weight="600">issue 内层：切「一个施工单怎么推进」</text>
+        </g>
+
+        <!-- Legend -->
+        <g data-legend="" data-legend-bridge="">
+          <text x="40" y="582" class="t-primary" font-size="12" font-weight="650">图例</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="后端" data-legend-x="40" data-legend-baseline="602" data-legend-width="63">
+            <rect x="40" y="593" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="62" y="602" class="t-muted" font-size="10" font-weight="500">后端</text>
+          </g>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="数据库" data-legend-x="125" data-legend-baseline="602" data-legend-width="73">
+            <rect x="125" y="593" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="147" y="602" class="t-muted" font-size="10" font-weight="500">数据库</text>
+          </g>
+          <g data-legend-semantic-kind="security" data-legend-kind="security" data-legend-label="安全" data-legend-x="220" data-legend-baseline="602" data-legend-width="63">
+            <rect x="220" y="593" width="16" height="10" rx="2.5" class="c-security" stroke-width="1"/>
+            <text x="242" y="602" class="t-muted" font-size="10" font-weight="500">安全</text>
+          </g>
+          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="消息总线" data-legend-x="305" data-legend-baseline="602" data-legend-width="83">
+            <rect x="305" y="593" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
+            <text x="327" y="602" class="t-muted" font-size="10" font-weight="500">消息总线</text>
+          </g>
+          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="外部系统" data-legend-x="410" data-legend-baseline="602" data-legend-width="83">
+            <rect x="410" y="593" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
+            <text x="432" y="602" class="t-muted" font-size="10" font-weight="500">外部系统</text>
+          </g>
+        </g>
+      </svg>
