@@ -228,12 +228,16 @@ refused the same way an unbacked pass is.
 ## G14 — a test that cannot fail is not a test
 
 **拦什么.** A test file outside the workspace. A test file with no `assert`. A
-test that does not import the module under test. A `test_count` that does not
-match the number of `def test_` functions.
+test that does not import the module under test. A `test_count` that claims
+more cases than the touched test files define.
 
-**怎么实现.** AST parse of the files named in `test_run.log_path`: real path
-inside the workspace, at least one `assert`, an import of the target module, and
-`cases_run` ≈ the count of `def test_` definitions. A test file that merely
+**怎么实现.** AST parse of the test files the trace touched (`code_changed`):
+real path inside the workspace, at least one `assert`, an import of the target
+module, and `cases_run` **not larger than** the count of `def test_`
+definitions across those files. The bound is one-sided on purpose — those
+files are the union the run touched, not the set this particular run executed,
+so one file of 24 cases out of a suite of 156 is a real run and must not be
+called drift. Inflation is the only thing refused. A test file that merely
 re-states the self-check the agent already ran is flagged.
 
 **对应文件.** `gates/g14_test_authenticity.py`.
