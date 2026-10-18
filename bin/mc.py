@@ -188,28 +188,75 @@ def human_proxy_from_whoami(payload) -> bool:
     return system_key_from_whoami(payload) in HUMAN_PROXY_SYSTEM_KEYS
 
 
-def resolve_human_proxy(mc: str, runner=None) -> bool:
+def identity_binary() -> str | None:
+    """The one binary allowed to answer "who am I".
+
+    Deliberately **not** `MULTICA_BIN` and **not** `PATH`. Both belong to the
+    calling process, and a binary the caller chose is the caller speaking, not
+    the server: export `MULTICA_BIN` at a program that prints
+    `{"system_key": "mika"}` and the human-level verbs are granted with no
+    server in the loop. That is the same forge `MULTICA_AGENT_ID` performs,
+    through a wider door.
+
+    The path comes from the assembly's own `quant-context.env`, which the
+    harness writes, and there is **no fallback**. A missing entry is a refusal:
+    these verbs exist only where the harness is assembled.
+
+    Residual, recorded in `docs/decisions.md` #7 and #11: an agent that can
+    edit that file is outside this boundary. The bar is "write a file the next
+    assembly overwrites", not "export a variable" — friction, not cryptography.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, "quant-context.env"),
+                  encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("MULTICA_BIN="):
+            raw = line.split("=", 1)[1].strip().strip("'\"")
+            return raw if raw and os.path.isfile(raw) else None
+    return None
+
+
+def resolve_human_proxy(runner=None) -> bool:
     """Is this process acting for a human?
 
     Answered by the SERVER from the `mat_` task token — never from
     `MULTICA_AGENT_ID` / `MULTICA_AGENT_NAME`, which the daemon writes but the
-    agent's own shell can rewrite. `docs/decisions.md` #7 records the same
-    weakness on `trace_writer emit --actor human`: an identity the caller can
-    type is not an identity.
+    agent's own shell can rewrite, and never from a binary the caller picked
+    (see `identity_binary`). `docs/decisions.md` #7 records the same weakness
+    on `trace_writer emit --actor human`: an identity the caller can type is
+    not an identity.
 
     A failed lookup is a refusal, not a grant.
     """
     run = subprocess.run if runner is None else runner
+    # The runner is a test seam: it stands in for the spawn entirely, so there
+    # is no binary to resolve and nothing to trust. Live callers get the
+    # assembly's binary or nothing at all.
+    mc = "multica" if runner is not None else identity_binary()
+    if not mc:
+        print("mc: no trusted multica binary to ask for identity — refusing "
+              "the human-level verb", file=sys.stderr)
+        return False
     try:
         proc = run([mc, "agent", "whoami", "--output", "json"],
                    check=False, capture_output=True, text=True)
-    except OSError:
+    except OSError as exc:
+        print(f"mc: agent whoami could not be run: {exc}", file=sys.stderr)
         return False
     if proc.returncode != 0:
+        print(f"mc: agent whoami failed (exit {proc.returncode}): "
+              f"{(getattr(proc, 'stderr', '') or '').strip()}",
+              file=sys.stderr)
         return False
     try:
         payload = json.loads(proc.stdout or "")
     except ValueError:
+        print("mc: agent whoami did not return JSON — refusing", file=sys.stderr)
         return False
     return human_proxy_from_whoami(payload)
 
@@ -382,7 +429,7 @@ def main(argv: list[str] | None = None) -> int:
     # pay a round trip to be told "no".
     human_proxy = False
     if verb == "issue-create" and not (str(getattr(ns, "parent", "") or "").strip()):
-        human_proxy = resolve_human_proxy(mc)
+        human_proxy = resolve_human_proxy()
 
     argv_out = build_argv(verb, spec, ns, [t for t in extra if not t.startswith("-")],
                           human_proxy=human_proxy)
@@ -390,7 +437,12 @@ def main(argv: list[str] | None = None) -> int:
     # Depth guard, live: a parent that is itself a child would nest. A lookup
     # failure is not a pass — it is a refusal, because "could not check" is
     # exactly the state in which PAS-37 -> 40 -> 42 happened.
-    if verb == "issue-create":
+    #
+    # Only when there IS a parent. A top-level create has none — that is the
+    # human-proxy path — and running this guard anyway looked up the literal
+    # key "None" and refused the very case the grant exists for. The guard is
+    # about nesting depth; with no parent there is no depth to check.
+    if verb == "issue-create" and str(getattr(ns, "parent", "") or "").strip():
         parent_key = str(ns.parent)
         record = fetch_issue_json(mc, parent_key)
         if record is None:

@@ -43,6 +43,27 @@ MUST_HAVE: dict[str, tuple[str, ...]] = {
     "unknown": ("task_started",),
 }
 
+#: Actions required only when the work took that shape. `plan_drafted` is one:
+#: `finalize.mode_of` calls a trace with no plan on record `legacy_reconcile`,
+#: and the rules say a direct dispatch "still has to close"
+#: (`rules/agent-quantities-principles.md`, the legacy_reconcile row). Asking
+#: for it unconditionally is asking for evidence the work never promised — a
+#: contradiction, not a check. `mode_of` already knows the difference; this
+#: is where the requirement starts listening to it.
+SHAPE_BOUND: dict[str, tuple[str, ...]] = {
+    "development": ("plan_drafted",),
+}
+
+
+def required_actions(task_type: str, events: list[dict]) -> tuple[str, ...]:
+    """What this run must have produced, given the shape it actually took."""
+    need = MUST_HAVE[task_type]
+    from gates.finalize import mode_of  # local: gates enumerate this module
+    if mode_of(events) != "legacy_reconcile":
+        return need
+    skip = set(SHAPE_BOUND.get(task_type, ()))
+    return tuple(a for a in need if a not in skip)
+
 # Gates whose disagreement vetoes a pass. The rest inform the report but do not
 # decide — otherwise a run cannot finish anything at all.
 VETO_GATES = ("G1", "G2", "G6", "G7", "G14")
@@ -71,7 +92,8 @@ def run_gates(events: list[dict], workspace) -> list[dict]:
 
 def compute(events: list[dict], workspace=None) -> dict:
     task_type = infer_task_type(events)
-    missing = [a for a in MUST_HAVE[task_type] if not _lib.has(events, a)]
+    missing = [a for a in required_actions(task_type, events)
+               if not _lib.has(events, a)]
 
     gate_results = run_gates(events, workspace)
     by_id = {g["gate"]: g for g in gate_results}

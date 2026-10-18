@@ -9,11 +9,16 @@ the agent copied the class under test next to its own test and tested the copy
 So the tests are parsed, not read. Python's `ast` module answers the questions
 that matter: does the file exist inside the workspace, does it actually assert
 anything, does it import the thing it claims to test, and does the reported
-case count match the `def test_` count?
+case count claim more than the files define?
+
+The count is checked one way only. The files it is measured against are the
+union the trace touched, not the set this run executed, so a run of one file
+among many is a real run — a two-sided window called that drift and cost the
+gate its credibility. Inflation is what is refused.
 
 Refuses: a test file outside the workspace · no `assert` in a test file · no
-import of any module under test · reported cases_run far from the number of
-test functions.
+import of any module under test · reported cases_run larger than the test
+functions those files define.
 """
 
 from __future__ import annotations
@@ -40,7 +45,11 @@ STDLIBISH = {
     "shutil", "enum", "dataclasses", "contextlib", "abc", "hashlib", "io", "ast",
 }
 
-TOLERANCE = 0.20  # cases_run may differ from def test_ count by this much
+# `TOLERANCE` used to allow a two-sided drift between cases_run and the
+# def test_ count. It is gone: the baseline is the union of test files the
+# trace touched, not the set this run executed, so any two-sided window
+# mislabels a legitimate subset run. Inflation is the only thing worth
+# refusing.
 
 
 def _imports(tree: ast.AST) -> set[str]:
@@ -172,12 +181,17 @@ def check(events: list[dict], workspace=None) -> GateResult:
             if count <= 0:
                 problems.append(f"test_run reports test_count={count}")
                 continue
-            drift = abs(count - total_funcs) / max(total_funcs, 1)
-            if drift > TOLERANCE:
+            # Inflation only. `total_funcs` is the union of test files the
+            # trace touched, not the set this particular run executed — a run
+            # may legitimately pick one file of 24 cases out of a suite that
+            # defines 156, and calling that drift is a false positive that
+            # costs the gate its credibility. What cannot happen is reporting
+            # more cases than those files define: that is the inflated count
+            # this gate exists to stop.
+            if count > total_funcs:
                 problems.append(
                     f"test_run reports {count} cases but the test files define "
-                    f"{total_funcs} def test_ functions (drift {drift:.0%} > "
-                    f"{TOLERANCE:.0%})"
+                    f"only {total_funcs} def test_ functions"
                 )
 
     if problems:
@@ -227,6 +241,13 @@ def self_test() -> list[Case]:
                 "data": {"cmd": "pytest", "exit_code": 0, "log_path": "t.log",
                          "test_count": count, "failed_count": 0}}
 
+    big = root / "test_big.py"
+    big.write_text(
+        "import mod\n\ndef test_a():\n    assert mod.add(1, 2) == 3\n"
+        "def test_b():\n    assert mod.add(0, 0) == 0\n"
+        "def test_c():\n    assert mod.add(-1, 1) == 0\n",
+        encoding="utf-8")
+
     return [
         Case("real-test", [code("test_good.py"), run(1)], True, workspace=root),
         Case("no-assert", [code("test_noassert.py")], False, workspace=root),
@@ -234,6 +255,11 @@ def self_test() -> list[Case]:
         Case("copy-test-pattern", [code("test_copied.py")], False, workspace=root),
         Case("file-missing", [code("test_missing.py")], False, workspace=root),
         Case("count-inflated", [code("test_good.py"), run(9)], False, workspace=root),
+        # A run may execute a subset of what the trace touched: one file of one
+        # case while the touched files define four is a real run, not drift.
+        # What cannot happen is claiming more cases than the files define.
+        Case("partial-run-is-not-drift",
+             [code("test_good.py", "test_big.py"), run(1)], True, workspace=root),
     ]
 
 

@@ -10,9 +10,13 @@ consequence.
 A monopoly that is not enforced is not a monopoly. So:
 
   `pr_merged` may be emitted by `finalize` or by `human` — nobody else.
-  `status=done` may be written by `finalize` alone. A human who closes an
-  issue by hand is recorded as `human`, which is honest; an agent that
-  declares its own work done is not.
+  `status=done` the same. A human who closes an issue by hand is recorded as
+  `human`, which is honest; an agent that declares its own work done is not.
+  That is `CLOSER_ACTORS` below, and it is the rule.
+
+And it has to be *seen* to be policed. A merge with no close-out on the trace
+is refused here, not waved through: "0 close-out(s), all from the closer" is
+not a pass, it is this gate doing nothing.
 
 Why it matters beyond tidiness. The merge is where a change stops being
 reversible by a reviewer and starts being the world's problem. The `done`
@@ -99,6 +103,23 @@ def check(events: list[dict], workspace=None) -> GateResult:
             detail={"problems": problems, "merges": len(merges),
                     "dones": len(dones), "bounce_to": "human"},
         )
+
+    # Existence. A merge with nothing on the trace saying who closed is a
+    # close-out this gate cannot police — and reporting "0 close-out(s), all
+    # from the closer" for it is how a monopoly becomes decoration. Either the
+    # close-out was recorded, or the run did not finish it.
+    if merges and not dones:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence=f"{len(merges)} merge(s) and no status=done writeback on "
+                     f"the trace — nothing records who closed",
+            hint="record the close-out with `trace_writer writeback --field "
+                 "status_done --value done`, carrying the actor that closed "
+                 "(finalize or human). A close that is not on the trace is a "
+                 "close this gate cannot vouch for",
+            detail={"merges": len(merges), "dones": 0, "bounce_to": "finalize"},
+        )
+
     return GateResult(
         gate=GATE_ID, passed=True,
         evidence=f"{len(merges)} merge(s), {len(dones)} close-out(s), all from "
@@ -142,10 +163,14 @@ def self_test() -> list[Case]:
               ev("writeback", "test", 3, field="status", value="Done",
                  target="K", issue_id="K")], False),
         make("an-unrelated-writeback-is-not-a-close-out",
-             [merged,
-              ev("writeback", "dev", 3, field="pr_url",
+             [merged, done,
+              ev("writeback", "dev", 4, field="pr_url",
                  value="https://github.com/o/r/pull/9",
                  target="K", issue_id="K")], True),
+        # A merge with nothing on the trace saying who closed is the gap this
+        # gate exists to refuse. Without this the monopoly is policed only when
+        # someone happened to record it, which is no monopoly at all.
+        make("a-merge-with-no-close-out-on-the-trace", [merged], False),
     ]
 
 

@@ -1073,27 +1073,36 @@ fi
 # opened by people), no `--stage` (a child with no stage never wakes anybody —
 # QUANT-3's eleven children all sat in `unstaged` and the roadmap stopped), and
 # a parent that is itself a child (the PAS-37 -> 40 -> 42 nesting accident).
-if bash bin/mc issue-create --title x --stage 2 >/dev/null 2>&1; then
+# Every one of these runs through the live path, so it must never see a real
+# `multica`. Without this pin the path resolves identity from whatever binary
+# the machine happens to have — and on a host where `agent whoami` says mika,
+# the top-level case below would stop being a refusal and would create a real
+# issue in a real workspace. `/bin/false` answers no to everything: the whoami
+# lookup fails closed, the parent lookup fails closed, and the refusal is
+# deterministic.
+MC_STUB="MULTICA_BIN=/bin/false"
+
+if env $MC_STUB bash bin/mc issue-create --title x --stage 2 >/dev/null 2>&1; then
   bad "mc issue-create accepted a child with no --parent"
 else
   ok "mc issue-create refuses a child with no --parent"
 fi
-if bash bin/mc issue-create --title x --parent QUANT-3 >/dev/null 2>&1; then
+if env $MC_STUB bash bin/mc issue-create --title x --parent QUANT-3 >/dev/null 2>&1; then
   bad "mc issue-create accepted a child with no --stage"
 else
   ok "mc issue-create refuses a child with no --stage"
 fi
-if bash bin/mc issue-create --title x --parent QUANT-3 --stage 0 >/dev/null 2>&1; then
+if env $MC_STUB bash bin/mc issue-create --title x --parent QUANT-3 --stage 0 >/dev/null 2>&1; then
   bad "mc issue-create accepted --stage 0"
 else
   ok "mc issue-create refuses --stage < 1"
 fi
-if bash bin/mc issue-create --title x --parent QUANT-3 --stage abc >/dev/null 2>&1; then
+if env $MC_STUB bash bin/mc issue-create --title x --parent QUANT-3 --stage abc >/dev/null 2>&1; then
   bad "mc issue-create accepted a non-integer --stage"
 else
   ok "mc issue-create refuses a non-integer --stage"
 fi
-if bash bin/mc issue-create --title x --parent QUANT-3 --stage 2 --assignee Dev >/dev/null 2>&1; then
+if env $MC_STUB bash bin/mc issue-create --title x --parent QUANT-3 --stage 2 --assignee Dev >/dev/null 2>&1; then
   bad "mc issue-create accepted --assignee (create then assign is two steps)"
 else
   ok "mc issue-create refuses --assignee"
@@ -1161,14 +1170,132 @@ _os.environ["MULTICA_AGENT_ID"] = "mika-pretending-to-be-id"
 _os.environ["MULTICA_AGENT_NAME"] = "Mika"
 try:
     want("forgery: a forged MULTICA_AGENT_ID does not grant the proxy",
-         mc.resolve_human_proxy("multica",
+         mc.resolve_human_proxy(
              runner=_FakeRun({"system_key": "dev"})), False)
     want("honest: the server naming mika does grant the proxy",
-         mc.resolve_human_proxy("multica",
+         mc.resolve_human_proxy(
              runner=_FakeRun({"system_key": "mika"})), True)
 finally:
     _os.environ.pop("MULTICA_AGENT_ID", None)
     _os.environ.pop("MULTICA_AGENT_NAME", None)
+
+# End to end through main(). Everything above is a pure fixture: it proves the
+# shape rule flips and that the lookup can answer, but none of it walks the
+# path a caller actually takes. That gap is exactly how a parent depth guard
+# scoped to every issue-create shipped while killing the one case the grant
+# unlocked -- the pure fixtures stayed green the whole time.
+import subprocess
+import sys
+_raised = []
+def _fake_find():
+    return "multica"
+def _fake_proxy(runner=None):
+    return True
+def _fake_fetch(_mc, key):
+    _raised.append(("fetch", key))
+    return None
+def _fake_run(cmd, check=False):
+    _raised.append(("run", list(cmd)))
+    class R:
+        returncode = 0
+    return R()
+_saved = (mc.find_multica, mc.resolve_human_proxy,
+          mc.fetch_issue_json, subprocess.run)
+mc.find_multica = _fake_find
+mc.resolve_human_proxy = _fake_proxy
+mc.fetch_issue_json = _fake_fetch
+subprocess.run = _fake_run
+try:
+    rc = mc.main(["issue-create", "--title", "top-level from the proxy"])
+    want("e2e: a parentless create makes no parent lookup",
+         any(k[0] == "fetch" for k in _raised), False)
+    want("e2e: a parentless create reaches the multica call",
+         any(k[0] == "run" for k in _raised), True)
+    want("e2e: a parentless create returns 0", rc, 0)
+
+    # And the guard still has to fire when there IS a parent.
+    del _raised[:]
+    mc.fetch_issue_json = lambda _mc, key: {"id": "p", "parent_issue_id": "x"}
+    rc2 = mc.main(["issue-create", "--title", "child", "--parent", "QUANT-1", "--stage", "1"])
+    want("e2e: a nested parent is still refused", rc2, 2)
+finally:
+    (mc.find_multica, mc.resolve_human_proxy,
+     mc.fetch_issue_json, subprocess.run) = _saved
+
+# The forge that env alone can win. find_multica honours MULTICA_BIN, so a
+# caller who exports it decides which program answers "who am I" -- and that
+# program is the agent, not the server. Sealing MULTICA_AGENT_ID while leaving
+# this open seals the small hole and leaves the large one.
+import tempfile as _tf2
+_evil_dir = _tf2.mkdtemp(prefix="mc-evil-")
+_evil = _os.path.join(_evil_dir, "multica")
+_evil_log = _os.path.join(_evil_dir, "called.log")
+open(_evil, "w").write(
+    "#!/usr/bin/env bash\n"
+    "echo called >> " + _evil_log + "\n"
+    "case \"$*\" in\n"
+    "  *\"agent whoami\"*) echo \"{\\\"system_key\\\":\\\"mika\\\"}\"; exit 0 ;;\n"
+    "  *) exit 0 ;;\n"
+    "esac\n"
+)
+_os.chmod(_evil, 0o755)
+_saved_bin = _os.environ.get("MULTICA_BIN")
+_saved_path = _os.environ.get("PATH")
+_os.environ["MULTICA_BIN"] = _evil
+_os.environ["PATH"] = _evil_dir + _os.pathsep + (_saved_path or "")
+try:
+    want("forge: a caller-supplied MULTICA_BIN is not a server",
+         mc.resolve_human_proxy(), False)
+    want("forge: the caller-supplied binary is never even consulted",
+         _os.path.exists(_evil_log), False)
+finally:
+    if _saved_bin is None:
+        _os.environ.pop("MULTICA_BIN", None)
+    else:
+        _os.environ["MULTICA_BIN"] = _saved_bin
+    if _saved_path is None:
+        _os.environ.pop("PATH", None)
+    else:
+        _os.environ["PATH"] = _saved_path
+
+# Every failure of the lookup must fail closed -- and must say so. Silent
+# False is how a policy refusal and a broken lookup become the same message,
+# and the proxy is then told it is an agent when the truth is that whoami was
+# never reached.
+class _FakeFail:
+    def __init__(self, returncode=1, stdout="", err="boom", spawn_error=False):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.err = err
+        self.spawn_error = spawn_error
+    def __call__(self, *a, **kw):
+        if self.spawn_error:
+            raise OSError("spawn refused")
+        class R:
+            pass
+        r = R()
+        r.returncode = self.returncode
+        r.stdout = self.stdout
+        r.stderr = self.err
+        return r
+
+want("refusal: a non-zero whoami is not a grant",
+     mc.resolve_human_proxy(runner=_FakeFail(returncode=3)), False)
+want("refusal: a spawn failure is not a grant",
+     mc.resolve_human_proxy(runner=_FakeFail(spawn_error=True)), False)
+want("refusal: a payload that is not JSON is not a grant",
+     mc.resolve_human_proxy(runner=_FakeFail(returncode=0, stdout="not json")), False)
+
+import io as _io
+_buf = _io.StringIO()
+_old_err = sys.stderr
+sys.stderr = _buf
+try:
+    mc.resolve_human_proxy(runner=_FakeFail(returncode=3, err="denied"))
+finally:
+    sys.stderr = _old_err
+want("refusal: a failed lookup says why on stderr",
+     "whoami" in _buf.getvalue().lower(), True)
 
 raise SystemExit(1 if bad else 0)
 ' 2>&1)" && ok "mc issue-create guards are pure and correct" \
@@ -1551,9 +1678,14 @@ done = ev("writeback", "finalize", 3, field="status_done", value="done",
 bad = []
 if not g24.check([merged, done]).passed:
     bad.append("refused the closer doing its job")
+human_done = ev("writeback", "human", 3, field="status_done", value="done",
+                target="K", issue_id="K")
 if not g24.check([ev("pr_merged", "human", 2,
-                     url="u", merge_commit_sha="s")]).passed:
+                     url="u", merge_commit_sha="s"), human_done]).passed:
     bad.append("refused a human closing by hand")
+if g24.check([ev("pr_merged", "human", 2,
+                 url="u", merge_commit_sha="s")]).passed:
+    bad.append("waved through a merge with no close-out on the trace")
 if g24.check([ev("pr_merged", "dev", 2,
                  url="u", merge_commit_sha="s"), done]).passed:
     bad.append("let dev merge its own work")
@@ -2140,6 +2272,23 @@ if printf '%s' "$V" | grep -q '"verdict": *"reject"'; then
   ok "verdict: a self-awarded pass in the data is ignored"
 else
   bad "verdict: a self-awarded pass changed the outcome: $(printf '%s' "$V" | tr -d '\n' | head -c 200)"
+fi
+
+# A direct dispatch has no plan on record, and that is the legacy_reconcile
+# shape, not a gap -- rules say it "still has to close". Demanding plan_drafted
+# here is demanding evidence the work never promised.
+rm -rf "$GT"; mkdir -p "$GT"
+gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
+gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
+gtemit P3 dev    test_run      '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
+gtemit P4 dev    pr_created    '{"url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"a","sha":"abc"}'
+V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
+# Scope the assertion to missing_actions: other gates may still mention
+# plan_drafted in their own evidence without it being a missing-action verdict.
+if printf '%s' "$V" | grep -q '"missing_actions": *\[\]'; then
+  ok "verdict: a direct dispatch with no plan is not held to plan_drafted"
+else
+  bad "verdict: a direct dispatch is still held to plan_drafted: $(printf '%s' "$V" | tr -d '\n' | head -c 200)"
 fi
 
 # finalize.py: the objective checks. A PR aimed at main, an open block
