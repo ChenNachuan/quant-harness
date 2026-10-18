@@ -131,18 +131,25 @@ VALUE_FLAGS = {
 META_OPS = {"set": "set", "del": "delete", "delete": "delete"}
 
 
-def create_shape_error(title, parent, stage) -> str | None:
+def create_shape_error(title, parent, stage, human_proxy=False) -> str | None:
     """Pure pre-flight for `issue-create`. Returns a reason, or None when ok.
 
     Kept pure so the refusals are testable without a login and without a
     server: the three mistakes this verb exists to stop are all visible in the
     arguments themselves.
+
+    `human_proxy` relaxes only the first rule. A top-level issue is opened by a
+    person; Mika is that person's typing hand, so it may open one. The other
+    two rules do not move — a child with no stage never wakes its parent,
+    whoever is typing.
     """
     if not title or not str(title).strip():
         return "issue-create needs --title"
     if not parent or not str(parent).strip():
-        return ("issue-create needs --parent — top-level issues are opened by "
-                "a person, not by an agent")
+        if not human_proxy:
+            return ("issue-create needs --parent — top-level issues are opened "
+                    "by a person, not by an agent")
+        return None
     if stage is None or str(stage).strip() == "":
         return ("issue-create needs --stage — a child with no stage never "
                 "wakes its parent")
@@ -153,6 +160,58 @@ def create_shape_error(title, parent, stage) -> str | None:
     if n < 1:
         return f"--stage must be an integer >= 1, got {stage!r}"
     return None
+
+
+#: system_keys that may act for a human. `mika` is Multica's built-in Chief of
+#: Staff: its identity is anchored server-side by `service.MikaSystemKey`, and
+#: the public CreateAgent API accepts neither `kind` nor `system_key`, so
+#: nothing outside the product can mint one. Adding a name here is a decision,
+#: not a configuration tweak.
+HUMAN_PROXY_SYSTEM_KEYS = {"mika"}
+
+
+def system_key_from_whoami(payload) -> str | None:
+    """`multica agent whoami --output json` -> system_key, or None.
+
+    None is the answer for anything that does not name one. An absent key is
+    never a pass: failing open here would hand every agent the human-level
+    verbs.
+    """
+    if not isinstance(payload, dict):
+        return None
+    key = payload.get("system_key")
+    return str(key) if key else None
+
+
+def human_proxy_from_whoami(payload) -> bool:
+    """True only when the server resolved the caller onto the proxy list."""
+    return system_key_from_whoami(payload) in HUMAN_PROXY_SYSTEM_KEYS
+
+
+def resolve_human_proxy(mc: str, runner=None) -> bool:
+    """Is this process acting for a human?
+
+    Answered by the SERVER from the `mat_` task token — never from
+    `MULTICA_AGENT_ID` / `MULTICA_AGENT_NAME`, which the daemon writes but the
+    agent's own shell can rewrite. `docs/decisions.md` #7 records the same
+    weakness on `trace_writer emit --actor human`: an identity the caller can
+    type is not an identity.
+
+    A failed lookup is a refusal, not a grant.
+    """
+    run = subprocess.run if runner is None else runner
+    try:
+        proc = run([mc, "agent", "whoami", "--output", "json"],
+                   check=False, capture_output=True, text=True)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    try:
+        payload = json.loads(proc.stdout or "")
+    except ValueError:
+        return False
+    return human_proxy_from_whoami(payload)
 
 
 def parent_is_nested(parent_record) -> bool:
@@ -211,7 +270,8 @@ def refuse(msg: str) -> "None":
     raise SystemExit(2)
 
 
-def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]) -> list[str]:
+def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str],
+                human_proxy: bool = False) -> list[str]:
     """Turn the closed shape into the underlying multica command."""
     # `issue metadata` puts the subcommand before the issue id
     # (`issue metadata set <id> --key --value`), so it builds its own argv
@@ -244,7 +304,8 @@ def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]
     if verb == "issue-create":
         err = create_shape_error(getattr(args, "title", None),
                                  getattr(args, "parent", None),
-                                 getattr(args, "stage", None))
+                                 getattr(args, "stage", None),
+                                 human_proxy=human_proxy)
         if err:
             refuse(err)
         if getattr(args, "status", None) and args.status not in STATUS_VALUES:
@@ -308,13 +369,23 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(ns, pos.replace("-", "_"), None) in (None, ""):
             refuse(f"{verb} needs <{pos}>")
 
-    argv_out = build_argv(verb, spec, ns, [t for t in extra if not t.startswith("-")])
-
+    # The binary path is a lookup, not a call: resolving it first lets the
+    # identity check below ask the server who this process is.
     try:
         mc = find_multica()
     except McError as exc:
         print(f"mc: {exc}", file=sys.stderr)
         return 2
+
+    # Only `issue-create` without a parent needs the human-proxy answer, and
+    # only ask when the answer can change the outcome — every other call would
+    # pay a round trip to be told "no".
+    human_proxy = False
+    if verb == "issue-create" and not (str(getattr(ns, "parent", "") or "").strip()):
+        human_proxy = resolve_human_proxy(mc)
+
+    argv_out = build_argv(verb, spec, ns, [t for t in extra if not t.startswith("-")],
+                          human_proxy=human_proxy)
 
     # Depth guard, live: a parent that is itself a child would nest. A lookup
     # failure is not a pass — it is a refusal, because "could not check" is

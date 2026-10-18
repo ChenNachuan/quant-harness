@@ -160,7 +160,11 @@ Three commands, three hard rules. These are enforced, not advisory:
    # see the exact body and target count before spending an enqueue
    bin/post-comment <issue-key> --content-file ./reply.md --dry-run
    ```
-   Direct `multica` calls are denied; the verb set is `bin/mc`. If you post nothing this run,
+   Direct `multica` calls are denied; the verb set is `bin/mc`. Its
+   `issue-create` opens a **child** — it needs `--parent` and `--stage`, and
+   refuses a parent that is itself a child. The `--parent` rule has exactly one
+   exemption, a human proxy the server resolves by `system_key` and that is not
+   you: a top-level issue is a person's to open. If you post nothing this run,
    write the trace yourself with `bin/ctx log` before finishing — a Stop hook
    blocks a run that did work and recorded none of it.
 

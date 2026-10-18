@@ -1124,6 +1124,52 @@ want("nesting: a top-level parent is allowed",
      mc.parent_is_nested({"parent_issue_id": None}), False)
 want("nesting: an unreadable record is not a pass",
      mc.parent_is_nested({"parent_issue_id": "x"}), True)
+
+# Human-proxy gate. `bin/mc` refuses a top-level issue because those are opened
+# by a person; Mika is the human typing hand, so it may. It must learn that
+# from the SERVER (multica agent whoami -> system_key), never from the
+# environment: an agent can export any MULTICA_AGENT_ID it likes from its own shell.
+want("shape: top-level is refused for an agent",
+     bool(mc.create_shape_error("T", None, None)), True)
+want("shape: top-level is allowed for the human proxy",
+     mc.create_shape_error("T", None, None, human_proxy=True), None)
+want("shape: a child still needs --stage even for the human proxy",
+     bool(mc.create_shape_error("T", "QUANT-3", None, human_proxy=True)), True)
+want("whoami: system_key is read from the payload",
+     mc.system_key_from_whoami({"system_key": "mika"}), "mika")
+want("whoami: an absent key is not a pass",
+     mc.human_proxy_from_whoami({}), False)
+want("whoami: an unrelated system_key is not the proxy",
+     mc.human_proxy_from_whoami({"system_key": "dev"}), False)
+want("whoami: a non-object payload is not a pass",
+     mc.human_proxy_from_whoami(None), False)
+
+# The forgery: env claims Mika, the server says otherwise. The answer must
+# follow what the server says.
+class _FakeRun:
+    def __init__(self, payload):
+        self.payload = payload
+    def __call__(self, *a, **kw):
+        class R:
+            returncode = 0
+            stdout = __import__("json").dumps(self.payload)
+            stderr = ""
+        return R()
+
+import os as _os
+_os.environ["MULTICA_AGENT_ID"] = "mika-pretending-to-be-id"
+_os.environ["MULTICA_AGENT_NAME"] = "Mika"
+try:
+    want("forgery: a forged MULTICA_AGENT_ID does not grant the proxy",
+         mc.resolve_human_proxy("multica",
+             runner=_FakeRun({"system_key": "dev"})), False)
+    want("honest: the server naming mika does grant the proxy",
+         mc.resolve_human_proxy("multica",
+             runner=_FakeRun({"system_key": "mika"})), True)
+finally:
+    _os.environ.pop("MULTICA_AGENT_ID", None)
+    _os.environ.pop("MULTICA_AGENT_NAME", None)
+
 raise SystemExit(1 if bad else 0)
 ' 2>&1)" && ok "mc issue-create guards are pure and correct" \
   || bad "mc issue-create guard fixtures failed"
@@ -1964,6 +2010,26 @@ if fin.check_review_verdict([first])["passed"]:
     bad.append("H2 accepted a single-source approval")
 if not fin.check_review_verdict([first, clean])["passed"]:
     bad.append("H2 refused two independent approvals")
+
+# Latest verdict per reviewer. A superseded `needs_changes` is history, not a
+# standing block; the reverse order still fails, because the later grade is
+# the standing one.
+stale_then_ok = [first,
+                 ev("review_verdict", "review", 2, verdict="needs_changes",
+                    reviewer="review", findings_count=1, must_fix_count=1),
+                 ev("review_verdict", "review", 3, verdict="approved",
+                    reviewer="review", findings_count=0, must_fix_count=0),
+                 clean]
+if not fin.check_review_verdict(stale_then_ok)["passed"]:
+    bad.append("H2 blocked on a superseded needs_changes")
+ok_then_bad = [first,
+               ev("review_verdict", "review", 2, verdict="approved",
+                  reviewer="review", findings_count=0, must_fix_count=0),
+               ev("review_verdict", "review", 3, verdict="needs_changes",
+                  reviewer="review", findings_count=1, must_fix_count=1),
+               clean]
+if fin.check_review_verdict(ok_then_bad)["passed"]:
+    bad.append("H2 passed on an approved verdict that a later needs_changes overturned")
 
 # a defect goes to the code; a missing grade goes back for re-grading
 r = fin.check_review_verdict([ev("review_verdict", "ocr", 1, verdict="needs_changes",
