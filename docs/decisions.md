@@ -153,3 +153,28 @@
 **实测方法：** 对一个 assignee 活跃的 issue 发一条**人类 comment**（无任何 mention），看 assignee 醒不醒；记 issue 号 + comment id + 耗时。**该假设目前编码在 [`bin/orch_reconcile.py`](../../bin/orch_reconcile.py) 的 `MENTION_RE` 注释里**（「Long-form mention is the only thing that wakes a worker」），实测推翻的话那句注释要改。
 
 **结论落地前，`resume-waiting-plan` 不写。** 不管那条约束真假，「orch 对账兜底」都不会错，只是决定它是主路还是保险——但为一个不存在的坑造机器是浪费。
+
+---
+
+## 11. Mika 代手：身份解析与「不派单」
+
+**议题：** 对着 Mika 聊天就能建顶层单、查进度、改状态/元数据/评论。它算人还是算 agent？派单归谁？
+
+**结论：两层，Mika 当入口，harness 接住。** 身份由**服务端**从 `mat_` task token 反查 `system_key` 解析；Mika **不派单**。
+
+**身份怎么锁的？** `bin/mc issue-create` 的第一重拒绝是「top-level issues are opened by a person, not by an agent」，而 Mika 代人建的正是顶层单，所以这条规则必须能分清「Mika 在代人做」和「dev 想自己开个单」。分辨的依据是 `multica agent whoami` → `GET /api/agents/me`：middleware 从 token 行解出 agent 身份盖进 `X-Actor-Source: task_token` / `X-Agent-ID`，**客户端送来的同名 header 先被剥掉**（MUL-2600 / MUL-3428）。`HUMAN_PROXY_SYSTEM_KEYS = {"mika"}` 只认这个答案；查失败是**拒绝**，不是放行。
+
+**这补上了 #7 的洞。** #7 记着「任何调用方可以 `python3 tools/trace_writer.py emit --actor human`」，身份墙靠路径+封闭集的工程约束。在 Mika 这条路上洞是真补上的：**身份不再是调用方能打出来的字符串**，是服务端从不可伪造的 token 反查出来的。`MULTICA_AGENT_ID` 是 daemon 写、agent 自己的 shell 可改的 env，**一律不信**——verify.sh 里有一条伪造夹具钉着：伪造 `MULTICA_AGENT_ID=mika-id` 但 token 不是 Mika 的，人类级动词必须拒。
+
+**actor 归谁？** `human`。`bin/post-comment` 对不认识的 `--agent` 值回落到 `actor=human`（#7 第 1 问），`mika` 不在团队集合里，所以工具**构造性**落 `human`，不接受自填。Mika 是人的代手，不是团队的第 N 个 agent。
+
+**被否掉的方案：**
+
+1. **认 `MULTICA_AGENT_ID`。** —— env 可自填。dev agent 导出 Mika 的 id 就能骗过自己。
+2. **给 Mika 发一张专属长期 token。** —— 客户端持有即可伪造，等于把 #7 的洞重新打开再刷一遍漆。Mika 自己的 `system_key` 范式反着做：物料只在服务端，客户端零持有。
+3. **让 Mika 也派单。** —— 绕开 G20/G23/G25。聊天入口替 orchestrator 派，派单纪律就成了建议。
+4. **把「不派单」硬写进 Mika 的产品 prompt。** —— `INSTRUCTIONS.md` 是**全局** prompt，服务所有 workspace；非 harness 的 workspace 里 Mika 不派，issue 就躺着没人管。所以规则收进 `multica-harness-ops` skill，prompt 只加一句作用域判断（`$HARNESS_ROOT` 是否在）。**这是本轮唯一一处「按 workspace 分域」**，不是双机制——两种 workspace 各有一条规则，各自只有一个出处。
+
+**代价：** 平台 agent 与团队 harness 耦合，这是选的取舍。耦合面收在**一条**：Mika 的 Bash 能调 `$HARNESS_ROOT/bin/`。harness 侧不 import 平台代码，平台侧不 import harness 代码。`HARNESS_ROOT` 由 daemon 注进 task env（与 `MULTICA_*` 同一批），Mika 的 chat turn 是 `agent_task_queue` 里的真 task，拿得到 token，也拿得到这个变量。
+
+**落地位置：** Multica 侧 `server/internal/handler/agent_identity.go`（`GET /api/agents/me`）· `cmd/multica/cmd_agent.go`（`agent whoami`）· `service/builtin_skills/multica-harness-ops/` · `builtin_agents/mika/INSTRUCTIONS.md`。harness 侧 [`bin/mc.py`](../../bin/mc.py)（`resolve_human_proxy`）· [`harness/daemon/CLAUDE.md`](../../harness/daemon/CLAUDE.md) · verify.sh 身份夹具。
