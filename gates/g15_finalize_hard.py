@@ -86,6 +86,19 @@ def self_test() -> list[Case]:
               merged, wb], False),
         Case("H2-no-review", [code, test, round_ok, pr, merged, wb], False),
         Case("H2-one-source-only", [code, test, rev, round_ok, pr, merged, wb], False),
+        # A superseded grade is history. The latest verdict per reviewer is
+        # the standing one — `needs_changes` then `approved` is a pass.
+        Case("H2-stale-verdict-superseded",
+             [code, test,
+              e("review_verdict", actor="review", phase="P4", verdict="needs_changes",
+                reviewer="review", findings_count=1, must_fix_count=1),
+              rev, ocr_rev, round_ok, pr, merged, wb], True),
+        # The reverse order is not a pass: the standing grade is the later one.
+        Case("H2-later-verdict-needs-changes",
+             [code, test, rev,
+              e("review_verdict", actor="review", phase="P5", verdict="needs_changes",
+                reviewer="review", findings_count=1, must_fix_count=1),
+              ocr_rev, round_ok, pr, merged, wb], False),
         Case("H3-no-writeback", [code, test, rev, ocr_rev, round_ok, pr, merged], False),
         Case("H4-open-block", clean + [block], False),
         Case("H5-too-many-rounds",
