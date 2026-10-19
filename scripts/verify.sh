@@ -3068,6 +3068,407 @@ else
   bad "windowed evidence (batch 4d): $WINDOW_D"
 fi
 
+# --- batch 5a · 证据写入的健壮性 ------------------------------------------
+# 一个坏字节不得打死所有门；action 不是字符串时 checker 要报伤不能自己炸；
+# 巨大 seq 不得 OOM；上限按字节不按字符。
+BT5="$(mktemp -d)"
+WINDOW_E="$(BT5="$BT5" python3 -I - <<'PY'
+
+import sys, json, os
+sys.path.insert(0, ".")
+from pathlib import Path
+from tools import trace_writer as tw
+
+bad = []
+td = Path(os.environ.get("BT5", "/tmp/tw-batch5"))
+td.mkdir(parents=True, exist_ok=True)
+tracedir = td / "task"
+tracedir.mkdir(exist_ok=True)
+p = tracedir / "execution_trace.jsonl"
+
+# #180 一个坏字节不得打死整个读取。坏行跳过，好行照读——这是 read_trace
+# 自己写的承诺（「one bad line must not blind every gate」），只是
+# read_text 严格解码在承诺兑现之前就先炸了。
+good = ('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":"task_started",'
+        '"data":{"issue_key":"K","agent":"dev","role":"dev"}}\n').encode("utf-8")
+bad_byte = b'{"ts":"t","seq":2,"phase":"P0","actor":"dev","action":"context_read","data":{"path":"\xff\xfe"}}\n'
+p.write_bytes(good + bad_byte)
+try:
+    evs = tw.read_trace(p)
+    if len(evs) < 1:
+        bad.append(f"#180 read_trace dropped the good line too: {len(evs)}")
+except Exception as exc:
+    bad.append(f"#180 read_trace raised {type(exc).__name__} on one bad byte")
+
+# check_trace 同样不许炸——它要报伤，不是跟着一起瞎。
+try:
+    probs = tw.check_trace(p)
+    kinds = {q.get("kind") for q in probs}
+    if not probs:
+        bad.append("#180 check_trace saw no damage in a trace with a bad byte")
+except Exception as exc:
+    bad.append(f"#180 check_trace raised {type(exc).__name__} on one bad byte")
+
+# #181 action 不是字符串时，checker 要报伤，不能自己 TypeError。
+p.write_text('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":["x"],"data":{}}\n',
+             encoding="utf-8")
+try:
+    probs = tw.check_trace(p)
+    if not any(q.get("kind") for q in probs):
+        bad.append("#181 check_trace saw no problem in an action=[] line")
+except Exception as exc:
+    bad.append(f"#181 check_trace raised {type(exc).__name__} on action=[]")
+
+# #182 一个巨大的 seq 不得让 list(range(...)) 把内存吃光。gap 检查要按
+# 「实际出现的 seq」而不是按数值区间铺开。
+p.write_text('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":"task_started",'
+             '"data":{"issue_key":"K","agent":"dev","role":"dev"}}\n'
+             '{"ts":"t","seq":999999999,"phase":"P0","actor":"dev","action":"context_read",'
+             '"data":{"path":"x"}}\n', encoding="utf-8")
+import resource
+try:
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    probs = tw.check_trace(p)
+    after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    grew = after - before
+    if grew > 200_000:  # >200MB resident growth
+        bad.append(f"#182 check_trace grew {grew}KB RSS on a large seq")
+    if not any(q.get("kind") == "seq_gap" for q in probs):
+        bad.append("#182 check_trace did not report the seq gap")
+except Exception as exc:
+    bad.append(f"#182 check_trace raised {type(exc).__name__} on a large seq")
+
+# #221 上限是字节，不是字符。16K 个中文字 = 48K 字节，不该从 16K 的缝里漏过去。
+payload = {"field": "note", "value": "中" * 8000,
+           "target": "multica", "issue_id": "K"}
+n_chars = len(json.dumps(payload, ensure_ascii=False))
+n_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+if n_bytes > tw.MAX_DATA_BYTES >= n_chars:
+    try:
+        tw._validate_event("P7", "dev", "writeback", payload, strict=True)
+        bad.append(f"#221 accepted {n_bytes} bytes because len() said {n_chars} chars")
+    except tw.TraceError:
+        pass  # correctly refused
+    except Exception as exc:
+        bad.append(f"#221 raised the wrong error: {type(exc).__name__}")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+rm -rf "$BT5"
+if [ "$WINDOW_E" = "ok" ]; then
+  ok "trace_writer survives a bad byte, a non-string action, a large seq; limits by bytes"
+else
+  bad "trace_writer robustness (batch 5a): $WINDOW_E"
+fi
+
+# --- batch 5b · 二审结论可信 ---------------------------------------------
+# 「读不出报告」不是「零发现」；上一轮的报告不是本次结论；未知 severity 不
+# 降级；一条 finding 只算一次；事件要记所审 range；工具故障不是策略拒绝。
+TPRB_PY="$(mktemp)"
+cat > "$TPRB_PY" <<'PY'
+import sys, json, os, subprocess, tempfile, shutil
+from pathlib import Path
+
+bad = []
+TPR = Path("bin/third-party-review").resolve()
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"
+(ws / "task").mkdir(parents=True)
+repo = td / "repo"
+repo.mkdir()
+(repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+# A fake `ocr`: writes whatever the fixture says, so the script's whole path
+# runs without a network or an LLM.
+fakebin = td / "bin"
+fakebin.mkdir()
+ocr = fakebin / "ocr"
+ocr.write_text("""#!/usr/bin/env bash
+OUT=""
+REPO=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) OUT="${2:-}"; shift 2 ;;
+    --repo)   REPO="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$FAKE_OCR_FAIL" ]; then
+  echo "fake ocr: simulated tool failure" >&2
+  exit 3
+fi
+if [ -n "$FAKE_OCR_NOWRITE" ]; then
+  exit 0
+fi
+printf '%s' "$FAKE_OCR_JSON" > "$OUT"
+printf '%s' "$REPO" > "$FAKE_OCR_REPO_SEEN"
+exit 0
+""", encoding="utf-8")
+ocr.chmod(0o755)
+
+def run(args, env=None):
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["FAKE_OCR_REPO_SEEN"] = str(td / "repo-seen")
+    if env:
+        e.update(env)
+    return subprocess.run(["bash", str(TPR)] + args, capture_output=True,
+                          text=True, env=e, cwd=str(repo))
+
+def trace_events():
+    tr = ws / "task" / "execution_trace.jsonl"
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def verdict_event():
+    for ev in reversed(trace_events()):
+        if ev.get("action") == "review_verdict":
+            return ev
+    return None
+
+def reset_trace():
+    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+
+# #29 A report whose findings key is unreadable is a tooling error, not an
+# empty review. "Could not parse" and "found nothing" are two facts.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"findings": [{"severity": "critical"}]}'})
+if r.returncode != 2:
+    bad.append(f"#29 an unreadable findings key exited {r.returncode}, expected 2")
+
+# A genuinely empty review records an approval.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": []}'})
+ev = verdict_event()
+if r.returncode != 0:
+    bad.append(f"#29 an empty review exited {r.returncode}, expected 0")
+elif not ev or (ev.get("data") or {}).get("verdict") not in ("approved", "approved_with_caveats"):
+    bad.append(f"#29 an empty review did not record an approval: {(ev or {}).get('data')}")
+
+# #108 ocr succeeds but writes no report: the previous round's report is still
+# on disk and must not be graded as this round's conclusion.
+reset_trace()
+(ws / "task" / "ocr-report.json").write_text(
+    '{"comments": [{"severity": "critical", "category": "bug"}]}', encoding="utf-8")
+r = run([], env={"FAKE_OCR_NOWRITE": "1"})
+ev = verdict_event()
+if r.returncode != 2 or ev is not None:
+    bad.append(f"#108 a run that wrote no report exited {r.returncode} and recorded {ev}")
+(ws / "task" / "ocr-report.json").unlink(missing_ok=True)
+
+# #110 An unclassifiable severity must not be downgraded to low. A finding this
+# harness cannot place is a blocking one until someone maps it.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": [{"severity": "blocker", "category": "bug"}]}'})
+ev = verdict_event()
+d = (ev or {}).get("data") or {}
+if r.returncode == 0 or d.get("verdict") in ("approved", "approved_with_caveats"):
+    bad.append(f"#110 an unknown severity read as approved (rc={r.returncode}, data={d})")
+
+# #111 One finding is one finding. Counting it as a blocking severity and again
+# as a blocking category produced must_fix_count > findings_count.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": [{"severity": "critical", "category": "security"}]}'})
+d = (verdict_event() or {}).get("data") or {}
+if d.get("must_fix_count", 0) > d.get("findings_count", 0):
+    bad.append(f"#111 must_fix_count {d.get('must_fix_count')} > findings_count {d.get('findings_count')}")
+
+# #112 The event records which revision was reviewed, so a conclusion cannot be
+# attached to a different one.
+reset_trace()
+r = run(["--from", "main", "--to", "feature"],
+        env={"FAKE_OCR_JSON": '{"comments": []}'})
+d = (verdict_event() or {}).get("data") or {}
+if not (d.get("reviewed_from") or d.get("reviewed_to") or d.get("reviewed_commit")):
+    bad.append(f"#112 review_verdict records no range/head: {sorted(d)}")
+
+# #106 A truncated value flag is a usage error (2), not "the second opinion
+# refused the change" (1).
+r = run(["--from"])
+if r.returncode != 2:
+    bad.append(f"#106 a truncated --from exited {r.returncode}, expected 2")
+
+# #109 An ocr tool failure is a tooling error (2), not a policy refusal (1).
+reset_trace()
+r = run([], env={"FAKE_OCR_FAIL": "1"})
+if r.returncode != 2:
+    bad.append(f"#109 an ocr tool failure exited {r.returncode}, expected 2")
+
+# #109 (the other half) A report that is not valid JSON is a tooling error.
+# An uncaught json.loads exited 1, which the contract calls "the second
+# opinion refused the change" -- a tool fault read as a policy decision.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": "{not json"})
+if r.returncode != 2:
+    bad.append(f"#109 an unparseable report exited {r.returncode}, expected 2")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+TPRB="$(python3 -I "$TPRB_PY")"
+rm -f "$TPRB_PY"
+if [ "$TPRB" = "ok" ]; then
+  ok "third-party-review: unreadable report, stale report, unknown severity, double-count, range, exit codes"
+else
+  bad "third-party-review (batch 5b): $TPRB"
+fi
+
+# --- batch 5c · 交付证据写准 ------------------------------------------------
+# 标题是必填的不能同时当证据；## 结论 查全文；/note 不是送达；--delegate 是
+# 派工要发 handoff_enqueued；成员回来关掉上一单；轨迹写进 workspace 不是 cwd。
+PC_PY="$(mktemp)"
+cat > "$PC_PY" <<'PY'
+import sys, json, os, subprocess, tempfile, shutil
+from pathlib import Path
+
+bad = []
+ROOT = Path(".").resolve()
+PC = ROOT / "bin" / "post-comment"
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"
+ws.mkdir()
+repo = td / "repo"
+repo.mkdir()
+
+fakebin = td / "bin"
+fakebin.mkdir()
+(fakebin / "multica").write_text("""#!/usr/bin/env bash
+if [ "$1" = "issue" ] && [ "$2" = "comment" ] && [ "$3" = "add" ]; then
+  echo "comment-uuid-1"; exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "get" ]; then
+  echo '{"identifier":"QUANT-901","key":"QUANT-901","id":"QUANT-901","title":"t"}'
+  exit 0
+fi
+exit 0
+""", encoding="utf-8")
+(fakebin / "multica").chmod(0o755)
+
+(fakebin / "ctx").write_text("""#!/usr/bin/env bash
+STATE_FILE="$FAKE_CTX_STATE"
+CMD="$1"; shift
+case "$CMD" in
+  get)
+    STATE=""; [ -f "$STATE_FILE" ] && STATE="$(cat "$STATE_FILE")"
+    printf '{"key":"QUANT-901","id":"QUANT-901","state":"%s"}\n' "${STATE:-}"
+    exit 0 ;;
+  state)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --state) printf '%s' "${2:-}" > "$STATE_FILE"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+""", encoding="utf-8")
+(fakebin / "ctx").chmod(0o755)
+
+(fakebin / "mention").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+(fakebin / "mention").chmod(0o755)
+
+def run(args, body, agent="Dev"):
+    bodyf = td / "body.md"
+    bodyf.write_text(body, encoding="utf-8")
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["FAKE_CTX_STATE"] = str(td / "ctx-state.json")
+    return subprocess.run(
+        ["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
+         "--agent", agent] + args,
+        capture_output=True, text=True, env=e, cwd=str(repo))
+
+def trace_events():
+    tr = ws / "task" / "execution_trace.jsonl"
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def reset():
+    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    (td / "ctx-state.json").unlink(missing_ok=True)
+
+# #24 The mandatory `## 结论` heading is Chinese. Counting the whole body means
+# a terminal comment whose reasoning is English always passes. The heading is
+# required, so it cannot also be the evidence for "this is in Chinese".
+reset()
+r = run(["--terminal"], "## 结论\nLGTM\n\nLooks fine.\n")
+if r.returncode == 0:
+    bad.append("#24 a terminal comment whose only Chinese is the required heading passed: " + r.stderr.strip()[-90:])
+
+reset()
+r = run(["--terminal"], "## 结论\n代码改完了，测试通过。\n")
+if r.returncode != 0:
+    bad.append("#24 real Chinese reasoning was refused: " + r.stderr.strip()[-90:])
+
+# #205 The non-terminal prohibition on `## 结论` is about the body, not line 1.
+reset()
+r = run([], "Dispatch to Dev.\n## 结论\nall done\n")
+if r.returncode == 0:
+    bad.append("#205 a non-terminal comment carried a heading on line 2: " + r.stderr.strip()[-90:])
+
+# #25 A /note wakes nobody, so it is not a delivery. A delivery writeback for
+# it fed G20's "the handoff reached the issue" check.
+reset()
+r = run(["--note"], "just a record, nobody mentioned here\n")
+actions = [e.get("action") for e in trace_events()]
+if "writeback" in actions:
+    bad.append(f"#25 a --note emitted a delivery writeback: {actions} (rc={r.returncode} {r.stderr.strip()[-60:]})")
+
+# #26 `--delegate` is a dispatch. G20/G23 read `handoff_enqueued`; the script
+# only wrote ctx state and a log entry, so a real dispatch read as "no
+# dispatch in this run" and G20 passed without inspecting anything.
+reset()
+r = run(["--delegate", "Dev"],
+        "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+actions = [e.get("action") for e in trace_events()]
+if "handoff_enqueued" not in actions:
+    bad.append(f"#26 --delegate emitted no handoff_enqueued: {actions}")
+
+# #27 The delegate's state is set in_progress and nothing in the sanctioned
+# path clears it, so every later dispatch to that agent is refused. The member
+# showing up again is what closes the previous one.
+reset()
+run(["--delegate", "Dev"],
+    "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+run([], "Done, moving on.\n", agent="Dev")     # the delegate reports back
+r = run(["--delegate", "Dev"],
+        "Another one, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+if r.returncode != 0:
+    bad.append("#27 a second delegation was refused by a state nothing clears: "
+               + r.stderr.strip()[-90:])
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+PCB="$(python3 -I "$PC_PY")"
+rm -f "$PC_PY"
+if [ "$PCB" = "ok" ]; then
+  ok "post-comment: heading-as-evidence, note-is-not-delivery, delegate-is-a-handoff, state clears, workspace"
+else
+  bad "post-comment evidence (batch 5c): $PCB"
+fi
+
 # End to end: a close-out that claims no code delivery while a merge landed is
 # a wash-trade, and it bounces to the orchestrator — not to whoever happens to
 # be next in the list.

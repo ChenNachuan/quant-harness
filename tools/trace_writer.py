@@ -139,6 +139,24 @@ def trace_path(workspace: str | Path) -> Path:
 # ── read ─────────────────────────────────────────────────────────────────────
 
 
+def _lines(path: Path):
+    """Yield (lineno, text, had_bad_bytes) without letting one bad byte bite.
+
+    `read_text(encoding="utf-8")` decodes the whole file strictly, so a single
+    invalid byte raised UnicodeDecodeError before any per-line handling could
+    run. The docstring below promises that one bad line must not blind every
+    gate; a torn write or a hand-edited line is exactly that bad line. Decode
+    per line, replacing what cannot be decoded, and let the JSON parse — which
+    will reject the replacement characters — be the thing that skips it.
+    """
+    if not path.is_file():
+        return
+    data = path.read_bytes()
+    for lineno, raw in enumerate(data.splitlines(), 1):
+        text = raw.decode("utf-8", errors="replace")
+        yield lineno, text, ("\ufffd" in text)
+
+
 def read_trace(path: Path) -> list[dict]:
     """Read events in seq order.
 
@@ -146,10 +164,8 @@ def read_trace(path: Path) -> list[dict]:
     the disk never lies, and one bad line must not blind every gate. Callers
     that care about integrity run `check`, which reports the damage.
     """
-    if not path.is_file():
-        return []
     events: list[dict] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for _lineno, line, _bad in _lines(path):
         line = line.strip()
         if not line:
             continue
@@ -269,7 +285,11 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
                 f"  Lint and static checks are `code_compiled` "
                 f"(tool, status, exit_code) — not test_run."
             )
-    if len(json.dumps(data, ensure_ascii=False)) > MAX_DATA_BYTES:
+    # Bytes, not characters. `len()` on `ensure_ascii=False` counts code
+    # points, and this module deliberately carries non-ASCII evidence (Chinese
+    # reasons, paths). 16K CJK characters is 48KB on disk and sailed through a
+    # 16KB limit measured in characters.
+    if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > MAX_DATA_BYTES:
         raise TraceError(f"data exceeds {MAX_DATA_BYTES} bytes; write evidence to a file and pass the path")
 
 
@@ -279,10 +299,8 @@ def _next_seq(path: Path) -> int:
     Computed fresh on every write so a hand-appended line cannot fix an order.
     The agent has no say in it — a supplied --seq is discarded by the CLI.
     """
-    if not path.is_file():
-        return 1
     max_seq = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for _lineno, line, _bad in _lines(path):
         line = line.strip()
         if not line:
             continue
@@ -291,7 +309,7 @@ def _next_seq(path: Path) -> int:
         except json.JSONDecodeError:
             continue
         s = ev.get("seq") if isinstance(ev, dict) else None
-        if isinstance(s, int) and s > max_seq:
+        if isinstance(s, int) and not isinstance(s, bool) and s > max_seq:
             max_seq = s
     return max_seq + 1
 
@@ -327,7 +345,18 @@ def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
     # 'a' only. There is deliberately no code path that truncates or rewrites.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
-        os.write(fd, (line + "\n").encode("utf-8"))
+        payload = (line + "\n").encode("utf-8")
+        # write(2) may return short on a signal or ENOSPC/NFS. A short write
+        # leaves a truncated line that `read_trace` silently skips -- evidence
+        # that vanished without anyone noticing.
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, payload[written:])
+            if n <= 0:
+                raise TraceError(
+                    f"trace write transferred {written} of {len(payload)} bytes"
+                )
+            written += n
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -345,10 +374,16 @@ def check_trace(path: Path) -> list[dict]:
 
     seen: dict[int, int] = {}
     last_ts: str | None = None
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw, had_bad in _lines(path):
         raw = raw.strip()
         if not raw:
             continue
+        if had_bad:
+            problems.append({
+                "kind": "bad_bytes",
+                "line": lineno,
+                "detail": "line contains bytes that are not valid UTF-8",
+            })
         try:
             ev = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -377,11 +412,23 @@ def check_trace(path: Path) -> list[dict]:
         else:
             seen[seq] = lineno
 
+        action = ev.get("action")
+        if not isinstance(action, str):
+            # The schema lookup is a dict membership test, which raises
+            # TypeError on an unhashable action and killed the whole check
+            # instead of reporting the damaged line.
+            problems.append({
+                "kind": "bad_action",
+                "line": lineno,
+                "detail": f"action is {type(action).__name__}, not a string",
+            })
+            continue
+
         try:
             # Not strict: a trace is append-only, so this re-validates what was
             # legal when it was written. Turning today's emit rule into an
             # integrity rule would make `check` fail forever on history.
-            _validate_event(ev.get("phase"), ev.get("actor"), ev.get("action"),
+            _validate_event(ev.get("phase"), ev.get("actor"), action,
                             ev.get("data") or {}, strict=False)
         except TraceError as exc:
             problems.append({"kind": "schema", "line": lineno, "detail": str(exc)})
@@ -399,12 +446,16 @@ def check_trace(path: Path) -> list[dict]:
             last_ts = ts
 
     if seen:
-        expect = list(range(1, max(seen) + 1))
+        # Do not materialise `range(1, max(seen) + 1)`. One hand-appended
+        # record with seq 999999999 made that list 8GB wide and took the
+        # process down before the gap could be reported. The seqs are 1..N
+        # exactly when the largest is N and there are N of them.
         got = sorted(seen)
-        if got != expect:
+        top = got[-1]
+        if top != len(got) or got[0] != 1:
             problems.append({
                 "kind": "seq_gap",
-                "detail": f"seqs present {got[:20]}… are not 1..{max(seen)}",
+                "detail": f"seqs present {got[:20]}… are not 1..{top}",
             })
     return problems
 
