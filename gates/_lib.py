@@ -105,23 +105,61 @@ def resolve_bounce(module, result=None) -> str:
 # that is silent, or permanent, is worse than the deadlock it was meant to fix.
 
 
-def live_bypass(events: list[dict], gate_id: str, now=None):
-    """The bypass in force for `gate_id`, or None.
+def _as_date(raw):
+    """A `YYYY-MM-DD` string as a date, or None.
 
-    Live means: set for this gate, not cleared since, and not past its
-    `expires_at`. Newest wins. A cleared or expired entry is history, not
-    permission.
+    Not `str(x) < today`: that compares lexicographically, so `"zzz"` and
+    `"9999-99-99"` never sorted before the present and a malformed expiry made
+    the waiver immortal.
     """
     import datetime as _dt
 
-    today = now or _dt.datetime.now(_dt.timezone.utc).date().isoformat()
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return None
+    try:
+        return _dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+def live_bypass(events: list[dict], gate_id: str, now=None):
+    """The bypass in force for `gate_id`, or None.
+
+    Live means: **set by a person**, set for this gate, not cleared since, and
+    not past its `expires_at`. Newest wins. A cleared or expired entry is
+    history, not permission.
+
+    The actor is the whole point. An agent that can write `gate_bypass_set`
+    can turn any failing gate green without going near `bin/gate-bypass`, so
+    this checks who wrote it and not merely that someone did. `trace_writer`
+    refuses the action from a non-human at the door; this is the same rule on
+    the read side, because a trace is append-only and the reader cannot assume
+    the writer was this code.
+    """
+    w = load_writer()
+    human = w.HUMAN_ACTOR
+
+    if isinstance(now, str):
+        today = _as_date(now)
+    elif now is not None:
+        today = now
+    else:
+        import datetime as _dt
+        today = _dt.datetime.now(_dt.timezone.utc).date()
+    if today is None:
+        import datetime as _dt
+        today = _dt.datetime.now(_dt.timezone.utc).date()
+
     live = None
     for e in events:
+        if e.get("actor") != human:
+            continue
         if e.get("action") == "gate_bypass_set":
             d = e.get("data") or {}
             if d.get("gate") != gate_id:
                 continue
-            if str(d.get("expires_at", "")) < today:
+            expires = _as_date(d.get("expires_at"))
+            if expires is None or expires < today:
                 continue
             live = dict(d)
             live["set_by"] = e.get("actor")

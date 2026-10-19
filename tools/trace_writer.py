@@ -33,6 +33,7 @@ exit 0 ok · exit 1 check found problems · exit 2 refused or bad input
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -48,6 +49,21 @@ ALLOWED_PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "M-1", "K1")
 
 ALLOWED_ACTORS = ("orchestrator", "plan", "dev", "dev-debug", "test", "review",
                   "finalize", "ocr", "human")
+
+#: The one actor that is a person. Three actions are a human decision and
+#: nothing else: an agent that can mint a waiver or a production go-ahead can
+#: turn any failing gate green, and then the gates are decoration. This is not
+#: a convention — `live_bypass` and G18 both decide from this, and
+#: `hooks/guard-command.py` is the wall behind it.
+HUMAN_ACTOR = "human"
+
+#: Actions only a person may put on the trace.
+HUMAN_ONLY_ACTIONS = ("gate_bypass_set", "gate_bypass_cleared", "prod_op_approved")
+
+#: `expires_at` shape. A waiver with no real end date is a permanent hole,
+#: which is exactly what the field is there to prevent, so the shape is
+#: checked here and not only in `bin/gate-bypass`.
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # action -> required data keys. This table is the evidence contract: an action
 # that cannot carry its proof is not worth recording.
@@ -162,6 +178,38 @@ def filter_events(events: list[dict], action: str | None = None, phase: str | No
 # ── validate ─────────────────────────────────────────────────────────────────
 
 
+def _check_expiry(raw, strict: bool = True) -> None:
+    """`expires_at` is the only thing standing between a waiver and forever.
+
+    `bin/gate-bypass` and `bin/prod-approve` already validate it, but a direct
+    `emit` walks past both of them — so the shape is enforced here, at the one
+    door every event comes through. A bare presence check is what let
+    `"zzz"` and `"9999-99-99"` live past their welcome.
+
+    The *shape* is checked on both paths. The "not already past" half is
+    `strict` only: that rule is about a waiver written today, and a trace is
+    append-only, so a waiver that was live when written and has since expired
+    is exactly the history `check_trace` must keep reading. Judging it by
+    today's date would make the integrity checker's verdict change with the
+    calendar.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, str) or not DATE_RE.match(raw):
+        raise TraceError(
+            f"expires_at must be a YYYY-MM-DD date, got {raw!r}\n"
+            f"  A waiver with no real end date is a permanent hole, which is "
+            f"exactly what this field exists to prevent."
+        )
+    try:
+        day = datetime.date.fromisoformat(raw)
+    except ValueError as exc:
+        raise TraceError(f"expires_at {raw!r} is not a real date: {exc}") from exc
+    if strict and day < datetime.date.today():
+        raise TraceError(
+            f"expires_at {raw!r} is already in the past — a waiver that expired "
+            f"before it was written is not a waiver"
+        )
+
+
 def _validate_event(phase: str, actor: str, action: str, data: dict,
                     strict: bool = True) -> None:
     if phase not in ALLOWED_PHASES:
@@ -171,6 +219,14 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
     if actor not in ALLOWED_ACTORS:
         raise TraceError(
             f"actor {actor!r} is not in the closed set {list(ALLOWED_ACTORS)}"
+        )
+    if action in HUMAN_ONLY_ACTIONS and actor != HUMAN_ACTOR:
+        raise TraceError(
+            f"action {action!r} is a human decision — {actor!r} may not emit it.\n"
+            f"  A waiver of a gate and the go-ahead on a production operation are "
+            f"the two things a run cannot grant itself. An agent that could write "
+            f"either would make every gate downstream decoration.\n"
+            f"  A person does it with `bin/gate-bypass` / `bin/prod-approve`."
         )
     if action not in ACTION_SCHEMA:
         raise TraceError(
@@ -187,6 +243,8 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
             f"action {action!r} is missing required evidence fields {missing}\n"
             f"  required: {ACTION_SCHEMA[action]}"
         )
+    if action in ("gate_bypass_set", "prod_op_approved"):
+        _check_expiry(data.get("expires_at"), strict=strict)
     # A test_run that collected nothing is not a test run. Letting it through
     # is how `uv run ruff check` ends up in the trace as a test_run and G14
     # spends the rest of the issue's life refusing a fact nobody claimed.

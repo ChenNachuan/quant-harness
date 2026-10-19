@@ -1970,9 +1970,121 @@ else
   bad "a cleared bypass still applies"
 fi
 
-# An expired bypass is history, not permission.
-python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
-  --action gate_bypass_set --data '{"gate":"G3","reason":"stale","by":"nachuan","evidence":"HUM-3","expires_at":"2020-01-01"}' >/dev/null 2>&1
+# --gate accepts both spellings of a hard check, and `live_bypass` matches the
+# recorded name exactly. A set under one and a clear under the other therefore
+# revoked nothing while telling the operator it had — the deadlock this tool
+# exists to break, left in place by the tool meant to break it.
+bash bin/gate-bypass set QUANT-1 --gate H3 --reason "metadata path down" \
+    --by nachuan --evidence "HUM-5" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+bash bin/gate-bypass clear QUANT-1 --gate metadata_complete --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q 'metadata path down'; then
+  bad "clearing under the route name left the waiver live"
+else
+  ok "set and clear agree across the two spellings of a hard check"
+fi
+
+bash bin/gate-bypass set QUANT-1 --gate metadata_complete --reason "route name form" \
+    --by nachuan --evidence "HUM-6" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+bash bin/gate-bypass clear QUANT-1 --gate H3 --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q 'route name form'; then
+  bad "clearing under the check id left the waiver live"
+else
+  ok "clearing under the check id revokes a waiver recorded under the route name"
+fi
+
+# A gate name nothing will honour writes a bypass nothing will read, while the
+# command prints success. The operator walks away thinking the deadlock broke.
+if bash bin/gate-bypass set QUANT-1 --gate g3 --reason "typo" --by nachuan \
+     --evidence "HUM-7" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted a gate name outside the known set"
+else
+  ok "gate-bypass refuses a gate name it cannot honour"
+fi
+if bash bin/gate-bypass set QUANT-1 --gate G99 --reason "typo" --by nachuan \
+     --evidence "HUM-7" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted G99"
+else
+  ok "gate-bypass refuses an unknown G id"
+fi
+
+# The metadata half is the copy a *person* skimming the issue reads, and it is
+# one upserted key per class of record. Today the value is a single object, so
+# a second waiver overwrites the first: the record shows one live override
+# while `finalize` reports two. The key name stays (`archery_approvals` is the
+# one the issue record already uses) — it is the *value* that has to carry the
+# whole live set. `bin/mc metadata` exposes no read, so the value is projected
+# back out of the trace the command has just appended to. Its own workspace:
+# these writes are deliberately live, and they would otherwise be read as
+# waivers by the expiry fixtures that follow on $BT.
+MT="$(mktemp -d)"
+MS="$(mktemp -d)"
+cat > "$MS/multica" <<'STUB'
+#!/usr/bin/env bash
+log="$(dirname "$0")/writes.log"
+key=""; val=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --key)   key="${2:-}"; shift 2 ;;
+    --value) val="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\t%s\n' "$key" "$val" >> "$log"
+exit 0
+STUB
+chmod +x "$MS/multica"
+
+MULTICA_BIN="$MS/multica" bash bin/gate-bypass set QUANT-1 --gate G3 --reason "first" \
+  --by nachuan --evidence "HUM-8" --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MULTICA_BIN="$MS/multica" bash bin/gate-bypass set QUANT-1 --gate H3 --reason "second" \
+  --by nachuan --evidence "HUM-9" --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MARK="$(grep -E '^gate_bypass\b' "$MS/writes.log" 2>/dev/null | tail -1 | cut -f2-)"
+if printf '%s' "$MARK" | grep -q 'G3' && printf '%s' "$MARK" | grep -q 'H3'; then
+  ok "every live waiver is in the metadata marker"
+else
+  bad "the metadata marker lost a live waiver: ${MARK:-<nothing written>}"
+fi
+
+MULTICA_BIN="$MS/multica" bash bin/prod-approve grant QUANT-1 --operation backfill \
+  --by nachuan --reason "first" --ticket T-1 --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MULTICA_BIN="$MS/multica" bash bin/prod-approve grant QUANT-1 --operation prod_ddl \
+  --by nachuan --reason "second" --ticket T-2 --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MARK="$(grep -E '^archery_approvals\b' "$MS/writes.log" 2>/dev/null | tail -1 | cut -f2-)"
+if printf '%s' "$MARK" | grep -q 'backfill' && printf '%s' "$MARK" | grep -q 'prod_ddl'; then
+  ok "every live approval is in the metadata marker"
+else
+  bad "the metadata marker lost a live approval: ${MARK:-<nothing written>}"
+fi
+rm -rf "$MS" "$MT"
+
+# An expired bypass is history, not permission. Written straight onto the
+# trace rather than through `emit`, because that is what the record of a
+# waiver that was live when it was written and has since lapsed looks like:
+# `emit` refuses a past-dated expiry on purpose, and the read side still has
+# to treat one as history rather than as a hole.
+python3 -I - "$BT" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1]) / "task" / "execution_trace.jsonl"
+p.parent.mkdir(parents=True, exist_ok=True)
+seq = 1
+if p.is_file():
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            seq = max(seq, int(json.loads(line).get("seq", 0)) + 1)
+        except Exception:
+            pass
+ev = {"ts": "2020-01-01T00:00:00+0000", "seq": seq, "phase": "M-1", "actor": "human",
+      "action": "gate_bypass_set",
+      "data": {"gate": "G3", "reason": "stale", "by": "nachuan",
+               "evidence": "HUM-3", "expires_at": "2020-01-01"}}
+with p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+PY
 BJ="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
   ok "an expired bypass does not apply"
