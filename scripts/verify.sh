@@ -1917,18 +1917,243 @@ else
   bad "a missing input produced no escalate_request"
 fi
 
-# cross-field constraints only fire when their premise holds
+# …and that escalation has to survive the gate that grades escalations. G13's
+# whitelist omitted the very reason codes the harness itself emits and
+# documents, so a run that correctly escalated failed G13 for it.
+G13="$(python3 -I gates/g13_blocked_reason.py --workspace "$CT" --json 2>/dev/null || true)"
+if printf '%s' "$G13" | grep -q 'contract_input_missing'; then
+  bad "G13 refused the escalation contract.py itself emits"
+else
+  ok "G13 accepts the reason codes the harness emits"
+fi
+
+# cross-field constraints only fire when their premise holds. The plan facts
+# are on the `plan_finalized` event, so that is where the constraint points.
+# Assert on the *constraint name*, not on the exit code: dev's post phase also
+# requires code_changed/pr_created/writeback, and a missing output would make
+# this pass with the rule deleted.
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
   --action plan_finalized \
   --data '{"delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
-if python3 -I gates/contract.py --agent dev --phase post \
-     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
-  bad "contract accepted complete_single_turn with three iterations"
-else
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
+  --action pr_created --data '{"url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"agent/dev/x","sha":"abc"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT" --phase P2 --actor dev \
+  --field pr_url --value "https://github.com/o/r/pull/1" --target DEV-1 --issue-id DEV-1 >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
   ok "contract cross-field constraint caught a single-turn plan with three iterations"
+else
+  bad "the single-turn constraint did not fire on three iterations: $(printf '%s' "$OUT" | tr -d '\n' | head -c 160)"
 fi
+
+# …and it must not fire on a plan that declared the other mode. `equals` was
+# ignored on metadata and trace_field, so the premise held for every mode and
+# a split delivery with three iterations was refused too.
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
+  --action plan_finalized \
+  --data '{"delivery_mode":"split_by_factor","recommended_mode":"split_by_factor","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
+  bad "a when:equals premise fired for a delivery_mode it does not name"
+else
+  ok "a when:equals premise holds only on a matching value"
+fi
+
+# `produces_required` is what THIS role leaves behind. It matched any event
+# with that action anywhere in the shared trace, so `--agent test --phase post`
+# passed on dev's test_run and the role produced nothing.
+CT3="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT3" --phase P3 --actor dev \
+  --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":5,"failed_count":0}' >/dev/null 2>&1
+# dev also writes back, so the *only* thing that can fail is the scoping.
+python3 -I tools/trace_writer.py writeback --workspace "$CT3" --phase P3 --actor dev \
+  --field test_report --value "t.log" --target T --issue-id T >/dev/null 2>&1
+if python3 -I gates/contract.py --agent test --phase post --workspace "$CT3" --no-escalate >/dev/null 2>&1; then
+  bad "test's post passed on dev's test_run"
+else
+  ok "produces_required is scoped to the role being checked"
+fi
+
+# Same for the handoff edge: it validated every `handoff_enqueued` in the
+# shared trace against THIS role's hand_off_to, so a run that had gone
+# orchestrator -> plan -> dev read as "handoff to ['plan'], outside
+# plan's hand_off_to" and every role failed on someone else's dispatch.
+#
+# Capture the output, then grep it. `contract.py` exits 1 on a missing
+# output, and under `pipefail` a `cmd | grep -q` would report the pipeline
+# as failed even when grep matched -- so the assertion would have taken the
+# else branch and passed for the wrong reason. That is the same shape as the
+# diagnostic pipelines elsewhere in this file.
+CT4="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P0 --actor orchestrator \
+  --action handoff_enqueued --data '{"next_agent":"plan","reason":"start"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P1 --actor plan \
+  --action handoff_enqueued --data '{"next_agent":"dev","reason":"plan done"}' >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent plan --phase post --workspace "$CT4" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q "outside this role's hand_off_to"; then
+  bad "plan was charged with orchestrator's handoff"
+else
+  ok "the handoff edge is scoped to the role that emitted it"
+fi
+
+# `any_of` asked for `next_agent equals plan` and got any non-empty value, so
+# a dispatch straight to dev satisfied "routed through plan".
+CT5="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT5" --phase P0 --actor orchestrator \
+  --action handoff_enqueued --data '{"next_agent":"finalize","reason":"close it"}' >/dev/null 2>&1
+if python3 -I gates/contract.py --agent orchestrator --phase post --workspace "$CT5" --no-escalate >/dev/null 2>&1; then
+  bad "any_of accepted a handoff to finalize as a route through plan or dev"
+else
+  ok "any_of honors its equals"
+fi
+
+# A contract that escapes the declared vocabulary is refused, not half-read.
+# Only inputs/produces kinds were validated, so a typo in a `when.kind`
+# silently disabled the rule instead of refusing the contract.
+CT6="$(mktemp -d)"
+# The template reader lives under HARNESS_DIR/scripts; without it the load
+# fails on that and the assertion never reaches the vocabulary check.
+mkdir -p "$CT6/agents/ghost" "$CT6/scripts"
+cp scripts/sync-agents.py "$CT6/scripts/sync-agents.py"
+cat > "$CT6/agents/ghost/contract.yaml" <<'YAML'
+name: ghost
+inputs_required: []
+produces_required: []
+hand_off_to:
+  - ghost
+cross_field_constraints:
+  - name: broken
+    when:
+      key: x
+      kind: trace_fieldz
+    then:
+      key: y
+      kind: metadata
+YAML
+if HARNESS_DIR="$CT6" python3 -I - <<'PY' >/dev/null 2>&1
+import sys
+sys.path.insert(0, ".")
+from gates import contract as c
+c.HARNESS_DIR = __import__("pathlib").Path(__import__("os").environ["HARNESS_DIR"])
+c.load_contract("ghost")
+PY
+then
+  bad "contract.py read a contract whose when.kind is not in the vocabulary"
+else
+  ok "contract.py refuses a contract that escapes its vocabulary"
+fi
+
+rm -rf "$CT" "$CT3" "$CT4" "$CT5" "$CT6"
 unset QUANT_CONTEXT_DIR
-rm -rf "$CT"
+
+# ── the four criticals: contracts that could not be satisfied at all ─────────
+# Each named a field nothing writes, so the role was refused before it began.
+# `issue.description` is not in the ctx schema (issue is additionalProperties:
+# false and carries key/id/title/created_at/updated_at); the writable,
+# schema-backed, actually-written equivalent is `shared.goal` -- 21 of 25 real
+# ctx documents have one.
+CT7="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT7/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init QUANT-900 --id x --title t --agent orchestrator >/dev/null 2>&1
+bash bin/ctx set QUANT-900 --key goal --value "ship the thing" >/dev/null 2>&1
+bash bin/ctx set QUANT-900 --key acceptance --value "it works" >/dev/null 2>&1
+
+# The question here is "is it satisfiable", so the exit code is the assertion.
+# (The constraint fixture above greps a *name*, because a missing output would
+# otherwise make it pass with the rule deleted.)
+if python3 -I gates/contract.py --agent orchestrator --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "orchestrator can start once the goal is on record"
+else
+  bad "orchestrator cannot start: $(python3 -I gates/contract.py --agent orchestrator --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+if python3 -I gates/contract.py --agent plan --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "plan can start once the goal is on record"
+else
+  bad "plan cannot start: $(python3 -I gates/contract.py --agent plan --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+# finalize's pre demanded `mr_url` (nothing writes that name; the PR URL is
+# recorded as `pr_url`) plus `merge_commit_sha` and `ac_checklist` -- and the
+# merge sha is recorded *by* finalize, in the pr_merged event it emits after
+# this check. Requiring the merge before the close-out is circular.
+python3 -I tools/trace_writer.py emit --workspace "$CT7" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P2 --actor dev \
+  --field pr_url --value "https://github.com/o/r/pull/9" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P1 --actor plan \
+  --field ac_checklist --value "[\"a\",\"b\"]" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
+if python3 -I gates/contract.py --agent finalize --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "finalize can start a close-out with what exists before the merge"
+else
+  bad "finalize cannot start a close-out: $(python3 -I gates/contract.py --agent finalize --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+# dev's single-turn rule must fire on the data that actually carries the plan
+# shape, and not on a plan that declared the other mode.
+
+# dev-debug is routed to by a failure -- a red test_run or a review that found
+# defects -- not by a `blocked_set`, whose reason-code whitelist has no entry
+# for a code defect. Its outputs also demanded code_changed + test_run, which
+# the instructions' own "this is a config problem, not code" outcome can never
+# produce, and a post failure bounces back to the role -- so the run parked.
+CT8="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT8/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init QUANT-901 --id x --title t --agent orchestrator >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P3 --actor test \
+  --action test_run --data '{"cmd":"pytest","exit_code":1,"log_path":"t.log","test_count":5,"failed_count":3}' >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
+  ok "dev-debug can start on the failure that routed it"
+else
+  bad "dev-debug cannot start: $(python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+python3 -I tools/trace_writer.py writeback --workspace "$CT8" --phase P4 --actor dev-debug \
+  --field finding --value "the config value was stale, not the code" --target QUANT-901 --issue-id QUANT-901 >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
+  ok "dev-debug can close out a non-code finding"
+else
+  bad "dev-debug cannot close out a non-code finding: $(python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+rm -rf "$CT7" "$CT8"
+unset QUANT_CONTEXT_DIR
+
+# `bin/mc metadata set` is a dual-write: the issue record and the trace have to
+# agree. Plan's six keys went in through this verb and never reached the
+# trace, so `gates/contract.py --agent plan --phase post` -- which reads
+# writebacks -- reported all six missing and bounced a compliant run back to
+# Plan. Same rule as bin/post-comment's, and the half that was missing.
+CT9="$(mktemp -d)"
+MS9="$(mktemp -d)"
+cat > "$MS9/multica" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$MS9/multica"
+mkdir -p "$CT9/task"
+QUANT_WORKSPACE="$CT9" QUANT_AGENT=plan MULTICA_BIN="$MS9/multica" \
+  bash bin/mc metadata DEV-1 set --key delivery_mode --value complete_single_turn >/dev/null 2>&1
+if grep -q '"field": *"delivery_mode"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "bin/mc metadata set records the write on the trace"
+else
+  bad "bin/mc metadata set left no trace of the write"
+fi
+
+# …and it must not turn a non-role caller into one. An unrecognised actor is a
+# human, never a role that would then own someone else's outputs.
+QUANT_WORKSPACE="$CT9" QUANT_AGENT=not_a_role MULTICA_BIN="$MS9/multica" \
+  bash bin/mc metadata DEV-1 set --key recommended_mode --value split_by_ac >/dev/null 2>&1
+if grep -q '"actor": *"human"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "a metadata write by an unknown caller is recorded as human"
+else
+  bad "a metadata write invented a role for its actor"
+fi
+rm -rf "$CT9" "$MS9"
 
 # Bounce routing: a gate that stops a run and names nobody parks it. Every
 # gate must declare a BOUNCE_TARGET inside the closed enum, and finalize's

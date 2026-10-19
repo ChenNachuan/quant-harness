@@ -39,6 +39,14 @@ BLOCKED_REASONS = (
     "ac_partial_needs_split",
     "upstream_change",
     "external_service_error",
+    # The two this harness itself produces. `contract_input_missing` is what
+    # gates/contract.py emits when a pre-check finds an input gone, and
+    # rules/agent-quantities-principles.md names it. `loop_limit` is what
+    # G5's three-strike escalation uses. Without them, a run that escalated
+    # exactly as told failed the gate that grades escalations -- a second red
+    # for the same fact.
+    "contract_input_missing",
+    "loop_limit",
 )
 
 INFRA_REASONS = {"infra_unavailable", "dependency_missing", "external_service_error"}
@@ -114,6 +122,11 @@ def self_test() -> list[Case]:
         Case("non-infra-without-anchor",
              [blocked("spec_ambiguous", "the acceptance criteria do not say which "
                                         "of the two behaviours is intended")], True),
+        # The reason codes this harness itself emits. A run that escalated as
+        # told must not fail the gate that grades escalations.
+        Case("the-codes-this-harness-emits",
+             [blocked("contract_input_missing", "contract:plan:missing shared.goal"),
+              blocked("loop_limit", "three attempts at uv sync all failed")], True),
     ]
 
 

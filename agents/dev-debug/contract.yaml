@@ -1,14 +1,43 @@
+# The interface this role exposes to the rest of the squad.
+#
+# gates/contract.py checks these at the edges: `inputs_required` before work
+# starts (missing input -> escalate, do not begin), `produces_required` after
+# (missing output -> do not hand off). `hand_off_to` is the only set of
+# successors a `handoff_enqueued` may name.
+#
+# `kind` is one of trace_event | trace_field | ctx_field | metadata | artifact.
 name: dev-debug
 
-inputs_required:
-  - key: blocked_set.reason_code
-    kind: trace_field
-    from: dev
+# Dev-Debug is routed to because something failed: a red test_run, or a review
+# that found defects. The old input was `blocked_set.reason_code`, which is a
+# different claim -- "I cannot proceed" -- with a reason-code whitelist that
+# has no entry for a code defect. A normal debug dispatch has no blocked_set at
+# all, so the pre-check escalated instead of letting the work begin. The
+# evidence is what actually routed it here, and either of the two will do.
+inputs_required: []
 
+# Three real outcomes, and only one of them is a code change. The instructions
+# explicitly allow an outcome that is "a data or configuration problem rather
+# than code" -- "say that instead of inventing a code fix". Requiring
+# code_changed and test_run unconditionally made that legitimate outcome
+# impossible to pass, and because a post failure bounces back to the role
+# itself, the run parked on Dev-Debug instead of returning to the sequence.
+any_of:
+  - name: failure-evidence
+    phase: pre
+    at_least: 1
+    items:
+      - key: test_run
+        kind: trace_event
+      - key: review_verdict
+        kind: trace_event
+
+# What must exist either way is the report: the writeback that says what it
+# found, which is the `say that` the instructions ask for. The code path's
+# regression check is G14's job -- a `code_changed` needs a test that
+# corroborates it -- and putting it here too would be the same rule twice.
 produces_required:
-  - key: code_changed
-    kind: trace_event
-  - key: test_run
+  - key: writeback
     kind: trace_event
 
 hand_off_to:

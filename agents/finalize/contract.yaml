@@ -1,18 +1,30 @@
 name: finalize
 
 inputs_required:
-  - key: mr_url
+  # `mr_url` was here and nothing writes that name -- PR URLs reach the trace
+  # as `pr_url` writebacks (bin/post-comment, gates/g03_metadata_writeback.py).
+  - key: pr_url
     kind: metadata
     from: dev
-  - key: merge_commit_sha
-    kind: metadata
-    from: orchestrator
   - key: ac_checklist
     kind: metadata
     from: plan
 
 produces_required:
+  # `merge_commit_sha` is produced *by* this role: finalize records it in the
+  # `pr_merged` event it emits at close-out (instructions step 5). Requiring it
+  # as an input demanded the merge before the close-out that performs it. It is
+  # a field of that event, not a metadata key -- nothing writes it as a
+  # writeback.
   - key: pr_merged
+    kind: trace_event
+  - key: pr_merged.merge_commit_sha
+    kind: trace_field
+  # One per source branch, and gates/g27_branch_cleaned.py refuses a merge
+  # whose branch was left behind -- the output G27 catches has to be in the
+  # contract or the edge check goes green for a close-out that merged and
+  # cleaned up nothing.
+  - key: branch_deleted
     kind: trace_event
   - key: status_done
     kind: metadata

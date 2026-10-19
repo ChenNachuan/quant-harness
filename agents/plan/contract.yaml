@@ -9,7 +9,11 @@
 name: plan
 
 inputs_required:
-  - key: issue.description
+  # `issue.description` is not a field of the issue context -- `issue` is
+  # additionalProperties:false and has no such key -- so this could never be
+  # satisfied and Plan never started. `shared.goal` is the writable,
+  # schema-backed equivalent.
+  - key: shared.goal
     kind: ctx_field
     from: orchestrator
   - key: shared.acceptance

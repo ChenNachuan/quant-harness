@@ -69,23 +69,54 @@ def load_contract(agent: str) -> dict:
 
 
 def _validate_shape(doc: dict, path: str) -> None:
-    """A contract that escapes the declared vocabulary is refused, not half-read."""
+    """A contract that escapes the declared vocabulary is refused, not half-read.
+
+    Only `inputs_required`/`produces_required` used to be checked, so a typo in
+    an `any_of` item or a `cross_field_constraints.when.kind` made `satisfied`
+    return False and `check_constraints` quietly skip the rule: the contract
+    passed with its constraint switched off. Every nested `kind` is validated
+    now, so a misspelling is refused at authoring time rather than firing
+    silently on every run.
+    """
     for key in ("inputs_required", "produces_required", "hand_off_to"):
         if key not in doc:
             raise ContractError(f"{path}: missing {key!r}")
+
+    def _row(r, where):
+        if not isinstance(r, dict) or "key" not in r or "kind" not in r:
+            raise ContractError(f"{path}: every {where} entry needs key and kind")
+        if r["kind"] not in CONTRACT_KINDS:
+            raise ContractError(
+                f"{path}: {r['key']!r} has kind {r['kind']!r}, "
+                f"not one of {list(CONTRACT_KINDS)}")
+        if "equals" in r and r["kind"] == "trace_event":
+            raise ContractError(
+                f"{path}: {r['key']!r} is a trace_event and carries no value "
+                f"to compare; drop the equals")
+
     for section in ("inputs_required", "produces_required"):
         rows = doc[section]
         if not isinstance(rows, list):
             raise ContractError(f"{path}: {section} must be a list")
         for r in rows:
-            if not isinstance(r, dict) or "key" not in r or "kind" not in r:
-                raise ContractError(f"{path}: every {section} entry needs key and kind")
-            if r["kind"] not in CONTRACT_KINDS:
-                raise ContractError(
-                    f"{path}: {r['key']!r} has kind {r['kind']!r}, "
-                    f"not one of {list(CONTRACT_KINDS)}")
+            _row(r, section)
+
     if not isinstance(doc["hand_off_to"], list) or not doc["hand_off_to"]:
         raise ContractError(f"{path}: hand_off_to must be a non-empty list")
+
+    for g in doc.get("any_of") or []:
+        if not isinstance(g, dict):
+            raise ContractError(f"{path}: any_of entries must be maps")
+        for r in g.get("items") or []:
+            _row(r, f"any_of[{g.get('name')!r}]")
+
+    for r in doc.get("cross_field_constraints") or []:
+        if not isinstance(r, dict):
+            raise ContractError(f"{path}: cross_field_constraints entries must be maps")
+        for side in ("when", "then"):
+            if not isinstance(r.get(side), dict):
+                raise ContractError(f"{path}: constraint {r.get('name')!r} needs a {side}")
+            _row(r[side], f"constraint {r.get('name')!r}.{side}")
 
 
 # ── evidence lookups (Q4: trace + ctx, never prose) ──────────────────────────
@@ -149,40 +180,83 @@ def _dig(doc, dotted: str):
     return cur
 
 
+def _value_of(entry: dict, events: list[dict], meta: dict, ctx: dict | None,
+              workspace, actor=None):
+    """The value this entry reads, and the event it came from (or None).
+
+    `actor` scopes the search to events that role emitted. It is None for
+    `inputs_required`, which are upstream's facts and must not be scoped away.
+    """
+    key = str(entry.get("key") or "")
+    kind = str(entry.get("kind") or "")
+
+    if kind == "trace_event":
+        hit = [e for e in events if e.get("action") == key
+               and (actor is None or e.get("actor") == actor)]
+        return (hit[-1] if hit else None), (hit[-1] if hit else None)
+
+    if kind == "trace_field":
+        act, _, field = key.partition(".")
+        for e in reversed(events):
+            if e.get("action") != act:
+                continue
+            if actor is not None and e.get("actor") != actor:
+                continue
+            v = (e.get("data") or {}).get(field)
+            if v not in (None, ""):
+                return v, e
+        return None, None
+
+    if kind == "metadata":
+        return meta.get(key), None
+
+    if kind == "ctx_field":
+        return _dig(ctx or {}, key), None
+
+    if kind == "artifact":
+        return Path(workspace or ".") / key, None
+
+    return None, None
+
+
+def _matches(entry: dict, value, event) -> bool:
+    """Presence, plus `equals` when the entry names a value to compare.
+
+    `equals` was ignored here on `trace_field` and `metadata`, so a `when`
+    premise fired on *any* non-empty value: review's "needs-changes-has-a-count"
+    demanded must_fix_count >= 1 from a clean approval, and dev's single-turn
+    rule fired for every delivery mode. A premise that cannot be false is not a
+    premise.
+    """
+    if value in (None, "", [], {}):
+        return False
+    if entry.get("kind") == "artifact":
+        return getattr(value, "exists", lambda: False)()
+    eq = entry.get("equals")
+    if eq is None:
+        return True
+    return str(value) == str(eq)
+
+
 def satisfied(entry: dict, events: list[dict], meta: dict, ctx: dict | None,
-              workspace) -> tuple[bool, str]:
+              workspace, actor=None) -> tuple[bool, str]:
     """Is this requirement met? Returns (ok, what was found)."""
     key = str(entry.get("key") or "")
     kind = str(entry.get("kind") or "")
 
     if kind == "trace_event":
-        hit = [e for e in events if e.get("action") == key]
+        hit = [e for e in events if e.get("action") == key
+               and (actor is None or e.get("actor") == actor)]
         return bool(hit), f"{len(hit)} {key} event(s)"
 
-    if kind == "trace_field":
-        act, _, field = key.partition(".")
-        for e in events:
-            if e.get("action") == act:
-                v = (e.get("data") or {}).get(field)
-                if v not in (None, ""):
-                    return True, f"{act}.{field}={v!r}"
-        return False, f"no {key} on any {act} event"
-
-    if kind == "metadata":
-        v = meta.get(key)
-        return v not in (None, ""), f"metadata {key}={v!r}"
-
-    if kind == "ctx_field":
-        v = _dig(ctx or {}, key)
-        if v in (None, "", [], {}):
-            return False, f"ctx {key} is empty"
-        return True, f"ctx {key} present"
-
-    if kind == "artifact":
-        p = Path(workspace or ".") / key
-        return p.exists(), f"{p}"
-
-    return False, f"unknown kind {kind!r}"
+    value, event = _value_of(entry, events, meta, ctx, workspace, actor)
+    shown = value if kind != "artifact" else str(value)
+    if _matches(entry, value, event):
+        return True, f"{key}={shown!r}"
+    eq = entry.get("equals")
+    if eq is not None and value not in (None, "", [], {}) and str(value) != str(eq):
+        return False, f"{key}={shown!r}, expected {eq!r}"
+    return False, f"metadata {key}={shown!r}" if kind == "metadata" else f"no {key}"
 
 
 def _as_bool(v) -> bool:
@@ -196,18 +270,30 @@ def _as_int(v, default=None):
         return default
 
 
-def check_any_of(groups, events, meta, ctx, workspace) -> list[str]:
-    """`any_of` is OR semantics: at_least N of the listed alternatives hold."""
+def check_any_of(groups, events, meta, ctx, workspace, actor=None, phase=None) -> list[str]:
+    """`any_of` is OR semantics: at_least N of the listed alternatives hold.
+
+    Scoped to `actor` like `produces_required`: an alternative is "did *this*
+    role do it", not "did it happen somewhere in the shared trace". With the
+    scope missing and `equals` ignored, orchestrator's "routed through plan or
+    dev" was satisfied by any handoff with any target at all.
+    """
     problems = []
     for g in groups or []:
         if not isinstance(g, dict):
             continue
         name = str(g.get("name") or "?")
+        # `phase` lets a contract state an alternative on the input side too
+        # -- dev-debug needs "some failure evidence", which is either a failing
+        # test run or a review that found defects, and neither alone is always
+        # there. Defaults to post, where it has always been used.
+        if str(g.get("phase", "post")) != (phase or "post"):
+            continue
         need = _as_int(g.get("at_least"), 1) or 1
         items = [i for i in (g.get("items") or []) if isinstance(i, dict)]
         hits = []
         for it in items:
-            ok, _ = satisfied(it, events, meta, ctx, workspace)
+            ok, _ = satisfied(it, events, meta, ctx, workspace, actor)
             if ok:
                 hits.append(str(it.get("key")))
         if len(hits) < need:
@@ -219,7 +305,15 @@ def check_any_of(groups, events, meta, ctx, workspace) -> list[str]:
 
 
 def check_constraints(rows, events, meta, ctx, workspace) -> list[str]:
-    """`when`/`then`: a cross-field rule, checked only when its premise holds."""
+    """`when`/`then`: a cross-field rule, checked only when its premise holds.
+
+    When both sides name the same action they resolve to the **same event** —
+    the one that satisfied the premise. Reading the last event with that action
+    mixed sources: a review that said `needs_changes` and was superseded by an
+    approval left `then` reading the approval's `must_fix_count` (0) and
+    refusing a run that was in fact clean. The premise picks the event, and the
+    conclusion is about that event.
+    """
     problems = []
     for r in rows or []:
         if not isinstance(r, dict):
@@ -235,16 +329,14 @@ def check_constraints(rows, events, meta, ctx, workspace) -> list[str]:
 
         key = str(then.get("key") or "")
         kind = str(then.get("kind") or "")
-        if kind == "trace_field":
-            act, _, field = key.partition(".")
-            val = None
-            for e in events:
-                if e.get("action") == act:
-                    val = (e.get("data") or {}).get(field)
-        elif kind == "metadata":
-            val = meta.get(key)
+        when_act = str(when.get("key") or "").partition(".")[0]
+        then_act, _, then_field = key.partition(".")
+        src = _value_of(when, events, meta, ctx, workspace)[1]
+
+        if src is not None and kind == "trace_field" and then_act == when_act:
+            val = (src.get("data") or {}).get(then_field)
         else:
-            val = None
+            val, _ = _value_of(then, events, meta, ctx, workspace)
 
         if "equals" in then and str(val) != str(then.get("equals")):
             problems.append(f"constraint {name!r}: {key}={val!r}, expected {then.get('equals')!r}")
@@ -281,8 +373,13 @@ def check_contract(agent: str, phase: str, workspace=None) -> dict:
         rows = doc["produces_required"]
 
     missing, found = [], []
+    # `produces_required` is what THIS role leaves behind. It used to match any
+    # event with that action anywhere in the shared trace, so `--agent test
+    # --phase post` passed on dev's test_run and the role produced nothing.
+    # `inputs_required` stays unscoped: those are upstream's facts.
+    out_actor = agent if phase == "post" else None
     for r in rows:
-        ok, evidence = satisfied(r, events, meta, ctx, workspace)
+        ok, evidence = satisfied(r, events, meta, ctx, workspace, out_actor)
         if ok:
             found.append({"key": r["key"], "evidence": evidence})
         else:
@@ -290,15 +387,26 @@ def check_contract(agent: str, phase: str, workspace=None) -> dict:
                             "from": r.get("from"), "why": evidence})
 
     problems = [f"{m['key']} ({m['kind']}) — {m['why']}" for m in missing]
-    problems += check_any_of(doc.get("any_of"), events, meta, ctx, workspace)
+    # `any_of` is judged in the phase it names (post by default). Running an
+    # output-side claim at `pre` made every fresh issue's first
+    # `contract.py --phase pre` fail on a dispatch the role had not made yet.
+    problems += check_any_of(doc.get("any_of"), events, meta, ctx, workspace,
+                             agent if phase == "post" else None, phase)
     problems += check_constraints(doc.get("cross_field_constraints"),
                                   events, meta, ctx, workspace)
 
-    # A handoff must name someone this role is allowed to hand to.
+    # A handoff must name someone this role is allowed to hand to. Only the
+    # ones this role emitted: validating every handoff in the shared trace
+    # against one role's hand_off_to charged every role with everyone else's
+    # dispatches, so an orchestrator -> plan -> dev run read as "handoff to
+    # ['plan'], outside plan's hand_off_to" and nothing could satisfy its own
+    # contract.
     allowed = [str(x) for x in doc["hand_off_to"]]
     bad_hands = []
     for e in events:
         if e.get("action") != "handoff_enqueued":
+            continue
+        if e.get("actor") != agent:
             continue
         nxt = str((e.get("data") or {}).get("next_agent") or "")
         if nxt and nxt not in allowed:
