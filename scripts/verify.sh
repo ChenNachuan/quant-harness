@@ -298,6 +298,62 @@ else
   ok "assembled gates leave no __pycache__ behind"
 fi
 
+# The smoke above ran `--help` and `--self-test`, neither of which touches a
+# real judgement — which is how the assembled root stayed green while being
+# unusable. These run the checks an agent actually runs, per
+# prompts/_prefix.core.md.
+#
+# 1. `contract.py --phase pre` is what every role runs before it starts. It
+#    loads its template reader out of scripts/, which assembly never copied,
+#    so every run began with `contract: template reader failed`. The contract
+#    itself may legitimately refuse on an empty workspace — that is a named
+#    verdict — but a missing reader is not a verdict, it is a broken tool.
+OUT="$(cd "$WS" && python3 -I -B gates/contract.py --agent plan --phase pre 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq 'template reader failed|No such file or directory'; then
+  bad "assembled contract.py cannot load its template reader: $(printf '%s' "$OUT" | tr -d '\n' | head -c 160)"
+else
+  ok "assembled contract.py gets as far as a named verdict"
+fi
+
+# 2. The prompt/contract gates introspect agents/<role>/. Assembly shipped
+#    only contract.yaml, so they saw zero roles: G21 reported success while
+#    measuring 0B of prompt, and G22 reported "0 role(s), every contract
+#    present and called".
+NROLE="$(cd "$WS" && python3 -I -B -c "
+import sys; sys.path.insert(0, '.')
+from gates._lib import iter_agent_dirs
+print(len(list(iter_agent_dirs())))
+" 2>/dev/null || echo 0)"
+if [ "${NROLE:-0}" -ge 7 ]; then
+  ok "assembled root exposes the $NROLE role templates the gates introspect"
+else
+  bad "assembled root exposes $NROLE role template(s) — the prompt and contract gates see nothing"
+fi
+
+OUT="$(cd "$WS" && python3 -I -B gates/g21_prompt_budget.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq 'largest assembled 0B|0 prompt'; then
+  bad "G21 reported success while measuring nothing: $(printf '%s' "$OUT" | tr -d '\n' | head -c 120)"
+else
+  ok "G21 measures real prompts from the assembled root"
+fi
+
+OUT="$(cd "$WS" && python3 -I -B gates/g22_contract_wired.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq '0 role\(s\)'; then
+  bad "G22 reported success with zero roles in view: $(printf '%s' "$OUT" | tr -d '\n' | head -c 120)"
+else
+  ok "G22 sees the assembled roles"
+fi
+
+# 3. G11 is the inverse failure: with no prompt for any owner it reports every
+#    pair unwired, so a run is red before it starts. Seeing the templates fixes
+#    both directions.
+OUT="$(cd "$WS" && python3 -I -B gates/g11_no_orphan_gates.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'owner has no prompt'; then
+  bad "G11 cannot see an owner prompt in the assembled root"
+else
+  ok "G11 sees the assembled owner prompts"
+fi
+
 # The template token must be gone and the hooks must point at the assembled
 # copy, not at the harness repo — the repo is re-cloned on every harness sync.
 if grep -q '@HOOKS_DIR@' "$WS/claude-config/settings.json"; then
@@ -317,6 +373,30 @@ if grep -qF "QUANT_CONTEXT_DIR=" "$WS/quant-context.env"; then
 else
   bad "quant-context.env is missing QUANT_CONTEXT_DIR"
 fi
+
+# The hook path is spliced into a JSON string literal. `sed` interprets `&`,
+# `|` and `\` in its replacement and does nothing about `"`, so a workspaces
+# root with any of those produced a wrong path or invalid JSON — and Claude
+# drops a settings file it cannot parse, silently unwiring both hooks. `&` is
+# the realistic one: it expands to the whole match, so the path came out
+# mangled rather than obviously broken.
+WSJ="$(mktemp -d)/R&D workspace"
+mkdir -p "$WSJ"
+MULTICA_WORKSPACE_DIR="$WSJ" \
+MULTICA_HARNESS_REPO="file://$ROOT" \
+MULTICA_HARNESS_REF="main" \
+MULTICA_HARNESS_DIR="$ROOT" \
+  bash harness/setup.sh >/dev/null 2>&1 || true
+if python3 -I -c "
+import json, sys
+doc = json.load(open(sys.argv[1], encoding='utf-8'))
+sys.exit(0 if sys.argv[2] in json.dumps(doc, ensure_ascii=False) else 1)
+" "$WSJ/claude-config/settings.json" "$WSJ/hooks" 2>/dev/null; then
+  ok "settings.json carries a workspaces path verbatim"
+else
+  bad "settings.json mangled a workspaces path containing sed metacharacters"
+fi
+rm -rf "$(dirname "$WSJ")"
 
 # ── 8. Idempotency ──────────────────────────────────────────────────
 # Re-running must be a no-op. cksum is POSIX and present on both macOS and
