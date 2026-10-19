@@ -11,14 +11,16 @@ that matter: does the file exist inside the workspace, does it actually assert
 anything, does it import the thing it claims to test, and does the reported
 case count claim more than the files define?
 
-The count is checked one way only. The files it is measured against are the
-union the trace touched, not the set this run executed, so a run of one file
-among many is a real run — a two-sided window called that drift and cost the
-gate its credibility. Inflation is what is refused.
+The count is checked one way only, against the suite the workspace could run —
+not against the files this diff touched. A run of one file among many is a real
+run, and so is `pytest tests/unit/` when the diff touched one file; a two-sided
+window called both of those drift and cost the gate its credibility. What is
+refused is claiming more cases than exist. A `test_run` that collected zero is
+refused too: that is not a test run, and lint belongs in `code_compiled`.
 
 Refuses: a test file outside the workspace · no `assert` in a test file · no
-import of any module under test · reported cases_run larger than the test
-functions those files define.
+import of any module under test · reported cases_run larger than the suite
+defines · a `test_run` that collected no tests.
 """
 
 from __future__ import annotations
@@ -110,7 +112,14 @@ def analyse_file(path: Path, root: Path) -> list[str]:
     del rel
 
     if not path.is_file():
-        return [f"{path} does not exist"]
+        # Not a verdict. `code_changed` records what changed then; by the time
+        # this gate runs the file may have been renamed, moved or deleted —
+        # `tests/unit/test_factor_combiner.py` was reported missing at 11:34
+        # and existed at 12:14. There is nothing here to analyse, so there is
+        # nothing to refuse. The forgery this once reached for (a claimed test
+        # that was never written) is caught by the corroboration check:
+        # cases reported with no test file in the diff at all.
+        return []
 
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -151,13 +160,53 @@ def check(events: list[dict], workspace=None) -> GateResult:
         except (TypeError, ValueError):
             problems.append(f"test_run#seq={e.get('seq')} has a non-integer test_count")
 
+    def _is_test_file(name: str) -> bool:
+        return (name.startswith("test_") or "/test" in name
+                or name.endswith("_test.py") or "tests/" in name)
+
+    def _suite_funcs(base: Path) -> int:
+        """Every `def test_` the workspace could run, not just this diff's.
+
+        The inflation bound has to be what a run is *able* to execute.
+        `pytest tests/unit/` runs the whole suite while `code_changed` names
+        one file; bounding on the touched set calls that inflation and puts a
+        false positive back exactly where the two-sided window used to live.
+        """
+        skip = {".git", ".venv", "venv", "node_modules", "__pycache__",
+                ".tox", ".mypy_cache", ".pytest_cache", "dist", "build"}
+        total = 0
+        if not base.is_dir():
+            return 0
+        for p in base.rglob("*.py"):
+            try:
+                rel = p.relative_to(base).as_posix()
+            except ValueError:
+                continue
+            # Prune on the path relative to the workspace. `p.parts` carries
+            # the ancestors of `base` too, so a checkout under /.../build/...
+            # would skip every file and silently turn the inflation check off.
+            if any(part in skip for part in rel.split("/")):
+                continue
+            # Same matcher `check()` uses on the diff's names, applied to the
+            # same shape of path — two conventions is how a `pkg/test/x.py`
+            # gets counted by one and missed by the other.
+            if not _is_test_file(rel):
+                continue
+            try:
+                total += _test_funcs(ast.parse(p.read_text(encoding="utf-8")))
+            except (SyntaxError, OSError, ValueError):
+                # ValueError: UnicodeDecodeError and ast.parse on embedded
+                # NULs. One non-UTF-8 file in the tree must not raise out of
+                # a gate that is supposed to report on the rest.
+                pass
+        return total
+
     checked = 0
     total_funcs = 0
     for e in events_with(events, "code_changed"):
         for rel in (e.get("data") or {}).get("files") or []:
             name = str(rel)
-            if not (name.startswith("test_") or "/test" in name or name.endswith("_test.py")
-                    or "tests/" in name):
+            if not _is_test_file(name):
                 continue
             checked += 1
             p = root / name
@@ -168,38 +217,61 @@ def check(events: list[dict], workspace=None) -> GateResult:
                 except (SyntaxError, OSError):
                     pass
 
-    if declared and checked == 0 and total_funcs == 0:
-        # A run that reports cases but changed no test file: the counts cannot
-        # be corroborated, which is exactly what this gate is for.
-        for log_path, count in declared:
+    # Zero-collection is refused whatever the diff named. Hoisted above the
+    # branch chain so it holds even when every named test file is missing —
+    # otherwise it sits inside a branch that has no reason to run.
+    for log_path, count in declared:
+        if count <= 0:
             problems.append(
-                f"test_run reports {count} cases but no test file appears in code_changed"
-                + (f" (log {log_path})" if log_path else "")
+                f"test_run reports test_count={count} — a run that "
+                f"collected no tests is not a test run. Record lint and "
+                f"static checks as code_compiled, not test_run"
             )
+
+    if declared and total_funcs == 0:
+        # No test file that exists backs the count: the diff named none, or
+        # every file it named is gone. Either way a count with nothing behind
+        # it is a claim, not evidence — and dropping the missing-file refusal
+        # must not hand back the forgery it was reaching for.
+        for log_path, count in declared:
+            if count > 0:
+                problems.append(
+                    f"test_run reports {count} cases but no existing test "
+                    f"file corroborates them"
+                    + (f" (log {log_path})" if log_path else "")
+                )
     elif declared and total_funcs:
+        # The bound is the suite, not the diff. A run may execute a subset of
+        # what the trace touched (one file of 24 cases) and it may execute a
+        # superset (all of tests/unit/ while the diff touched one file).
+        # Neither is inflation. Inflation is claiming more cases than the
+        # workspace can run at all.
+        suite_funcs = _suite_funcs(root)
         for log_path, count in declared:
             if count <= 0:
-                problems.append(f"test_run reports test_count={count}")
-                continue
-            # Inflation only. `total_funcs` is the union of test files the
-            # trace touched, not the set this particular run executed — a run
-            # may legitimately pick one file of 24 cases out of a suite that
-            # defines 156, and calling that drift is a false positive that
-            # costs the gate its credibility. What cannot happen is reporting
-            # more cases than those files define: that is the inflated count
-            # this gate exists to stop.
-            if count > total_funcs:
+                continue  # already reported above
+            if suite_funcs and count > suite_funcs:
                 problems.append(
-                    f"test_run reports {count} cases but the test files define "
-                    f"only {total_funcs} def test_ functions"
+                    f"test_run reports {count} cases but the workspace "
+                    f"defines only {suite_funcs} def test_ functions"
                 )
 
     if problems:
+        # Same mistake repeated once per event is noise, not evidence. Keep
+        # first occurrence and say how many times it fired.
+        uniq: list[str] = []
+        for p in problems:
+            if p not in uniq:
+                uniq.append(p)
+        shown = [p if problems.count(p) == 1 else f"{p} (x{problems.count(p)})"
+                 for p in uniq]
         return GateResult(
             gate=GATE_ID, passed=False,
-            evidence="; ".join(problems),
-            hint="write tests that import the real module and assert something; "
-                 "report the count that is actually in the file",
+            evidence="; ".join(shown),
+            hint="write tests that import the real module and assert something. "
+                 "A count is honest when it is what those tests collect — and a "
+                 "lint or static check is not a test run: record it as "
+                 "code_compiled",
             detail={"problems": problems, "test_files": checked,
                     "test_funcs": total_funcs},
         )
@@ -253,13 +325,28 @@ def self_test() -> list[Case]:
         Case("no-assert", [code("test_noassert.py")], False, workspace=root),
         Case("imports-nothing-real", [code("test_noint.py")], False, workspace=root),
         Case("copy-test-pattern", [code("test_copied.py")], False, workspace=root),
-        Case("file-missing", [code("test_missing.py")], False, workspace=root),
-        Case("count-inflated", [code("test_good.py"), run(9)], False, workspace=root),
+        # A named test file that is not on disk is not a verdict on its own.
+        # `code_changed` is a record of what changed then; the file may have
+        # been renamed or deleted since (observed: test_factor_combiner.py,
+        # reported missing at 11:34 and present at 12:14).
+        Case("file-missing", [code("test_missing.py")], True, workspace=root),
+        # But a count with nothing existing behind it is a claim, not evidence.
+        # Dropping the missing-file refusal must not hand the old forgery back.
+        Case("count-uncorroborated-by-a-missing-file",
+             [code("test_missing.py"), run(5)], False, workspace=root),
+        Case("zero-collection-is-refused",
+             [code("test_missing.py"), run(0)], False, workspace=root),
+        Case("count-inflated", [code("test_good.py"), run(99)], False, workspace=root),
         # A run may execute a subset of what the trace touched: one file of one
         # case while the touched files define four is a real run, not drift.
         # What cannot happen is claiming more cases than the files define.
         Case("partial-run-is-not-drift",
              [code("test_good.py", "test_big.py"), run(1)], True, workspace=root),
+        # And it may execute a superset. `pytest tests/unit/` runs the whole
+        # suite while code_changed names one file; the bound is what the
+        # workspace can run, not what this diff touched.
+        Case("full-suite-is-not-inflation",
+             [code("test_good.py"), run(4)], True, workspace=root),
     ]
 
 

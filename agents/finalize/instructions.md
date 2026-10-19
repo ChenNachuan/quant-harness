@@ -51,9 +51,15 @@ so, then land it.
    python3 tools/trace_writer.py emit --workspace . --phase P7 \
      --actor finalize --action branch_deleted \
      --data '{"branch":"<source_branch>","url":"…"}'
+   python3 tools/trace_writer.py writeback --workspace . --phase P7 \
+     --actor finalize --field status_done --value done \
+     --target <key> --issue-id <id>
    bin/mc status <key> done
    ```
    `branch_deleted` is evidence, not bookkeeping. One per source branch.
+   `status_done` says **who closed** — without it G24 cannot tell a close from
+   no close, and refuses the merge. `bin/mc status` moves the issue record;
+   it is not the evidence.
 
 6. **Post the terminal comment** — the last one on the issue.
 

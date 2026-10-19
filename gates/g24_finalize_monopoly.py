@@ -111,12 +111,15 @@ def check(events: list[dict], workspace=None) -> GateResult:
     if merges and not dones:
         return GateResult(
             gate=GATE_ID, passed=False,
-            evidence=f"{len(merges)} merge(s) and no status=done writeback on "
-                     f"the trace — nothing records who closed",
-            hint="record the close-out with `trace_writer writeback --field "
-                 "status_done --value done`, carrying the actor that closed "
-                 "(finalize or human). A close that is not on the trace is a "
-                 "close this gate cannot vouch for",
+            evidence=f"{len(merges)} merge(s) on the trace with no close-out "
+                     f"writeback — the close is missing its evidence",
+            hint="NOT a refusal to close: the work is closed, one write is "
+                 "missing. Add it and re-run -- python3 tools/trace_writer.py "
+                 "writeback --workspace . --actor <the seat that closed: "
+                 "finalize or human> --field status_done --value done "
+                 "--target <key> --issue-id <id>. `bin/mc status <key> done` "
+                 "moves the issue record and is not the evidence, so it does "
+                 "not count. See agents/finalize/instructions.md step 5.",
             detail={"merges": len(merges), "dones": 0, "bounce_to": "finalize"},
         )
 
