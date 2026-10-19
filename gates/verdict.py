@@ -40,6 +40,10 @@ MUST_HAVE: dict[str, tuple[str, ...]] = {
     "development": ("task_started", "plan_drafted", "code_changed", "test_run",
                     "pr_created"),
     "analysis": ("task_started", "context_read", "writeback"),
+    # A run that stopped on a wall identifies its work and claims no delivery.
+    # Whether it really hit one (blocked_set or escalate_request) is G1's call
+    # -- one rule, one owner -- so the must-have here is just the identity.
+    "blocked": ("task_started",),
     "unknown": ("task_started",),
 }
 
@@ -69,12 +73,10 @@ def required_actions(task_type: str, events: list[dict]) -> tuple[str, ...]:
 VETO_GATES = ("G1", "G2", "G6", "G7", "G14")
 
 
-def infer_task_type(events: list[dict]) -> str:
-    if _lib.has(events, "code_changed") or _lib.has(events, "pr_created"):
-        return "development"
-    if _lib.has(events, "writeback") or _lib.has(events, "handoff_enqueued"):
-        return "analysis"
-    return "unknown"
+# One implementation of the inference, over in G1. Two copies of the same rule
+# drift, and a verdict derived from one shape while the gate graded another is
+# a rule with two answers.
+from gates.g01_task_type import infer_task_type  # noqa: E402
 
 
 def run_gates(events: list[dict], workspace) -> list[dict]:

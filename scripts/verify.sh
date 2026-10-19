@@ -2571,6 +2571,503 @@ else
   bad "finalize honesty checks: $HONESTY"
 fi
 
+# --- batch 4a · 证据按窗裁: seq 窗 / phase 窗 / 结论性 / 去重 ----------------
+# 证据不裁窗是假绿假红的系统源。一条陈旧的 pass 给新代码背书，一个 phase 借
+# 另一个 phase 的 action 过关，重复和失败的证据凑数——三处都是全 run 一锅数。
+WINDOW_A="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g07_verdict_external as g7
+from gates import g08_phase_sequence as g8
+from gates import g06_ac_completeness as g6
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G7 · 陈旧 pass 不得给后面背书。测试和审批都在 code_changed 之前，
+# 声称通过的 iteration_completed 在之后——那是旧代码的证据。
+stale = [
+    ev("test_run", "test", 1, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 2, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("code_changed", "dev", 3, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+]
+if g7.check(stale).passed:
+    bad.append("G7 let a pre-change test vouch for post-change code")
+
+# 同一条轨迹，证据在 code_changed 之后——这才是当前代码的证据，必须过。
+fresh = [
+    ev("code_changed", "dev", 1, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 3, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+]
+if not g7.check(fresh).passed:
+    bad.append("G7 refused a pass backed by post-change test and review")
+
+# plan_reviewed 是计划评审，不是工作通过声称——不该被要求 test_run + review 背书。
+plan_only = [
+    ev("plan_reviewed", "orchestrator", 1, phase="P2", verdict="approved",
+       findings_count=0, must_fix_count=0),
+]
+if not g7.check(plan_only).passed:
+    bad.append("G7 demanded test+review backing for a plan review")
+
+# G8 · phase 借用。P3 的 test_run 兼职 P4，P7 的 phase_completed 自证。
+borrow = [
+    ev("test_run", "test", 1, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=1, failed_count=0),
+    ev("phase_completed", "dev", 2, phase="P4"),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("handoff_enqueued", "dev", 4, phase="P6", next_agent="review",
+       reason="review it"),
+    ev("phase_completed", "finalize", 5, phase="P7"),
+]
+if g8.check(borrow).passed:
+    bad.append("G8 let P3 evidence satisfy P4 and phase_completed self-certify P7")
+
+# 每个 phase 自己出证据——这才是阶梯。
+own = [
+    ev("plan_drafted", "plan", 1, phase="P1", path="p.md", sections=3, ac_count=1),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=1, failed_count=0),
+    ev("review_verdict", "review", 4, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("handoff_enqueued", "dev", 6, phase="P6", next_agent="review",
+       reason="review it"),
+    ev("writeback", "finalize", 7, phase="P7", field="status_done",
+       value="done", target="multica", issue_id="K"),
+]
+if not g8.check(own).passed:
+    bad.append("G8 refused a ladder whose phases each carry their own evidence")
+
+# G6 · 证据要结论、去重、且在 PR 之前。两条失败 + 一条重复 + 一条 PR 之后补的
+# 凑成 ac_count=3，那是半交付被当整交付。
+plan = ev("plan_drafted", "dev", 1, phase="P1", path="p.md", sections=5, ac_count=3)
+fail1 = ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=1,
+           log_path="t.log", test_count=3, failed_count=3)
+fail2 = ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=1,
+           log_path="t.log", test_count=3, failed_count=3)
+pr = ev("pr_created", "dev", 4, phase="P6", url="https://x/pr/1",
+        target_branch="develop", source_branch="f", sha="abc")
+late = ev("test_run", "test", 5, phase="P3", cmd="pytest", exit_code=0,
+          log_path="t.log", test_count=3, failed_count=0)
+if g6.check([plan, fail1, fail2, pr, late]).passed:
+    bad.append("G6 counted failing and duplicate evidence and a post-PR backfill")
+
+# 三条真正结论、互不重复、都在 PR 之前——必须过。
+good = [
+    plan,
+    ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 3, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("pr_created", "dev", 5, phase="P6", url="https://x/pr/1",
+       target_branch="develop", source_branch="f", sha="abc"),
+]
+if not g6.check(good).passed:
+    bad.append("G6 refused three conclusive distinct pre-PR evidence points")
+
+# blocked_set ac_partial_needs_split 是明写的逃生口，不是装饰。
+blocked = [
+    plan, fail1, fail2,
+    ev("blocked_set", "dev", 4, phase="P7", reason_code="ac_partial_needs_split",
+       evidence="only 8 of 24 combos landed"),
+    ev("pr_created", "dev", 5, phase="P6", url="https://x/pr/1",
+       target_branch="develop", source_branch="f", sha="abc"),
+]
+if not g6.check(blocked).passed:
+    bad.append("G6 refused the documented ac_partial_needs_split escape")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_A" = "ok" ]; then
+  ok "windowed evidence: G7 seq / G8 phase / G6 conclusive+distinct+pre-PR"
+else
+  bad "windowed evidence (batch 4a): $WINDOW_A"
+fi
+
+# --- batch 4b · escalate 窗 / 撞墙收尾 / ctx 归属 --------------------------
+# escalate 是给「打到上限的那几次」的决定，不是整条轨迹的免检牌；撞墙收尾
+# 认得出工作；ctx 要认这一个 issue，工具进程不是待判角色。
+WINDOW_B="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g05_loop_breaker as g5
+from gates import g01_task_type as g1
+from gates import g17_ctx_coverage as g17
+from gates import verdict as vd
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G5 · 一次早期 escalate 不得永久关掉三振。它是给「已经打到上限的那几次」
+# 的决定，不是给整条轨迹的免检牌。
+early_escalate = [
+    ev("escalate_request", "orchestrator", 1, phase="P0", reason="infra_unavailable",
+       detail="runner is down"),
+    ev("iteration_completed", "dev", 2, phase="P5", verdict="fail", round=1),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="fail", round=2),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="fail", round=3),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="fail", round=4),
+    ev("iteration_completed", "dev", 6, phase="P5", verdict="fail", round=5),
+    ev("iteration_completed", "dev", 7, phase="P5", verdict="fail", round=6),
+]
+if g5.check(early_escalate).passed:
+    bad.append("G5 let an early escalate disarm three-strike for good")
+
+# 打到上限时才escalate——这是正确的决定，必须过。
+on_time = [
+    ev("iteration_completed", "dev", 1, phase="P5", verdict="fail", round=1),
+    ev("iteration_completed", "dev", 2, phase="P5", verdict="fail", round=2),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="fail", round=3),
+    ev("escalate_request", "dev", 4, phase="P7", reason="loop_limit",
+       detail="three strikes"),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="fail", round=4),
+]
+if not g5.check(on_time).passed:
+    bad.append("G5 refused an escalate raised at the limit")
+
+# attempt 字段不是整数时按 trace_writer 的口径忽略，不能炸门，也不能当数。
+mixed = [
+    ev("retry_attempt", "dev", 1, phase="P5", operation="uv sync", attempt=1),
+    ev("retry_attempt", "dev", 2, phase="P5", operation="uv sync", attempt="2"),
+    ev("retry_attempt", "dev", 3, phase="P5", operation="uv sync", attempt=True),
+]
+try:
+    r = g5.check(mixed)
+    if r.passed:
+        bad.append("G5 counted a bool attempt as a strike and passed")
+except Exception as exc:
+    bad.append(f"G5 crashed on a non-integer attempt: {exc!r}")
+
+# G1 · blocked/escalated 收尾是「认得出工作」的，不是 unknown。撞墙也是结论。
+blocked_run = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-1",
+       agent="dev", role="dev"),
+    ev("blocked_set", "dev", 2, phase="P7", reason_code="infra_unavailable",
+       evidence="no runner"),
+    ev("escalate_request", "orchestrator", 3, phase="P7", reason="loop_limit"),
+]
+if not g1.check(blocked_run).passed:
+    bad.append("G1 refused a blocked run as unidentified work")
+if g1.infer_task_type(blocked_run) == "unknown":
+    bad.append("G1 inferred unknown for a run that ended blocked")
+
+# verdict.py 是同一规则的第二份实现，两份必须同判。
+if vd.infer_task_type(blocked_run) != g1.infer_task_type(blocked_run):
+    bad.append("verdict.py and G1 disagree on the type of a blocked run")
+
+# 真的什么都没有——那才是 unknown。
+if g1.check([ev("context_read", "dev", 1, phase="P0", path="x")]).passed:
+    bad.append("G1 passed a trace with no identifying work at all")
+
+# G17 · ctx 要认这一个 issue，不是目录里第一份带 issue 键的 json。
+import json, tempfile, os
+from pathlib import Path as P
+td = tempfile.mkdtemp()
+os.makedirs(P(td) / "issue-context")
+other = {"issue": {"key": "QUANT-OTHER"}, "summary": {"per_agent": {}}, "agents": {}}
+mine = {"issue": {"key": "QUANT-901"}, "summary": {"per_agent": {}}, "agents": {}}
+(P(td) / "issue-context" / "a-other.json").write_text(json.dumps(other), encoding="utf-8")
+(P(td) / "issue-context" / "b-mine.json").write_text(json.dumps(mine), encoding="utf-8")
+
+work = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-901",
+       agent="dev", role="dev"),
+]
+doc = g17._find_ctx(td, work)
+if not doc or (doc.get("issue") or {}).get("key") != "QUANT-901":
+    bad.append("G17 picked up another issue's ctx document")
+
+# ocr 是二审进程，没有 ctx 段；判它「没写」是把工具当角色。dev 写了 judgement，
+# 所以这条红了就只能是 ocr 被点名。
+td2 = tempfile.mkdtemp()
+os.makedirs(P(td2) / "issue-context")
+wrote = {"issue": {"key": "QUANT-901"},
+         "summary": {"per_agent": {"dev": "changed a.py"}},
+         "agents": {"dev": {"notes": [{"text": "did the thing"}]}}}
+(P(td2) / "issue-context" / "mine.json").write_text(json.dumps(wrote), encoding="utf-8")
+ocr_verdict = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-901",
+       agent="dev", role="dev"),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("review_verdict", "ocr", 3, phase="P4", verdict="approved_with_caveats",
+       findings_count=4, must_fix_count=0),
+]
+r = g17.check(ocr_verdict, workspace=td2)
+if not r.passed:
+    bad.append(f"G17 demanded a ctx judgement from ocr: {r.evidence[:80]}")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_B" = "ok" ]; then
+  ok "windowed evidence: G5 escalate-at-the-limit / G1 blocked-identified / G17 issue+actor"
+else
+  bad "windowed evidence (batch 4b): $WINDOW_B"
+fi
+
+# --- batch 4c · merge 声明对照 / 送达关联 / 派工计数 / 分支按 PR ----------------
+# 声明要对照真的那一次 merge；送达要关联到这一单；一次 handoff 派一个任务；
+# 分支只要求删掉真合掉的那条。
+WINDOW_C="$(python3 -I - <<'PY'
+
+import sys, json
+sys.path.insert(0, ".")
+from gates import g02_pr_lifecycle as g2
+from gates import g20_dispatch_mention as g20
+from gates import g23_assignment_dispatched as g23
+from gates import g27_branch_cleaned as g27
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+pr = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+        target_branch="develop", source_branch="f", sha="abc")
+test = ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+          log_path="t", test_count=1, failed_count=0)
+
+# G2 · #49 phase_completed 自证不是 PR 之后的实证。
+if g2.check([pr, ev("phase_completed", "dev", 2, phase="P7")]).passed:
+    bad.append("G2 let a bare phase_completed stand as post-PR evidence")
+
+# G2 · #145 规范收尾 status_done=done / issue_status=done 是 merge 声明。
+for fld in ("status_done", "issue_status"):
+    wb = ev("writeback", "finalize", 3, phase="P7", field=fld, value="done",
+            target="multica", issue_id="K")
+    if g2.check([pr, test, wb]).passed:
+        bad.append(f"G2 did not treat {fld}=done as a merge claim")
+
+# G2 · #146 没有 pr_created 也要跑 merge 声明规则。
+wb_sha = ev("writeback", "finalize", 1, phase="P7", field="merge_commit_sha",
+            value="deadbeef", target="multica", issue_id="K")
+if g2.check([wb_sha]).passed:
+    bad.append("G2 skipped the merge-claim rule when there is no pr_created")
+
+# G2 · #147 声明要对照真的那一次 merge，不是「有过一次 merge」。
+pr_a = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+          target_branch="develop", source_branch="a", sha="aaa")
+merged_b = ev("pr_merged", "orchestrator", 2, phase="P7", url="https://x/pr/2",
+              merge_commit_sha="bbb")
+claim_a = ev("writeback", "dev", 3, phase="P7", field="merge_commit_sha",
+             value="aaa", target="multica", issue_id="K")
+if g2.check([pr_a, merged_b, claim_a, test]).passed:
+    bad.append("G2 accepted a merge sha of a PR that never merged")
+
+# 对照上了就必须过。
+merged_a = ev("pr_merged", "orchestrator", 4, phase="P7", url="https://x/pr/1",
+              merge_commit_sha="aaa")
+if not g2.check([pr_a, merged_b, test, merged_a, claim_a]).passed:
+    bad.append("G2 refused a merge sha that matches a real pr_merged")
+
+# G20 · #107 无 comment id 时，别处的 writeback 不得替这一单送达；
+#        #3 子串不算精确。
+h1 = ev("handoff_enqueued", "orchestrator", 1, phase="P6", next_agent="dev",
+        reason="do it")
+unrelated = ev("writeback", "plan", 2, phase="P7", field="comment",
+               value="totally-unrelated-note", target="multica", issue_id="K")
+if g20.check([h1, unrelated]).passed:
+    bad.append("G20 let an unrelated writeback deliver a handoff")
+mine = ev("writeback", "orchestrator", 2, phase="P7", field="comment",
+          value="c9", target="multica", issue_id="K")
+if not g20.check([h1, mine]).passed:
+    bad.append("G20 refused the dispatcher's own delivery writeback")
+
+h2 = ev("handoff_enqueued", "orchestrator", 1, phase="P6", next_agent="dev",
+        reason="do it", comment="beef")
+sub = ev("writeback", "plan", 2, phase="P7", field="comment",
+         value="dead-beef-cafe-unrelated", target="multica", issue_id="K")
+if g20.check([h2, sub]).passed:
+    bad.append("G20 let a substring match count as delivery")
+
+exact = ev("writeback", "plan", 2, phase="P7", field="comment", value="beef",
+           target="multica", issue_id="K")
+if not g20.check([h2, exact]).passed:
+    bad.append("G20 refused an exact comment-id delivery")
+
+# G23 · #111 一次 handoff 不得替两个任务派工；分配之前的 handoff 不算。
+alloc = ev("writeback", "plan", 5, phase="P1", field="assignment",
+           value=json.dumps({"items": [
+               {"task": "T1", "agent": "dev", "brief_ref": "b1"},
+               {"task": "T2", "agent": "dev", "brief_ref": "b2"},
+           ]}), target="multica", issue_id="K")
+one_hand = ev("handoff_enqueued", "orchestrator", 6, phase="P6",
+              next_agent="dev", reason="go")
+if g23.check([alloc, one_hand]).passed:
+    bad.append("G23 let one handoff dispatch two tasks")
+
+early_hand = ev("handoff_enqueued", "orchestrator", 1, phase="P6",
+                next_agent="dev", reason="go")
+if g23.check([early_hand, alloc]).passed:
+    bad.append("G23 counted a handoff from before the allocation")
+
+two_hands = [
+    ev("handoff_enqueued", "orchestrator", 6, phase="P6", next_agent="dev",
+       reason="go"),
+    ev("handoff_enqueued", "orchestrator", 7, phase="P6", next_agent="dev",
+       reason="and go"),
+]
+if not g23.check([alloc] + two_hands).passed:
+    bad.append("G23 refused two handoffs for two tasks")
+
+# G23 · #112 坏掉的 assignment 是发现，不是静默跳过。
+broken = ev("writeback", "plan", 1, phase="P1", field="assignment",
+            value="{not json", target="multica", issue_id="K")
+r = g23.check([broken])
+if r.passed:
+    bad.append("G23 silently skipped a malformed assignment and passed")
+
+# G27 · #113 只要求删掉「真合掉的那条」的分支。
+pr1 = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+         target_branch="develop", source_branch="feat/one", sha="a")
+pr2 = ev("pr_created", "dev", 2, phase="P6", url="https://x/pr/2",
+         target_branch="develop", source_branch="feat/two", sha="b")
+merged1 = ev("pr_merged", "finalize", 3, phase="P7", url="https://x/pr/1",
+             merge_commit_sha="m1")
+del1 = ev("branch_deleted", "finalize", 4, phase="P7", branch="feat/one",
+          url="https://x/pr/1")
+r = g27.check([pr1, pr2, merged1, del1])
+if not r.passed:
+    bad.append("G27 requires every created branch deleted once any PR merges: "
+               + r.evidence[:70])
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_C" = "ok" ]; then
+  ok "windowed evidence: G2 merge-identity / G20 correlate / G23 count / G27 by-PR"
+else
+  bad "windowed evidence (batch 4c): $WINDOW_C"
+fi
+
+# --- batch 4d · 章在证据之后 / 被取代的不计 / 取最新 ----------------------
+# phase_completed 不能先盖章后干活；data.phase 胡写不得跳过检查；被重规划
+# 取代的 plan、被改口的评审、被补上的 todo，都按最新的那一次算。
+WINDOW_D="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g04_checklist_completeness as g4
+from gates import g16_plan_feasibility as g16
+from gates import finalize as fin
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G4 · #88 phase_completed 先、证据后 —— 橡皮章，等活干完了再补章。
+r = g4.check([
+    ev("phase_completed", "dev", 1, phase="P2"),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+])
+if r.passed:
+    bad.append("G4 accepted evidence written after phase_completed")
+
+# 证据在先，章在后 —— 这才对。
+r = g4.check([
+    ev("code_changed", "dev", 1, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("phase_completed", "dev", 2, phase="P2"),
+])
+if not r.passed:
+    bad.append("G4 refused evidence that preceded phase_completed")
+
+# G4 · #148 data.phase 是胡写的，整条检查被跳过。event 自己的 phase 才是准的。
+bogus = {"action": "phase_completed", "actor": "dev", "phase": "P2", "seq": 1,
+         "data": {"phase": "xx", "duration_sec": 1}}
+if g4.check([bogus]).passed:
+    bad.append("G4 skipped the whole check on a bogus data.phase")
+
+# G16 · #154 被取代的 plan 不该再被计。补救是重规划，而重规划留着旧事件。
+r = g16.check([
+    ev("plan_finalized", "plan", 1, phase="P1", delivery_mode="bogus",
+       recommended_mode="x", total_estimate_min=10, iteration_count=1),
+    ev("plan_finalized", "plan", 2, phase="P1",
+       delivery_mode="complete_single_turn",
+       recommended_mode="complete_single_turn", total_estimate_min=30,
+       iteration_count=1),
+])
+if not r.passed:
+    bad.append("G16 graded a superseded plan_finalized: " + r.evidence[:70])
+
+# finalize · #34 verification_level 也要按「每个来源取最新」。改过口的评审
+# 不得让后来的 full 成立。
+overturned = ev("review_verdict", "review", 1, phase="P4", verdict="approved",
+                findings_count=0, must_fix_count=0)
+later_no = ev("review_verdict", "review", 2, phase="P4", verdict="needs_changes",
+              findings_count=2, must_fix_count=2)
+test = ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=0,
+          log_path="l", test_count=1, failed_count=0)
+level, note = fin.verification_level([overturned, later_no, test])
+if level == "full":
+    bad.append(f"verification_level called an overturned review full ({note})")
+
+# 改口之后又批回来 —— 取最新，必须是 full。
+reapproved = ev("review_verdict", "review", 4, phase="P4", verdict="approved",
+                findings_count=0, must_fix_count=0)
+level2, _ = fin.verification_level([overturned, later_no, test, reapproved])
+if level2 != "full":
+    bad.append(f"verification_level refused a re-approved review: {level2}")
+
+# finalize · #125 H6 取的是历史并集，todo 一开就永远关不上。
+open_then_closed = [
+    ev("writeback", "plan", 1, phase="P1", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+       target="K", issue_id="K"),
+    ev("writeback", "dev", 2, phase="P7", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":"docs/vol.md"}]',
+       target="K", issue_id="K"),
+]
+r = fin.check_kb_writeback_complete(open_then_closed, use_gh=False)
+if not r.get("passed"):
+    bad.append("H6 never closed a todo the later writeback filled in: "
+               + str(r.get("evidence"))[:70])
+
+# 真开着的还得红。
+still_open = [
+    ev("writeback", "plan", 1, phase="P1", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+       target="K", issue_id="K"),
+]
+r = fin.check_kb_writeback_complete(still_open, use_gh=False)
+if r.get("passed"):
+    bad.append("H6 passed a todo nobody filled in")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_D" = "ok" ]; then
+  ok "windowed evidence: G4 ordering+data.phase / G16 latest plan / finalize latest verdict+todo"
+else
+  bad "windowed evidence (batch 4d): $WINDOW_D"
+fi
+
 # End to end: a close-out that claims no code delivery while a merge landed is
 # a wash-trade, and it bounces to the orchestrator — not to whoever happens to
 # be next in the list.

@@ -6,7 +6,14 @@ nothing could check. This gate holds a table of the strong evidence each phase
 requires; if a phase appears in the trace without it, the run may not advance
 into a later phase.
 
-Refuses: a later phase appears while an earlier phase is missing its required
+Evidence is cut to the phase it belongs to. Judging the ladder against every
+action emitted anywhere in the run let one phase borrow another's work: a
+`test_run` from P3 satisfied P4, and P7's own `phase_completed` satisfied the
+requirement that P7 carry evidence -- which is a phase being completed by
+completing it. Each rung now counts only the events whose `phase` field is that
+rung, and `phase_completed` is not evidence of anything.
+
+Refuses: a phase inside the run's ladder carries none of its own required
 events.
 """
 
@@ -38,7 +45,7 @@ PHASE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "P4": ("review_verdict", "test_run"),
     "P5": ("iteration_completed",),
     "P6": ("pr_created", "handoff_enqueued"),
-    "P7": ("writeback", "hard_gates_run", "escalate_request", "phase_completed"),
+    "P7": ("writeback", "hard_gates_run", "escalate_request"),
 }
 
 EXEMPT = {"M-1", "K1"}
@@ -57,17 +64,24 @@ def check(events: list[dict], workspace=None) -> GateResult:
     low = min(PHASE_ORDER.index(p) for p in present)
     frontier = max(PHASE_ORDER.index(p) for p in present)
 
-    actions_seen = {e.get("action") for e in events}
+    # Each rung is judged on its own events. Borrowing P3's test_run to cover
+    # P4 is how a skipped phase looked evidenced.
+    actions_in: dict[str, set[str]] = {}
+    for e in events:
+        ph = e.get("phase")
+        if ph in PHASE_ORDER:
+            actions_in.setdefault(ph, set()).add(e.get("action"))
+
     problems: list[str] = []
 
     for idx in range(low, frontier + 1):
         phase = PHASE_ORDER[idx]
         required = PHASE_REQUIREMENTS[phase]
-        if not any(a in actions_seen for a in required):
+        if not any(a in actions_in.get(phase, set()) for a in required):
             problems.append(
                 f"phase {phase} is inside the run's ladder "
-                f"({PHASE_ORDER[low]}..{PHASE_ORDER[frontier]}) but none of "
-                f"{list(required)} appear anywhere — that is a skipped phase"
+                f"({PHASE_ORDER[low]}..{PHASE_ORDER[frontier]}) but carries none "
+                f"of {list(required)} of its own — that is a skipped phase"
             )
 
     if problems:

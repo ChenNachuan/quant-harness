@@ -15,6 +15,14 @@ writes it for you, and `agents.<name>.notes` stays empty because nobody
 wrote it. A log entry proves the run happened; a judgement entry proves
 something was understood.
 
+Two windows cut who and what is judged. Only the roles this gate owns are
+asked for a write-up: `ocr` is a review process with no ctx section, and
+`finalize` closes the run against the issue record rather than the shared
+memory — demanding a journal from either is asking a hammer to keep notes.
+And the document is *this* issue's, matched by the `issue_key` the run itself
+declared, not whichever json happened to sort first in a directory shared
+across issues.
+
 Refuses: a run that emitted work events and left no judgement — no summary
 slot for its actor, and no note in that actor's ctx section.
 """
@@ -31,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
+    events_with,
     run_cli,
 )
 
@@ -47,13 +56,42 @@ WORK_ACTIONS = (
     "review_verdict", "pr_created", "pr_merged", "escalate_request", "blocked_set",
 )
 
-# Actor names that may legitimately leave no judgement: a human operator is not
-# running through the agent workflow.
-SKIP_ACTORS = {"human"}
+# Who is judged: the seats this gate owns, and nobody else. `ocr` is a review
+# process and `human` is a person -- neither owns a ctx section. `finalize`
+# closes out against the issue record and is not in GATE_OWNERS; it is not
+# asked here either. A positive cut, so an unknown actor string cannot walk in.
+JUDGED_ACTORS = frozenset(GATE_OWNERS)
 
 
-def _find_ctx(workspace, events: list[dict]) -> dict | None:
-    """Locate the issue context document, if one is reachable."""
+def _issue_key_of(events: list[dict]) -> str | None:
+    """Which issue this run is for, as the trace itself says."""
+    for e in events_with(events, "task_started"):
+        d = e.get("data") or {}
+        key = d.get("issue_key") or d.get("issue_id")
+        if key:
+            return str(key)
+    return None
+
+
+def _matches(doc: dict, issue_key: str) -> bool:
+    issue = doc.get("issue") or {}
+    if not isinstance(issue, dict):
+        return False
+    return str(issue.get("key") or "") == issue_key or str(issue.get("id") or "") == issue_key
+
+
+def _find_ctx(workspace, events: list[dict], issue_key: str | None = None) -> dict | None:
+    """Locate *this* issue's context document, if one is reachable.
+
+    The directory is shared across issues, so taking the first `*.json` with an
+    `issue` key in it read whichever issue happened to sort first -- a run could
+    be graded on another issue's write-up and pass. The key comes from the
+    trace's own `task_started`; a run that never said which issue it is falls
+    back to the old "first doc" behaviour rather than being refused outright.
+    """
+    if issue_key is None:
+        issue_key = _issue_key_of(events)
+
     candidates: list[Path] = []
     env = os.environ.get("QUANT_CONTEXT_DIR")
     if env:
@@ -73,7 +111,9 @@ def _find_ctx(workspace, events: list[dict]) -> dict | None:
                 doc = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
-            if isinstance(doc, dict) and "issue" in doc:
+            if not (isinstance(doc, dict) and "issue" in doc):
+                continue
+            if issue_key is None or _matches(doc, issue_key):
                 return doc
     return None
 
@@ -101,9 +141,13 @@ def check(events: list[dict], workspace=None) -> GateResult:
             evidence="no work events in this run — nothing to write up",
         )
 
-    actors = sorted({str(e.get("actor") or "") for e in workers} - SKIP_ACTORS - {""})
+    actors = sorted({str(e.get("actor") or "") for e in workers} & JUDGED_ACTORS - {""})
     if not actors:
-        return GateResult(gate=GATE_ID, passed=True, evidence="only human actors")
+        return GateResult(
+            gate=GATE_ID, passed=True,
+            evidence="no seat this gate owns worked in this run",
+            detail={"actors": []},
+        )
 
     doc = _find_ctx(workspace, events)
     if doc is None:
@@ -148,7 +192,7 @@ def self_test() -> list[Case]:
 
     def _check_with(doc, events):
         workers = [x for x in events if x.get("action") in WORK_ACTIONS]
-        actors = sorted({str(x.get("actor") or "") for x in workers} - SKIP_ACTORS - {""})
+        actors = sorted({str(x.get("actor") or "") for x in workers} & JUDGED_ACTORS - {""})
         if not workers:
             return GateResult(gate=GATE_ID, passed=True, evidence="no work")
         missing = [a for a in actors if not has_judgement(doc, a)]

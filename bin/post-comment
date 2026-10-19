@@ -363,29 +363,36 @@ fi
 # path means a comment cannot land without leaving the evidence G3/H3 read —
 # one action, not two steps someone can forget in between.
 #
-# When the body delivers a PR URL, that URL is what reached the issue record, so
-# it is what the event carries. Otherwise the comment itself is the writeback.
+# Both halves of the evidence, not either/or. The comment id is the exact link
+# G20 matches a handoff against; the PR url is what reached the issue record
+# when the body delivers one. Writing only one of them left the other check
+# reading a handoff as undelivered — evidence has to be complete rather than
+# the match being loosened to fit a half.
 # Non-fatal: a writeback that fails must never undo a comment that posted.
 TW="$HERE/../tools/trace_writer.py"
 if [ -f "$TW" ]; then
-  WB_FIELD="comment"
-  WB_VALUE="${COMMENT_ID:-}"
+  ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+  case "$ACTOR" in
+    orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
+    *) ACTOR="human" ;;
+  esac
   PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
-  if [ -n "$PR_URL" ]; then
-    WB_FIELD="pr_url"
-    WB_VALUE="$PR_URL"
-  fi
+  WB_VALUE="${COMMENT_ID:-}"
   if [ -n "$WB_VALUE" ]; then
-    ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
-    case "$ACTOR" in
-      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
-      *) ACTOR="human" ;;
-    esac
     python3 -I "$TW" writeback \
       --workspace . --actor "$ACTOR" \
-      --field "$WB_FIELD" --value "$WB_VALUE" \
+      --field "comment" --value "$WB_VALUE" \
       --issue-id "${ISSUE_KEY:-$ISSUE}" \
       >/dev/null 2>&1 || true
+  fi
+  if [ -n "$PR_URL" ]; then
+    python3 -I "$TW" writeback \
+      --workspace . --actor "$ACTOR" \
+      --field "pr_url" --value "$PR_URL" \
+      --issue-id "${ISSUE_KEY:-$ISSUE}" \
+      >/dev/null 2>&1 || true
+  fi
+  if [ -n "$WB_VALUE" ] || [ -n "$PR_URL" ]; then
 
     # A --force override of the length or structure gate is a decision, and
     # decisions leave a record. Silent overrides are how a gate becomes

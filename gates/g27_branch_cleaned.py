@@ -64,12 +64,24 @@ def check(events: list[dict], workspace=None) -> GateResult:
     del workspace  # decides from the trace alone
     problems: list[str] = []
 
-    created = {id(e): _branch_of(e) for e in events if e.get("action") == "pr_created"}
-    branches_made = {b for b in created.values() if b}
+    created = {_branch_of(e): str((e.get("data") or {}).get("url") or "")
+               for e in events if e.get("action") == "pr_created"}
+    branches_made = {b for b in created if b}
     merged_prs = [e for e in events if e.get("action") == "pr_merged"]
     deleted = {_deleted_branch(e) for e in events
                if e.get("action") == "branch_deleted"}
     deleted.discard("")
+
+    # Only the branches whose PR actually merged are delivered and owed a
+    # deletion. `pr_merged` carries no `source_branch`, so the link is the PR
+    # url: `pr_created.url` <-> `pr_merged.url`. Demanding every branch ever
+    # created be deleted the moment any PR merged refused legitimate work — a
+    # second, still-open PR's branch read as "merged and never deleted".
+    merged_urls = {str((e.get("data") or {}).get("url") or "")
+                   for e in merged_prs}
+    merged_urls.discard("")
+    delivered = {branch for branch, url in created.items()
+                 if branch and url in merged_urls}
 
     for e in events:
         if e.get("action") != "branch_deleted":
@@ -81,13 +93,12 @@ def check(events: list[dict], workspace=None) -> GateResult:
                 f"{sorted(DELETERS)} may delete a delivered branch"
             )
 
-    if merged_prs and branches_made:
-        for branch in sorted(branches_made):
-            if branch not in deleted:
-                problems.append(
-                    f"branch {branch!r} was merged and never deleted — the "
-                    f"repo keeps the husk of delivered work"
-                )
+    for branch in sorted(delivered):
+        if branch not in deleted:
+            problems.append(
+                f"branch {branch!r} was merged and never deleted — the "
+                f"repo keeps the husk of delivered work"
+            )
 
     if problems:
         return GateResult(
