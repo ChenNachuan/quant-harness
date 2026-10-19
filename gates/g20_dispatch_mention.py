@@ -53,12 +53,38 @@ def _handoffs(events: list[dict]) -> list[dict]:
     return [e for e in events if e.get("action") == "handoff_enqueued"]
 
 
-def _writeback_blob(events: list[dict]) -> str:
-    return " ".join(
-        f"{(e.get('data') or {}).get('field', '')}="
-        f"{(e.get('data') or {}).get('value', '')}"
-        for e in events if e.get("action") == "writeback"
-    )
+#: The only writebacks that mean a dispatch reached the issue. `bin/post-comment`
+#: writes these two; a trace also carries `status_done`, `assignment`,
+#: `comment_gate_override` and more, and letting any of them close a handoff is
+#: how a dispatch that never left reads as sent — and how a real fan-out gets
+#: masked by an unrelated write landing between two handoffs.
+DELIVERY_FIELDS = {"comment", "pr_url"}
+
+
+def _delivered_at(handoff: dict, writes: list[dict]) -> int | None:
+    """Seq of the writeback that carried this handoff to the issue, or None.
+
+    A handoff's proof of delivery is a delivery writeback that came after it.
+    Real ones carry `comment=<uuid>` and `pr_url=<url>` — neither contains the
+    target's name — so name-matching is not a delivery test. When the handoff
+    itself carries a `comment` id, that id is an exact link and wins; otherwise
+    the first later delivery write is the best evidence the record has.
+    """
+    seq = handoff.get("seq") or 0
+    want = str((handoff.get("data") or {}).get("comment") or "")
+    for w in writes:
+        if (w.get("seq") or 0) <= seq:
+            continue
+        wd = w.get("data") or {}
+        if str(wd.get("field") or "") not in DELIVERY_FIELDS:
+            continue
+        val = str(wd.get("value") or "")
+        if want:
+            if want == val or want in val:
+                return w.get("seq")
+            continue
+        return w.get("seq")
+    return None
 
 
 def check(events: list[dict], workspace=None) -> GateResult:
@@ -71,7 +97,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
         )
 
     problems: list[str] = []
-    blob = _writeback_blob(events)
+    writes = [e for e in events if e.get("action") == "writeback"]
 
     for e in hands:
         d = e.get("data") or {}
@@ -106,24 +132,36 @@ def check(events: list[dict], workspace=None) -> GateResult:
             )
 
         # A handoff that never reached the issue is a dispatch drafted and
-        # dropped. This is the record-level form of the bare-@Name failure:
-        # the intent existed, the comment did not. Only real strings count —
-        # `"" in blob` is true for every blob.
-        markers = [m for m in (target, str(d.get("comment") or "")) if m]
-        if not any(m in blob for m in markers):
+        # dropped. Delivery is a writeback AFTER it — `post-comment` records
+        # `comment=<uuid>` and `pr_url=<url>`, and neither names the target, so
+        # matching on the agent name is how a delivered handoff reads as
+        # undelivered. When the handoff carries its own comment id, that id is
+        # the precise link and is used instead.
+        delivered_at = _delivered_at(e, writes)
+        if delivered_at is None:
             problems.append(
                 f"seq {seq}: handoff to {target!r} with no writeback behind "
                 f"it — drafted but never delivered"
             )
 
-    # One dispatch, one target. Multica's pending-task dedup is thread-scoped,
-    # so several targets in one handoff is several parallel runs on one issue.
-    if len(hands) > 1:
-        targets = {str((e.get("data") or {}).get("next_agent") or "") for e in hands}
-        if len(targets) > 1:
+    # One dispatch, one target — but a *dispatch*, not a whole run. Dev ->
+    # Test -> Review moves the work along and names a different seat each
+    # time; summing the run calls that a fan-out and fails every workflow that
+    # spans more than one role. What is a fan-out is dispatching the next
+    # handoff while the previous one is still open: two runs live on one issue
+    # at once. (Multica's pending-task dedup is thread-scoped, so that is the
+    # real cost.) A handoff delivered before the next is dispatched is a
+    # delegation chain.
+    delivered_at = {id(e): _delivered_at(e, writes) for e in hands}
+    for prev, nxt in zip(hands, hands[1:]):
+        if delivered_at[id(prev)] is None:
+            continue  # already reported as undelivered
+        if (nxt.get("seq") or 0) < delivered_at[id(prev)]:
             problems.append(
-                f"{len(hands)} handoffs naming {len(targets)} different targets "
-                f"in one run — a fan-out, not a delegation"
+                f"seq {prev.get('seq')} -> {nxt.get('seq')}: handoff to "
+                f"{(prev.get('data') or {}).get('next_agent')!r} is still open "
+                f"when {(nxt.get('data') or {}).get('next_agent')!r} is "
+                f"dispatched — a fan-out, not a delegation"
             )
 
     if problems:
@@ -185,8 +223,40 @@ def self_test() -> list[Case]:
                  next_agent="dev", reason="x", comment="c1"),
               ev("handoff_enqueued", "orchestrator", 2,
                  next_agent="test", reason="y", comment="c2"),
-              ev("writeback", "orchestrator", 3, field="handoff",
-                 value="dev test", target="K", issue_id="K")], False),
+              # Both handoffs delivered by the same later write, so neither is
+              # skipped as undelivered and the pairwise loop reaches the
+              # concurrency test: h2 is dispatched at 2, before h1's delivery
+              # at 3.
+              ev("writeback", "orchestrator", 3, field="comment",
+                 value="c1 c2", target="K", issue_id="K")], False),
+        # An unrelated write is not delivery. Traces carry status_done,
+        # assignment, comment_gate_override and more; letting any of them
+        # close a handoff is how a dispatch that never left reads as sent.
+        make("an-unrelated-writeback-is-not-delivery",
+             [ev("handoff_enqueued", "orchestrator", 1,
+                 next_agent="dev", reason="x"),
+              ev("writeback", "orchestrator", 2, field="status_done",
+                 value="done", target="K", issue_id="K")], False),
+        # The real shape. `post-comment` writes `comment=<uuid>` and
+        # `pr_url=<url>`; neither contains an agent name. Matching the target
+        # against that blob is how a delivered handoff reads as undelivered.
+        make("delivered-by-comment-id",
+             [ev("handoff_enqueued", "orchestrator", 1,
+                 next_agent="test", reason="x"),
+              ev("writeback", "orchestrator", 2, field="comment",
+                 value="01a1-dead-beef", target="K", issue_id="K")], True),
+        # Dev -> Test -> Review is a workflow, not a fan-out. Each handoff is
+        # delivered before the next is dispatched; the targets differ because
+        # the work moves, not because it forked.
+        make("sequential-workflow-is-not-a-fan-out",
+             [ev("handoff_enqueued", "orchestrator", 1,
+                 next_agent="test", reason="x"),
+              ev("writeback", "orchestrator", 2, field="comment",
+                 value="c-1", target="K", issue_id="K"),
+              ev("handoff_enqueued", "orchestrator", 3,
+                 next_agent="review", reason="y"),
+              ev("writeback", "orchestrator", 4, field="comment",
+                 value="c-2", target="K", issue_id="K")], True),
     ]
 
 

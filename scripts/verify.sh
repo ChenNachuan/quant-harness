@@ -1510,6 +1510,49 @@ else
   ok "trace_writer refuses an action missing required fields"
 fi
 
+# A test_run that collected nothing is not a test run. Letting it through is
+# how a lint run lands in the trace as a test_run and G14 refuses it forever.
+# Own workspace: the acceptance case below would otherwise take a seq and
+# shift the numbering the sequence assertion later depends on.
+TT2="$(mktemp -d)"
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted a test_run that collected no tests"
+else
+  ok "trace_writer refuses a test_run with test_count=0"
+fi
+
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":3,"failed_count":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts a real test_run"
+else
+  bad "trace_writer refused a legitimate test_run"
+fi
+
+# The emit rule must not become an integrity rule. Traces are append-only, so
+# a lint run recorded as test_run is history: `check` re-validating it would
+# report FAIL schema on events that were legal when written, and move the
+# "refused forever" problem from G14 onto the integrity checker.
+printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task" 2>/dev/null || true
+mkdir -p "$TT2/task"
+printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task/execution_trace.jsonl"
+if tw check --workspace "$TT2" >/dev/null 2>&1; then
+  ok "trace_writer check accepts historical evidence that was legal when written"
+else
+  bad "trace_writer check refuses an existing trace the emit rule now rejects"
+fi
+
+# And the message says "an integer >= 1" — so say no to a bool or a float
+# rather than coercing `true` to 1 and calling it a collected test.
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":true,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer coerced test_count=true into a collected test"
+else
+  ok "trace_writer refuses a non-integer test_count"
+fi
+# Not a trap: line 430 already owns EXIT and replacing it would leak $WS/$T.
+rm -rf "$TT2"
+
 if tw emit --workspace "$TT" --phase P9 --actor dev --action context_read --data '{"issue_key":"K"}' >/dev/null 2>&1; then
   bad "trace_writer accepted a phase outside the closed set"
 else
@@ -1623,7 +1666,7 @@ def ev(a, actor, seq, **d):
     return {"action": a, "actor": actor, "phase": "P0", "seq": seq, "data": d}
 delivered = [ev("handoff_enqueued", "orchestrator", 1,
                 next_agent="dev", reason="ready", comment="c1"),
-             ev("writeback", "orchestrator", 2, field="handoff", value="dev",
+             ev("writeback", "orchestrator", 2, field="comment", value="c1",
                 target="K", issue_id="K")]
 if not g20.check(delivered).passed:
     bad.append("refused a delivered dispatch")
@@ -1699,6 +1742,48 @@ if [ "$MO" = "ok" ]; then
   ok "G24: only the closer merges and writes done"
 else
   bad "monopoly gate: $MO"
+fi
+
+# The close-out contract and the gate have to tell the same story. If the
+# contract never records who closed, G24's existence check blocks every
+# close-out that follows it; and if the gate's message does not say "add the
+# missing write", agents read the failure as "closing is not my job" and stop.
+CC=$(python3 -I -c '
+import pathlib, sys
+sys.path.insert(0, ".")
+from gates import g24_finalize_monopoly as g24
+def ev(a, actor, seq, **d):
+    return {"action": a, "actor": actor, "phase": "P7", "seq": seq, "data": d}
+bad = []
+body = pathlib.Path("agents/finalize/instructions.md").read_text(encoding="utf-8")
+if "status_done" not in body:
+    bad.append("the close-out contract never records who closed")
+if "pr_merged" not in body or "branch_deleted" not in body:
+    bad.append("the close-out contract lost a merge/branch write")
+res = g24.check([ev("pr_merged", "finalize", 2,
+                    url="u", merge_commit_sha="s")])
+if res.passed:
+    bad.append("a merge with no close-out writeback passed")
+hint = str(getattr(res, "hint", "") or "")
+if "NOT a refusal" not in hint:
+    bad.append("the gate does not say this is a missing write, not a ban")
+# The recovery command has to be runnable: trace_writer writeback declares
+# --workspace and --issue-id required, and a hint an agent copies into an
+# argparse error is a dead end, not a recovery.
+for flag in ("--workspace", "--issue-id", "--target"):
+    if flag not in hint:
+        bad.append(f"the recovery command omits {flag}; trace_writer refuses it")
+# And it must not name the seat. A human closing by hand is allowed by
+# CLOSER_ACTORS; telling them to record `finalize` would mis-attribute it and
+# destroy the auditability the gate exists for.
+if "seat that closed" not in hint and "--actor finalize" in hint:
+    bad.append("the hint hardcodes the closing seat and would mis-attribute a human close")
+print("ok" if not bad else "; ".join(bad))
+')
+if [ "$CC" = "ok" ]; then
+  ok "close-out contract and G24 tell the same story"
+else
+  bad "close-out contract: $CC"
 fi
 
 if [ "$AG" = "ok" ]; then

@@ -162,7 +162,8 @@ def filter_events(events: list[dict], action: str | None = None, phase: str | No
 # ── validate ─────────────────────────────────────────────────────────────────
 
 
-def _validate_event(phase: str, actor: str, action: str, data: dict) -> None:
+def _validate_event(phase: str, actor: str, action: str, data: dict,
+                    strict: bool = True) -> None:
     if phase not in ALLOWED_PHASES:
         raise TraceError(
             f"phase {phase!r} is not in the closed set {list(ALLOWED_PHASES)}"
@@ -186,6 +187,30 @@ def _validate_event(phase: str, actor: str, action: str, data: dict) -> None:
             f"action {action!r} is missing required evidence fields {missing}\n"
             f"  required: {ACTION_SCHEMA[action]}"
         )
+    # A test_run that collected nothing is not a test run. Letting it through
+    # is how `uv run ruff check` ends up in the trace as a test_run and G14
+    # spends the rest of the issue's life refusing a fact nobody claimed.
+    # Refuse at the door and name where lint belongs.
+    #
+    # `strict` is the emit path only. `check_trace` re-validates every line of
+    # an existing trace, and a trace is append-only: an event that was legal
+    # when written must not make the integrity checker fail forever. The
+    # schema-shape checks above still apply to both paths.
+    if strict and action == "test_run":
+        raw = data.get("test_count")
+        # Not `int(...)`: that turns True into 1 and 3.9 into 3, and the
+        # message says "an integer". A bool or a float is malformed evidence.
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            raise TraceError(
+                f"test_run.test_count must be an integer >= 1, got {raw!r}"
+            )
+        if raw < 1:
+            raise TraceError(
+                f"test_run.test_count={raw}: a run that collected no tests "
+                f"is not a test run.\n"
+                f"  Lint and static checks are `code_compiled` "
+                f"(tool, status, exit_code) — not test_run."
+            )
     if len(json.dumps(data, ensure_ascii=False)) > MAX_DATA_BYTES:
         raise TraceError(f"data exceeds {MAX_DATA_BYTES} bytes; write evidence to a file and pass the path")
 
@@ -295,8 +320,11 @@ def check_trace(path: Path) -> list[dict]:
             seen[seq] = lineno
 
         try:
+            # Not strict: a trace is append-only, so this re-validates what was
+            # legal when it was written. Turning today's emit rule into an
+            # integrity rule would make `check` fail forever on history.
             _validate_event(ev.get("phase"), ev.get("actor"), ev.get("action"),
-                            ev.get("data") or {})
+                            ev.get("data") or {}, strict=False)
         except TraceError as exc:
             problems.append({"kind": "schema", "line": lineno, "detail": str(exc)})
 

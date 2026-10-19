@@ -233,11 +233,14 @@ more cases than the touched test files define.
 
 **怎么实现.** AST parse of the test files the trace touched (`code_changed`):
 real path inside the workspace, at least one `assert`, an import of the target
-module, and `cases_run` **not larger than** the count of `def test_`
-definitions across those files. The bound is one-sided on purpose — those
-files are the union the run touched, not the set this particular run executed,
-so one file of 24 cases out of a suite of 156 is a real run and must not be
-called drift. Inflation is the only thing refused. A test file that merely
+module, and `cases_run` **not larger than** the count of `def test_` the
+**workspace** defines. The bound is the suite, not the diff: a run may execute
+a subset (`pytest tests/unit/test_a.py` out of a touched pair) and it may
+execute a superset (`pytest tests/unit/` while the diff touched one file).
+Neither is inflation. What is refused is claiming more cases than exist.
+A `test_run` with `test_count=0` is refused too — that collected nothing, and
+lint or static checks do not belong in `test_run`; record them as
+`code_compiled` with `tool` naming the checker. A test file that merely
 re-states the self-check the agent already ran is flagged.
 
 **对应文件.** `gates/g14_test_authenticity.py`.
