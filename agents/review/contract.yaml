@@ -1,6 +1,13 @@
 name: review
 
 inputs_required:
+  # Review is defined as reviewing "the diff against the acceptance criteria".
+  # Requiring only pr_url let a verdict be produced against criteria the
+  # reviewer invented or never saw -- which is what the AC gates exist to
+  # prevent, and what G6 cannot catch either (it counts evidence events).
+  - key: shared.acceptance
+    kind: ctx_field
+    from: orchestrator
   - key: pr_url
     kind: metadata
     from: dev

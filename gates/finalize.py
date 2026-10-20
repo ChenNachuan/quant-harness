@@ -246,6 +246,24 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
             "detail": {"notes": notes}}
 
 
+def _latest_review_verdicts(events: list[dict]) -> dict[str, str]:
+    """Latest verdict per reviewer source. The one such rule in this module.
+
+    Trace order is seq order, so the last event seen for a source is its
+    standing grade. A reviewer who said `needs_changes` and then `approved`
+    after the fixes has given a net pass; the superseded grade is history, not
+    a standing block. H2 asks for two sources; `verification_level` asks
+    whether any of them approved -- but they must agree on *which* grade is
+    current, or an overturned review can still read as `full`.
+    """
+    latest: dict[str, str] = {}
+    for e in _lib.events_with(events, "review_verdict"):
+        d = e.get("data") or {}
+        src = str(d.get("reviewer") or d.get("source") or e.get("actor") or "")
+        latest[src] = str(d.get("verdict", "")).lower()
+    return latest
+
+
 def check_review_verdict(events: list[dict], use_gh: bool = True) -> dict:
     """H2 — two independent approvals, not one opinion counted twice.
 
@@ -270,20 +288,21 @@ def check_review_verdict(events: list[dict], use_gh: bool = True) -> dict:
                     "detail": {"bounce_to": "review"}}
         return {"name": "H2", "passed": True, "evidence": "nothing to review"}
 
-    # Latest verdict per reviewer. Trace order is seq order, so the last
-    # event seen for a source is its standing grade.
-    latest: dict[str, tuple[dict, str]] = {}
-    for e in reviews:
-        d = e.get("data") or {}
-        src = str(d.get("reviewer") or d.get("source") or e.get("actor") or "")
-        latest[src] = (e, str(d.get("verdict", "")).lower())
+    # Latest verdict per reviewer -- `_latest_review_verdicts`, the same rule
+    # `verification_level` uses, so an overturned grade reads the same way in
+    # both places.
+    latest: dict[str, str] = _latest_review_verdicts(events)
 
-    for src, (e, v) in latest.items():
+    for src, v in latest.items():
         if v not in APPROVED:
             # A reviewer who found defects is not the person who fixes them.
             # `needs_changes` with real must-fix findings goes to the code;
             # a missing or merely negative grade goes back for re-grading.
-            d = e.get("data") or {}
+            src_evs = [e for e in reviews
+                       if str((e.get("data") or {}).get("reviewer")
+                              or (e.get("data") or {}).get("source")
+                              or e.get("actor") or "") == src]
+            d = (src_evs[-1].get("data") or {}) if src_evs else {}
             try:
                 must_fix = int(d.get("must_fix_count") or 0)
             except (TypeError, ValueError):
@@ -393,6 +412,13 @@ def check_kb_writeback_complete(events: list[dict], use_gh: bool = True) -> dict
                 "evidence": "no KB writeback todo on record",
                 "detail": {"items": 0}}
 
+    # Latest writeback wins, the way `gates/contract.py` reads metadata. The
+    # plan records the todo open before dev runs and the only way to close an
+    # item is a later writeback whose items carry `actual_path`; unioning every
+    # historical value left the earlier open copy standing, so H6 could never
+    # pass once a pre_dev/parallel todo existed at all.
+    raw = raw[-1:]
+
     items: list[dict] = []
     for v in raw:
         try:
@@ -488,9 +514,11 @@ def verification_level(events: list[dict]) -> tuple[str, str]:
     Returns (level, note). The note says what was missing, so a `merge_only`
     or `description_only` close-out cannot quietly read as a full one.
     """
-    reviews = [str((e.get("data") or {}).get("verdict", "")).lower()
-               for e in _lib.events_with(events, "review_verdict")]
-    approved = [v for v in reviews if v in APPROVED]
+    # Latest verdict per source, the same rule H2 applies. Reading every
+    # historical verdict let a review that was approved and later overturned
+    # still earn `full` -- the unearned level this function exists to refuse.
+    standing = list(_latest_review_verdicts(events).values())
+    approved = [v for v in standing if v in APPROVED]
     tests = _lib.events_with(events, "test_run")
     passing_tests = []
     for e in tests:
@@ -509,7 +537,7 @@ def verification_level(events: list[dict]) -> tuple[str, str]:
 
     if approved and passing_tests:
         return "full", f"{len(approved)} approved review(s) and {len(passing_tests)} passing test run(s)"
-    if _lib.events_with(events, "pr_merged") and not reviews:
+    if _lib.events_with(events, "pr_merged") and not standing:
         return "merge_only", "merged with no review verdict on record"
     if approved and not passing_tests:
         return "merge_only", "approved review but no passing test run"

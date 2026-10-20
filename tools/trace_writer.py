@@ -33,6 +33,7 @@ exit 0 ok · exit 1 check found problems · exit 2 refused or bad input
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -48,6 +49,21 @@ ALLOWED_PHASES = ("P0", "P1", "P2", "P3", "P4", "P5", "P6", "P7", "M-1", "K1")
 
 ALLOWED_ACTORS = ("orchestrator", "plan", "dev", "dev-debug", "test", "review",
                   "finalize", "ocr", "human")
+
+#: The one actor that is a person. Three actions are a human decision and
+#: nothing else: an agent that can mint a waiver or a production go-ahead can
+#: turn any failing gate green, and then the gates are decoration. This is not
+#: a convention — `live_bypass` and G18 both decide from this, and
+#: `hooks/guard-command.py` is the wall behind it.
+HUMAN_ACTOR = "human"
+
+#: Actions only a person may put on the trace.
+HUMAN_ONLY_ACTIONS = ("gate_bypass_set", "gate_bypass_cleared", "prod_op_approved")
+
+#: `expires_at` shape. A waiver with no real end date is a permanent hole,
+#: which is exactly what the field is there to prevent, so the shape is
+#: checked here and not only in `bin/gate-bypass`.
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # action -> required data keys. This table is the evidence contract: an action
 # that cannot carry its proof is not worth recording.
@@ -123,6 +139,24 @@ def trace_path(workspace: str | Path) -> Path:
 # ── read ─────────────────────────────────────────────────────────────────────
 
 
+def _lines(path: Path):
+    """Yield (lineno, text, had_bad_bytes) without letting one bad byte bite.
+
+    `read_text(encoding="utf-8")` decodes the whole file strictly, so a single
+    invalid byte raised UnicodeDecodeError before any per-line handling could
+    run. The docstring below promises that one bad line must not blind every
+    gate; a torn write or a hand-edited line is exactly that bad line. Decode
+    per line, replacing what cannot be decoded, and let the JSON parse — which
+    will reject the replacement characters — be the thing that skips it.
+    """
+    if not path.is_file():
+        return
+    data = path.read_bytes()
+    for lineno, raw in enumerate(data.splitlines(), 1):
+        text = raw.decode("utf-8", errors="replace")
+        yield lineno, text, ("\ufffd" in text)
+
+
 def read_trace(path: Path) -> list[dict]:
     """Read events in seq order.
 
@@ -130,10 +164,8 @@ def read_trace(path: Path) -> list[dict]:
     the disk never lies, and one bad line must not blind every gate. Callers
     that care about integrity run `check`, which reports the damage.
     """
-    if not path.is_file():
-        return []
     events: list[dict] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for _lineno, line, _bad in _lines(path):
         line = line.strip()
         if not line:
             continue
@@ -162,6 +194,38 @@ def filter_events(events: list[dict], action: str | None = None, phase: str | No
 # ── validate ─────────────────────────────────────────────────────────────────
 
 
+def _check_expiry(raw, strict: bool = True) -> None:
+    """`expires_at` is the only thing standing between a waiver and forever.
+
+    `bin/gate-bypass` and `bin/prod-approve` already validate it, but a direct
+    `emit` walks past both of them — so the shape is enforced here, at the one
+    door every event comes through. A bare presence check is what let
+    `"zzz"` and `"9999-99-99"` live past their welcome.
+
+    The *shape* is checked on both paths. The "not already past" half is
+    `strict` only: that rule is about a waiver written today, and a trace is
+    append-only, so a waiver that was live when written and has since expired
+    is exactly the history `check_trace` must keep reading. Judging it by
+    today's date would make the integrity checker's verdict change with the
+    calendar.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, str) or not DATE_RE.match(raw):
+        raise TraceError(
+            f"expires_at must be a YYYY-MM-DD date, got {raw!r}\n"
+            f"  A waiver with no real end date is a permanent hole, which is "
+            f"exactly what this field exists to prevent."
+        )
+    try:
+        day = datetime.date.fromisoformat(raw)
+    except ValueError as exc:
+        raise TraceError(f"expires_at {raw!r} is not a real date: {exc}") from exc
+    if strict and day < datetime.date.today():
+        raise TraceError(
+            f"expires_at {raw!r} is already in the past — a waiver that expired "
+            f"before it was written is not a waiver"
+        )
+
+
 def _validate_event(phase: str, actor: str, action: str, data: dict,
                     strict: bool = True) -> None:
     if phase not in ALLOWED_PHASES:
@@ -171,6 +235,14 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
     if actor not in ALLOWED_ACTORS:
         raise TraceError(
             f"actor {actor!r} is not in the closed set {list(ALLOWED_ACTORS)}"
+        )
+    if action in HUMAN_ONLY_ACTIONS and actor != HUMAN_ACTOR:
+        raise TraceError(
+            f"action {action!r} is a human decision — {actor!r} may not emit it.\n"
+            f"  A waiver of a gate and the go-ahead on a production operation are "
+            f"the two things a run cannot grant itself. An agent that could write "
+            f"either would make every gate downstream decoration.\n"
+            f"  A person does it with `bin/gate-bypass` / `bin/prod-approve`."
         )
     if action not in ACTION_SCHEMA:
         raise TraceError(
@@ -187,6 +259,8 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
             f"action {action!r} is missing required evidence fields {missing}\n"
             f"  required: {ACTION_SCHEMA[action]}"
         )
+    if action in ("gate_bypass_set", "prod_op_approved"):
+        _check_expiry(data.get("expires_at"), strict=strict)
     # A test_run that collected nothing is not a test run. Letting it through
     # is how `uv run ruff check` ends up in the trace as a test_run and G14
     # spends the rest of the issue's life refusing a fact nobody claimed.
@@ -211,7 +285,11 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
                 f"  Lint and static checks are `code_compiled` "
                 f"(tool, status, exit_code) — not test_run."
             )
-    if len(json.dumps(data, ensure_ascii=False)) > MAX_DATA_BYTES:
+    # Bytes, not characters. `len()` on `ensure_ascii=False` counts code
+    # points, and this module deliberately carries non-ASCII evidence (Chinese
+    # reasons, paths). 16K CJK characters is 48KB on disk and sailed through a
+    # 16KB limit measured in characters.
+    if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > MAX_DATA_BYTES:
         raise TraceError(f"data exceeds {MAX_DATA_BYTES} bytes; write evidence to a file and pass the path")
 
 
@@ -221,10 +299,8 @@ def _next_seq(path: Path) -> int:
     Computed fresh on every write so a hand-appended line cannot fix an order.
     The agent has no say in it — a supplied --seq is discarded by the CLI.
     """
-    if not path.is_file():
-        return 1
     max_seq = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for _lineno, line, _bad in _lines(path):
         line = line.strip()
         if not line:
             continue
@@ -233,7 +309,7 @@ def _next_seq(path: Path) -> int:
         except json.JSONDecodeError:
             continue
         s = ev.get("seq") if isinstance(ev, dict) else None
-        if isinstance(s, int) and s > max_seq:
+        if isinstance(s, int) and not isinstance(s, bool) and s > max_seq:
             max_seq = s
     return max_seq + 1
 
@@ -269,7 +345,18 @@ def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
     # 'a' only. There is deliberately no code path that truncates or rewrites.
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
-        os.write(fd, (line + "\n").encode("utf-8"))
+        payload = (line + "\n").encode("utf-8")
+        # write(2) may return short on a signal or ENOSPC/NFS. A short write
+        # leaves a truncated line that `read_trace` silently skips -- evidence
+        # that vanished without anyone noticing.
+        written = 0
+        while written < len(payload):
+            n = os.write(fd, payload[written:])
+            if n <= 0:
+                raise TraceError(
+                    f"trace write transferred {written} of {len(payload)} bytes"
+                )
+            written += n
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -287,10 +374,16 @@ def check_trace(path: Path) -> list[dict]:
 
     seen: dict[int, int] = {}
     last_ts: str | None = None
-    for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for lineno, raw, had_bad in _lines(path):
         raw = raw.strip()
         if not raw:
             continue
+        if had_bad:
+            problems.append({
+                "kind": "bad_bytes",
+                "line": lineno,
+                "detail": "line contains bytes that are not valid UTF-8",
+            })
         try:
             ev = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -319,11 +412,23 @@ def check_trace(path: Path) -> list[dict]:
         else:
             seen[seq] = lineno
 
+        action = ev.get("action")
+        if not isinstance(action, str):
+            # The schema lookup is a dict membership test, which raises
+            # TypeError on an unhashable action and killed the whole check
+            # instead of reporting the damaged line.
+            problems.append({
+                "kind": "bad_action",
+                "line": lineno,
+                "detail": f"action is {type(action).__name__}, not a string",
+            })
+            continue
+
         try:
             # Not strict: a trace is append-only, so this re-validates what was
             # legal when it was written. Turning today's emit rule into an
             # integrity rule would make `check` fail forever on history.
-            _validate_event(ev.get("phase"), ev.get("actor"), ev.get("action"),
+            _validate_event(ev.get("phase"), ev.get("actor"), action,
                             ev.get("data") or {}, strict=False)
         except TraceError as exc:
             problems.append({"kind": "schema", "line": lineno, "detail": str(exc)})
@@ -341,12 +446,16 @@ def check_trace(path: Path) -> list[dict]:
             last_ts = ts
 
     if seen:
-        expect = list(range(1, max(seen) + 1))
+        # Do not materialise `range(1, max(seen) + 1)`. One hand-appended
+        # record with seq 999999999 made that list 8GB wide and took the
+        # process down before the gap could be reported. The seqs are 1..N
+        # exactly when the largest is N and there are N of them.
         got = sorted(seen)
-        if got != expect:
+        top = got[-1]
+        if top != len(got) or got[0] != 1:
             problems.append({
                 "kind": "seq_gap",
-                "detail": f"seqs present {got[:20]}… are not 1..{max(seen)}",
+                "detail": f"seqs present {got[:20]}… are not 1..{top}",
             })
     return problems
 

@@ -121,14 +121,19 @@ fi
 # The matcher lives in its own file with its own fixtures because the whole
 # lockdown rests on it. Fail open on a matcher error: a broken hook that
 # blocks every Bash call is worse than one that is briefly wrong.
+#
+# Exit codes have to be unambiguous for that to work. Python exits 1 on an
+# uncaught exception, so 1 cannot also mean "denied" — a traceback would be
+# read as a policy refusal and, with a blocking hook, would wedge the session.
+# The matcher reserves **3** for its verdict and leaves 1/2 to the interpreter.
 if [ -x "$HERE/guard-command.py" ] || [ -f "$HERE/guard-command.py" ]; then
   set +e
   DENY_REASON="$(python3 -I "$HERE/guard-command.py" --check "$COMMAND" 2>&1)"
   GC_RC=$?
   set -e
-  if [ "$GC_RC" -eq 1 ]; then
+  if [ "$GC_RC" -eq 3 ]; then
     deny "${DENY_REASON:-command refused}"
-  elif [ "$GC_RC" -gt 1 ]; then
+  elif [ "$GC_RC" -ne 0 ]; then
     trace allow "guard-command-error rc=$GC_RC"
   fi
 fi
@@ -138,8 +143,16 @@ fi
 # bare `issue comment add`. post-comment's own command line never contains that
 # text — it shells out to multica from inside the script — so this cannot
 # false-positive on the sanctioned path.
-if printf '%s' "$COMMAND" | grep -Eq 'issue[[:space:]]+comment[[:space:]]+(add|update)\b' \
-   || printf '%s' "$COMMAND" | grep -Eq 'multica[^&|;]*comment[^&|;]*\b(add|update)\b'; then
+#
+# Matched against a copy with quotes removed, not the verbatim line. With the
+# quotes intact, *documenting* the forbidden form was itself forbidden:
+# `grep -rn "issue comment add" docs/` and `git log --grep='multica issue comment add'`
+# both tripped this rule. A quoted span is data. (The raw-multica rule above is
+# about command position, so an actual `multica issue comment add` is refused
+# there whether or not its arguments are quoted.)
+CMD_BARE="$(printf '%s' "$COMMAND" | sed -e "s/'[^']*'//g" -e 's/"[^"]*"//g')"
+if printf '%s' "$CMD_BARE" | grep -Eq 'issue[[:space:]]+comment[[:space:]]+(add|update)\b' \
+   || printf '%s' "$CMD_BARE" | grep -Eq 'multica[^&|;]*comment[^&|;]*\b(add|update)\b'; then
   deny "Direct comment writes are gated. Post through the one sanctioned path instead:
 
   bin/post-comment <issue-key> --content-file ./reply.md --agent <you> --action <updated|...>

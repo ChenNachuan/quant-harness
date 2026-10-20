@@ -456,7 +456,55 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
 
-    return subprocess.run([mc, *argv_out], check=False).returncode
+    rc = subprocess.run([mc, *argv_out], check=False).returncode
+
+    # ── dual-write: a metadata write is a writeback ─────────────────────────
+    # Same rule as bin/post-comment's, and for the same reason: the two layers
+    # have to agree, and emitting the trace event from the path that does the
+    # write means one action rather than two steps someone can forget in
+    # between. Plan's six keys went into `bin/mc metadata` and never reached
+    # the trace, so `gates/contract.py --agent plan --phase post` -- which
+    # reads writebacks -- reported all six missing and bounced a compliant
+    # run back to Plan. The design calls for both layers; this is the half
+    # that was missing.
+    #
+    # Non-fatal: a writeback that fails must never undo a metadata write that
+    # landed.
+    if rc == 0 and verb == "metadata" and str(getattr(ns, "op", "")) == "set":
+        _emit_metadata_writeback(str(ns.key), str(ns.value), str(ns.issue))
+    return rc
+
+
+def _emit_metadata_writeback(key: str, value: str, issue: str) -> None:
+    """Record the metadata write on the trace, the layer the gates read."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tools = os.path.join(root, "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    try:
+        import trace_writer  # noqa: PLC0415 - lazy so mc works without the tree
+        allowed = set(trace_writer.ALLOWED_ACTORS)
+    except Exception:  # noqa: BLE001 - the writeback is best-effort
+        allowed = {"human"}
+    actor = (os.environ.get("QUANT_AGENT")
+             or os.environ.get("MULTICA_AGENT_NAME") or "").strip().lower()
+    if actor not in allowed:
+        actor = "human"
+    ws = (os.environ.get("QUANT_WORKSPACE")
+          or os.environ.get("MULTICA_WORKSPACE") or ".")
+    tw = os.path.join(root, "tools", "trace_writer.py")
+    if not os.path.isfile(tw):
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-I", tw, "writeback",
+             "--workspace", ws, "--actor", actor,
+             "--field", key, "--value", value,
+             "--issue-id", issue, "--target", "multica"],
+            check=False, capture_output=True,
+        )
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

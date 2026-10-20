@@ -81,13 +81,29 @@ def find_over_budget(prefix_dir=None, agents_dir=None) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, roles=None) -> GateResult:
     del events, workspace  # this gate inspects the harness, not a run
+    # `roles` is a test seam; live runs introspect the assembled tree.
+    dirs = list(roles) if roles is not None else list(iter_agent_dirs())
+    if not dirs:
+        # Not a pass. A budget measured against nothing used to report
+        # "all prompts within budget (largest assembled 0B of 10240B)" — a gate
+        # measuring 0B and calling it success is the vacuous green G24 refuses.
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="no agent templates in view — a prompt budget measured "
+                     "against nothing is not a pass",
+            hint="this gate reads agents/<role>/{agent.yaml,instructions.md}. "
+                 "Run it from an assembled workspaces root that ships them; "
+                 "0B assembled is a gate that cannot see its subject, not "
+                 "every prompt within budget.",
+            detail={"roles": 0, "bounce_to": "human"},
+        )
     problems = find_over_budget()
 
     # Assembled size only makes sense for templates that assemble.
     try:
-        for d in iter_agent_dirs():
+        for d in dirs:
             n = len(assemble_prompt(d).encode("utf-8"))
             if n > MAX_ASSEMBLED_BYTES:
                 problems.append(
@@ -108,7 +124,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
 
     sizes = {}
     try:
-        for d in iter_agent_dirs():
+        for d in dirs:
             sizes[d.name] = len(assemble_prompt(d).encode("utf-8"))
     except Exception:  # noqa: BLE001
         pass
@@ -131,6 +147,9 @@ def self_test() -> list[Case]:
 
         return Case(label, [], expect_pass, check_fn=probe)
 
+    def nothing_in_view(_events, _ws):
+        return check([], roles=[])
+
     return [
         make("within-budget",
              {"_prefix.core.md": 100}, {"dev": 100}, True),
@@ -142,6 +161,10 @@ def self_test() -> list[Case]:
         make("both-over",
              {"_prefix.core.md": MAX_PREFIX_BYTES + 1},
              {"dev": MAX_INSTRUCTIONS_BYTES + 1}, False),
+        # A budget measured against nothing is not a pass. With no role
+        # templates in view this used to report success while measuring 0B of
+        # prompt — the exact vacuous green G24 refuses in its own way.
+        Case("nothing-in-view-is-not-a-pass", [], False, check_fn=nothing_in_view),
     ]
 
 

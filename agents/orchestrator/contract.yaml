@@ -9,7 +9,12 @@
 name: orchestrator
 
 inputs_required:
-  - key: issue.description
+  # `issue.description` was here and could never be satisfied: the ctx schema
+  # declares `issue` as additionalProperties:false over key/id/title/created_at/
+  # updated_at, and `ctx set` writes only shared.goal|acceptance|constraints.
+  # `shared.goal` is the same fact, schema-backed, and 21 of 25 real issue
+  # contexts already carry one.
+  - key: shared.goal
     kind: ctx_field
     from: human
 

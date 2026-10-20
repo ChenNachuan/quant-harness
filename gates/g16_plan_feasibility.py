@@ -75,6 +75,14 @@ def check(events: list[dict], workspace=None) -> GateResult:
             evidence="no plan_finalized in this run — nothing to check",
         )
 
+    # Latest wins. The trace is append-only and this gate's own BOUNCE_TARGET is
+    # `plan`, so the prescribed remediation is to re-plan and emit a second
+    # plan_finalized -- which leaves the first, failing event in place. Grading
+    # every historical version meant one bad plan barred the run forever, even
+    # after a correct re-plan. `bin/ctx` already treats the last one as
+    # authoritative; so does H2 for a superseded review.
+    finals = [finals[-1]]
+
     for ev in finals:
         data = ev.get("data") or {}
         where = f"plan_finalized@seq={ev.get('seq')}"

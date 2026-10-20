@@ -24,10 +24,19 @@
 #   --commit     review one commit against its parent.
 #   neither      review the working tree (staged + unstaged + untracked).
 #
+#   --workspace  the tree that is reviewed AND where the report and the trace
+#                land. It is passed to `ocr` as --repo: a review of the cwd's
+#                tree recorded against another workspace's trace is a
+#                conclusion about the wrong code.
+#
 # Writes task/ocr-report.json and emits a `review_verdict` trace event with
-# reviewer=ocr, the severity/category counts, and the verdict those counts
-# imply. Exit 0 recorded · 1 the second opinion refused the change · 2 usage
-# or tooling error.
+# reviewer=ocr, the severity/category counts, the verdict those counts imply,
+# and the revision range that was reviewed -- a conclusion has to say what it
+# is a conclusion about.
+#
+# Exit 0 recorded · 1 the second opinion refused the change · 2 usage or
+# tooling error. 1 is a *decision*; anything the tool got wrong is 2, so a
+# crashed parser is never read as "the reviewer said no".
 
 set -euo pipefail
 
@@ -50,15 +59,23 @@ EXCLUDE=""
 EFFORT=""
 DRY=0
 
+# `shift 2` under `set -e` exits 1 when the value is missing, and 1 is the
+# contract's "the second opinion refused the change". A usage error is 2. Check
+# the value is there first -- and check it in the current shell, because `die`
+# inside a command substitution only exits the subshell.
+need_value() {
+  [ $# -ge 2 ] || die "$1 needs a value"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --workspace)  WORKSPACE="${2:-}"; shift 2 ;;
-    --from)       FROM="${2:-}"; shift 2 ;;
-    --to)         TO="${2:-}"; shift 2 ;;
-    --commit)     COMMIT="${2:-}"; shift 2 ;;
-    --background) BACKGROUND="${2:-}"; shift 2 ;;
-    --exclude)    EXCLUDE="${2:-}"; shift 2 ;;
-    --effort)     EFFORT="${2:-}"; shift 2 ;;
+    --workspace)  need_value "$@"; WORKSPACE="$2"; shift 2 ;;
+    --from)       need_value "$@"; FROM="$2"; shift 2 ;;
+    --to)         need_value "$@"; TO="$2"; shift 2 ;;
+    --commit)     need_value "$@"; COMMIT="$2"; shift 2 ;;
+    --background) need_value "$@"; BACKGROUND="$2"; shift 2 ;;
+    --exclude)    need_value "$@"; EXCLUDE="$2"; shift 2 ;;
+    --effort)     need_value "$@"; EFFORT="$2"; shift 2 ;;
     --dry-run)    DRY=1; shift ;;
     -h|--help)    usage ;;
     *)            die "unknown argument: $1" ;;
@@ -80,7 +97,12 @@ REPORT_DIR="$WORKSPACE/task"
 mkdir -p "$REPORT_DIR"
 OUT="$REPORT_DIR/ocr-report.json"
 
-CMD=(ocr review --audience agent --format json --output "$OUT")
+# Nothing stale may be graded as this run's conclusion. An ocr that exits 0
+# without writing would otherwise leave the previous round's report on disk
+# and this script would read it as today's verdict.
+rm -f "$OUT"
+
+CMD=(ocr review --audience agent --format json --output "$OUT" --repo "$WORKSPACE")
 [ -n "$FROM" ] && CMD+=(--from "$FROM")
 [ -n "$TO" ] && CMD+=(--to "$TO")
 [ -n "$COMMIT" ] && CMD+=(--commit "$COMMIT")
@@ -106,43 +128,85 @@ if ! "${CMD[@]}" >/dev/null 2>"$REPORT_DIR/ocr-stderr.log"; then
   echo "third-party-review: ocr failed; see $REPORT_DIR/ocr-stderr.log" >&2
   exit 2
 fi
-[ -s "$OUT" ] || die "ocr produced no report at $OUT"
+[ -s "$OUT" ] || die "ocr produced no report at $OUT — a missing second opinion is a tooling error, not an empty review"
 
 # Grade it with the gate's own rule, then emit the verdict it implies. Both
 # halves read one mapping.
-python3 -I - "$OUT" "$WORKSPACE" "$TW" "$G19" <<'PY'
+python3 -I - "$OUT" "$WORKSPACE" "$TW" "$G19" "$FROM" "$TO" "$COMMIT" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
 
 report_path, ws, tw, g19p = (Path(sys.argv[1]), Path(sys.argv[2]),
                              Path(sys.argv[3]), Path(sys.argv[4]))
+FROM, TO, COMMIT = (sys.argv[5], sys.argv[6], sys.argv[7])
 
 spec = importlib.util.spec_from_file_location("g19", g19p)
 g19 = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(g19)
 
-report = json.loads(report_path.read_text(encoding="utf-8"))
-comments = report.get("comments") or []
-if not isinstance(comments, list):
-    comments = []
+import subprocess
 
+def tooling(msg):
+    """The tool got it wrong. Exit 2, never 1 -- 1 is a decision."""
+    print(f"third-party-review: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    tooling(f"could not read the report at {report_path}: {exc}")
+
+# "Could not parse the findings" and "found nothing" are two different facts.
+# Silently grading a renamed or reshaped `comments` key as an empty review is
+# how a critical finding became `approved`.
+comments = report.get("comments") if isinstance(report, dict) else None
+if not isinstance(comments, list):
+    tooling(f"report at {report_path} has no readable `comments` list "
+            f"(got {type(comments).__name__}) — that is not an empty review")
+
+# What severity actually means is `g19.BLOCKING_SEVERITIES`. A severity this
+# harness cannot classify is *not* a low one: defaulting it to "low" turned a
+# blocking finding into an approval. Unplaceable findings block until someone
+# maps them.
 sev: dict[str, int] = {}
 cat: dict[str, int] = {}
+unplaceable = 0
 for c in comments:
     if not isinstance(c, dict):
+        unplaceable += 1
         continue
-    s = str(c.get("severity") or "low").lower()
+    raw_s = c.get("severity")
+    s = str(raw_s or "").strip().lower()
+    if s not in g19.BLOCKING_SEVERITIES | {"medium", "low"}:
+        unplaceable += 1
+        s = "critical"  # counted as blocking, and named so below
     k = str(c.get("category") or "other").lower()
     sev[s] = sev.get(s, 0) + 1
     cat[k] = cat.get(k, 0) + 1
 
 verdict = g19.verdict_for(sev, cat)
-blocking = sum(sev.get(s, 0) for s in g19.BLOCKING_SEVERITIES)
-security = sum(cat.get(c, 0) for c in g19.BLOCKING_CATEGORIES)
-must_fix = blocking + security
+if unplaceable and verdict in g19.APPROVED:
+    verdict = "needs_changes"
+
+# One finding is one finding. Adding the blocking-severity count to the
+# blocking-category count counted a `critical` + `security` finding twice and
+# produced must_fix_count > findings_count. A finding is must-fix when either
+# half says so, and it is counted once.
+must_fix = 0
+for c in comments:
+    if not isinstance(c, dict):
+        continue
+    s = str(c.get("severity") or "").strip().lower()
+    k = str(c.get("category") or "").lower()
+    if s in g19.BLOCKING_SEVERITIES or s not in g19.BLOCKING_SEVERITIES | {"medium", "low"}:
+        must_fix += 1
+    elif k in g19.BLOCKING_CATEGORIES:
+        must_fix += 1
 
 # Required by ACTION_SCHEMA. The counts are the evidence the gate recomputes
 # from, so they travel with the verdict rather than living only in a file.
+# The revision matters too: a conclusion that does not say what it reviewed
+# can be hung on any revision.
 data = {
     "verdict": verdict,
     "findings_count": len(comments),
@@ -150,9 +214,12 @@ data = {
     "severity_counts": sev,
     "category_counts": cat,
     "report_path": str(report_path),
+    "reviewed_from": FROM or "",
+    "reviewed_to": TO or "",
+    "reviewed_commit": COMMIT or "",
+    "unplaceable_findings": unplaceable,
 }
 
-import subprocess
 rc = subprocess.run(
     [sys.executable, "-I", str(tw), "emit", "--workspace", str(ws),
      "--phase", "P5", "--actor", "ocr", "--action", "review_verdict",

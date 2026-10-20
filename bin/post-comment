@@ -39,6 +39,11 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CTX="$HERE/ctx"
 MENTION="$HERE/mention"
 
+# Where the trace lives is not "wherever the shell happened to be". The three
+# sibling tools all resolve the workspace; hardcoding `--workspace "$WORKSPACE"` wrote
+# every writeback into the cwd's task/ and the audit read a different file.
+WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
+
 if [ -f "$HERE/../quant-context.env" ]; then
   # shellcheck disable=SC1091
   . "$HERE/../quant-context.env"
@@ -184,10 +189,16 @@ if [ -z "$ROLE" ]; then
 fi
 
 if [ "$NOTE" -eq 0 ]; then
+  # The `## 结论` heading is *required* on a terminal comment and it is
+  # Chinese. Counting the whole body meant the heading was both the rule and
+  # its own evidence: `## 结论\nLGTM` carried no Chinese reasoning and still
+  # passed. Strip the heading before asking whether the reasoning is Chinese.
   HAS_CJK=0
   if printf '%s' "$BODY" | python3 -I -c '
 import re, sys
-sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
+text = sys.stdin.read()
+text = re.sub(r"(?m)^\s*##\s*结论\s*$", "", text)
+sys.exit(0 if re.search(r"[一-鿿]", text) else 1)
 ' 2>/dev/null; then
     HAS_CJK=1
   fi
@@ -202,9 +213,12 @@ sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
     fi
   fi
 
-  FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
+  # The shape rule is about the body, not about line 1. A `## 结论` on line 2
+  # is still a 结论 heading, and an intermediate comment may not carry one.
   HAS_TLDR=0
-  printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*结论' && HAS_TLDR=1
+  if printf '%s' "$BODY" | grep -qE '^[[:space:]]*##[[:space:]]*结论[[:space:]]*$'; then
+    HAS_TLDR=1
+  fi
 
   if [ "$TERMINAL" -eq 1 ]; then
     if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
@@ -358,41 +372,61 @@ if [ -n "$OUTCOMES" ]; then
   printf '%s\n' "$OUTCOMES"
 fi
 
-# ── dual-write: a posted comment is a writeback ──────────────────────────────
+# ── dual-write: a delivered comment is a writeback ───────────────────────────
 # Reaching the issue IS the writeback. Emitting the trace event from this same
 # path means a comment cannot land without leaving the evidence G3/H3 read —
 # one action, not two steps someone can forget in between.
 #
-# When the body delivers a PR URL, that URL is what reached the issue record, so
-# it is what the event carries. Otherwise the comment itself is the writeback.
+# *Delivered* is the operative word. G20 accepts a delivery writeback as proof
+# that a dispatch woke its target, so one that is recorded for every post —
+# a `--note` that by definition triggers nobody, a body with no mention at all
+# — proved delivery of a handoff that reached no one.
+#
+# Both halves of the evidence, not either/or. The comment id is the exact link
+# G20 matches a handoff against; the PR url is what reached the issue record
+# when the body delivers one. Writing only one of them left the other check
+# reading a handoff as undelivered — evidence has to be complete rather than
+# the match being loosened to fit a half.
 # Non-fatal: a writeback that fails must never undo a comment that posted.
 TW="$HERE/../tools/trace_writer.py"
-if [ -f "$TW" ]; then
-  WB_FIELD="comment"
-  WB_VALUE="${COMMENT_ID:-}"
-  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
-  if [ -n "$PR_URL" ]; then
-    WB_FIELD="pr_url"
-    WB_VALUE="$PR_URL"
+# A note wakes nobody. A body that mentions nobody and links no PR delivered
+# nothing. Neither is a delivery writeback.
+DELIVERS=0
+if [ "$NOTE" -eq 0 ]; then
+  if [ -n "${NT:-0}" ] && [ "${NT:-0}" -gt 0 ]; then
+    DELIVERS=1
   fi
+fi
+if [ -f "$TW" ] && [ "$DELIVERS" -eq 1 ]; then
+  ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+  case "$ACTOR" in
+    orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
+    *) ACTOR="human" ;;
+  esac
+  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+  WB_VALUE="${COMMENT_ID:-}"
   if [ -n "$WB_VALUE" ]; then
-    ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
-    case "$ACTOR" in
-      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
-      *) ACTOR="human" ;;
-    esac
     python3 -I "$TW" writeback \
-      --workspace . --actor "$ACTOR" \
-      --field "$WB_FIELD" --value "$WB_VALUE" \
+      --workspace "$WORKSPACE" --actor "$ACTOR" \
+      --field "comment" --value "$WB_VALUE" \
       --issue-id "${ISSUE_KEY:-$ISSUE}" \
       >/dev/null 2>&1 || true
+  fi
+  if [ -n "$PR_URL" ]; then
+    python3 -I "$TW" writeback \
+      --workspace "$WORKSPACE" --actor "$ACTOR" \
+      --field "pr_url" --value "$PR_URL" \
+      --issue-id "${ISSUE_KEY:-$ISSUE}" \
+      >/dev/null 2>&1 || true
+  fi
+  if [ -n "$WB_VALUE" ] || [ -n "$PR_URL" ]; then
 
     # A --force override of the length or structure gate is a decision, and
     # decisions leave a record. Silent overrides are how a gate becomes
     # decoration.
     if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
       python3 -I "$TW" writeback \
-        --workspace . --actor "$ACTOR" \
+        --workspace "$WORKSPACE" --actor "$ACTOR" \
         --field "comment_gate_override" \
         --value "${ROLE:-dev}:${SIZE:-0}B" \
         --issue-id "${ISSUE_KEY:-$ISSUE}" \
@@ -441,6 +475,32 @@ if [ -n "$DELEGATE" ] && [ -n "$ISSUE_KEY" ]; then
       --summary "delegated to $DELEGATE" \
       ${COMMENT_ID:+--comment "$COMMENT_ID"} >/dev/null 2>&1 || true
   fi
+
+  # A delegation IS a dispatch. G20 and G23 read `handoff_enqueued` and nothing
+  # else emitted it, so a real dispatch read as "no dispatch in this run" and
+  # G20 passed without inspecting anything -- the drafted-never-delivered case
+  # it exists for went green. One action, one event, from the path that does it.
+  # The actor is the dispatcher, which is the agent running this script; if the
+  # writeback half above did not run, ACTOR is not set yet.
+  if [ -f "$TW" ]; then
+    H_ACTOR="${ACTOR:-$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')}"
+    case "$H_ACTOR" in
+      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
+      *) H_ACTOR="human" ;;
+    esac
+    python3 -I "$TW" emit \
+      --workspace "$WORKSPACE" --phase P6 --actor "$H_ACTOR" \
+      --action handoff_enqueued \
+      --data "{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\"}" \
+      >/dev/null 2>&1 || true
+  fi
+fi
+
+# The member showing up again closes their own open delegation. Without this
+# the state was set to in_progress and nothing in the sanctioned path ever
+# cleared it, so every later dispatch to that agent was refused forever.
+if [ -n "${ISSUE_KEY:-}" ] && [ -n "${AGENT:-}" ] && [ "$NOTE" -eq 0 ]; then
+  "$CTX" state "$ISSUE_KEY" --agent "$AGENT" --state done >/dev/null 2>&1 || true
 fi
 
 exit 0

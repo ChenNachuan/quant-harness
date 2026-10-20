@@ -298,6 +298,62 @@ else
   ok "assembled gates leave no __pycache__ behind"
 fi
 
+# The smoke above ran `--help` and `--self-test`, neither of which touches a
+# real judgement — which is how the assembled root stayed green while being
+# unusable. These run the checks an agent actually runs, per
+# prompts/_prefix.core.md.
+#
+# 1. `contract.py --phase pre` is what every role runs before it starts. It
+#    loads its template reader out of scripts/, which assembly never copied,
+#    so every run began with `contract: template reader failed`. The contract
+#    itself may legitimately refuse on an empty workspace — that is a named
+#    verdict — but a missing reader is not a verdict, it is a broken tool.
+OUT="$(cd "$WS" && python3 -I -B gates/contract.py --agent plan --phase pre 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq 'template reader failed|No such file or directory'; then
+  bad "assembled contract.py cannot load its template reader: $(printf '%s' "$OUT" | tr -d '\n' | head -c 160)"
+else
+  ok "assembled contract.py gets as far as a named verdict"
+fi
+
+# 2. The prompt/contract gates introspect agents/<role>/. Assembly shipped
+#    only contract.yaml, so they saw zero roles: G21 reported success while
+#    measuring 0B of prompt, and G22 reported "0 role(s), every contract
+#    present and called".
+NROLE="$(cd "$WS" && python3 -I -B -c "
+import sys; sys.path.insert(0, '.')
+from gates._lib import iter_agent_dirs
+print(len(list(iter_agent_dirs())))
+" 2>/dev/null || echo 0)"
+if [ "${NROLE:-0}" -ge 7 ]; then
+  ok "assembled root exposes the $NROLE role templates the gates introspect"
+else
+  bad "assembled root exposes $NROLE role template(s) — the prompt and contract gates see nothing"
+fi
+
+OUT="$(cd "$WS" && python3 -I -B gates/g21_prompt_budget.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq 'largest assembled 0B|0 prompt'; then
+  bad "G21 reported success while measuring nothing: $(printf '%s' "$OUT" | tr -d '\n' | head -c 120)"
+else
+  ok "G21 measures real prompts from the assembled root"
+fi
+
+OUT="$(cd "$WS" && python3 -I -B gates/g22_contract_wired.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq '0 role\(s\)'; then
+  bad "G22 reported success with zero roles in view: $(printf '%s' "$OUT" | tr -d '\n' | head -c 120)"
+else
+  ok "G22 sees the assembled roles"
+fi
+
+# 3. G11 is the inverse failure: with no prompt for any owner it reports every
+#    pair unwired, so a run is red before it starts. Seeing the templates fixes
+#    both directions.
+OUT="$(cd "$WS" && python3 -I -B gates/g11_no_orphan_gates.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'owner has no prompt'; then
+  bad "G11 cannot see an owner prompt in the assembled root"
+else
+  ok "G11 sees the assembled owner prompts"
+fi
+
 # The template token must be gone and the hooks must point at the assembled
 # copy, not at the harness repo — the repo is re-cloned on every harness sync.
 if grep -q '@HOOKS_DIR@' "$WS/claude-config/settings.json"; then
@@ -317,6 +373,30 @@ if grep -qF "QUANT_CONTEXT_DIR=" "$WS/quant-context.env"; then
 else
   bad "quant-context.env is missing QUANT_CONTEXT_DIR"
 fi
+
+# The hook path is spliced into a JSON string literal. `sed` interprets `&`,
+# `|` and `\` in its replacement and does nothing about `"`, so a workspaces
+# root with any of those produced a wrong path or invalid JSON — and Claude
+# drops a settings file it cannot parse, silently unwiring both hooks. `&` is
+# the realistic one: it expands to the whole match, so the path came out
+# mangled rather than obviously broken.
+WSJ="$(mktemp -d)/R&D workspace"
+mkdir -p "$WSJ"
+MULTICA_WORKSPACE_DIR="$WSJ" \
+MULTICA_HARNESS_REPO="file://$ROOT" \
+MULTICA_HARNESS_REF="main" \
+MULTICA_HARNESS_DIR="$ROOT" \
+  bash harness/setup.sh >/dev/null 2>&1 || true
+if python3 -I -c "
+import json, sys
+doc = json.load(open(sys.argv[1], encoding='utf-8'))
+sys.exit(0 if sys.argv[2] in json.dumps(doc, ensure_ascii=False) else 1)
+" "$WSJ/claude-config/settings.json" "$WSJ/hooks" 2>/dev/null; then
+  ok "settings.json carries a workspaces path verbatim"
+else
+  bad "settings.json mangled a workspaces path containing sed metacharacters"
+fi
+rm -rf "$(dirname "$WSJ")"
 
 # ── 8. Idempotency ──────────────────────────────────────────────────
 # Re-running must be a no-op. cksum is POSIX and present on both macOS and
@@ -1837,18 +1917,243 @@ else
   bad "a missing input produced no escalate_request"
 fi
 
-# cross-field constraints only fire when their premise holds
+# …and that escalation has to survive the gate that grades escalations. G13's
+# whitelist omitted the very reason codes the harness itself emits and
+# documents, so a run that correctly escalated failed G13 for it.
+G13="$(python3 -I gates/g13_blocked_reason.py --workspace "$CT" --json 2>/dev/null || true)"
+if printf '%s' "$G13" | grep -q 'contract_input_missing'; then
+  bad "G13 refused the escalation contract.py itself emits"
+else
+  ok "G13 accepts the reason codes the harness emits"
+fi
+
+# cross-field constraints only fire when their premise holds. The plan facts
+# are on the `plan_finalized` event, so that is where the constraint points.
+# Assert on the *constraint name*, not on the exit code: dev's post phase also
+# requires code_changed/pr_created/writeback, and a missing output would make
+# this pass with the rule deleted.
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
   --action plan_finalized \
   --data '{"delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
-if python3 -I gates/contract.py --agent dev --phase post \
-     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
-  bad "contract accepted complete_single_turn with three iterations"
-else
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
+  --action pr_created --data '{"url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"agent/dev/x","sha":"abc"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT" --phase P2 --actor dev \
+  --field pr_url --value "https://github.com/o/r/pull/1" --target DEV-1 --issue-id DEV-1 >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
   ok "contract cross-field constraint caught a single-turn plan with three iterations"
+else
+  bad "the single-turn constraint did not fire on three iterations: $(printf '%s' "$OUT" | tr -d '\n' | head -c 160)"
 fi
+
+# …and it must not fire on a plan that declared the other mode. `equals` was
+# ignored on metadata and trace_field, so the premise held for every mode and
+# a split delivery with three iterations was refused too.
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
+  --action plan_finalized \
+  --data '{"delivery_mode":"split_by_factor","recommended_mode":"split_by_factor","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
+  bad "a when:equals premise fired for a delivery_mode it does not name"
+else
+  ok "a when:equals premise holds only on a matching value"
+fi
+
+# `produces_required` is what THIS role leaves behind. It matched any event
+# with that action anywhere in the shared trace, so `--agent test --phase post`
+# passed on dev's test_run and the role produced nothing.
+CT3="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT3" --phase P3 --actor dev \
+  --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":5,"failed_count":0}' >/dev/null 2>&1
+# dev also writes back, so the *only* thing that can fail is the scoping.
+python3 -I tools/trace_writer.py writeback --workspace "$CT3" --phase P3 --actor dev \
+  --field test_report --value "t.log" --target T --issue-id T >/dev/null 2>&1
+if python3 -I gates/contract.py --agent test --phase post --workspace "$CT3" --no-escalate >/dev/null 2>&1; then
+  bad "test's post passed on dev's test_run"
+else
+  ok "produces_required is scoped to the role being checked"
+fi
+
+# Same for the handoff edge: it validated every `handoff_enqueued` in the
+# shared trace against THIS role's hand_off_to, so a run that had gone
+# orchestrator -> plan -> dev read as "handoff to ['plan'], outside
+# plan's hand_off_to" and every role failed on someone else's dispatch.
+#
+# Capture the output, then grep it. `contract.py` exits 1 on a missing
+# output, and under `pipefail` a `cmd | grep -q` would report the pipeline
+# as failed even when grep matched -- so the assertion would have taken the
+# else branch and passed for the wrong reason. That is the same shape as the
+# diagnostic pipelines elsewhere in this file.
+CT4="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P0 --actor orchestrator \
+  --action handoff_enqueued --data '{"next_agent":"plan","reason":"start"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P1 --actor plan \
+  --action handoff_enqueued --data '{"next_agent":"dev","reason":"plan done"}' >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent plan --phase post --workspace "$CT4" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q "outside this role's hand_off_to"; then
+  bad "plan was charged with orchestrator's handoff"
+else
+  ok "the handoff edge is scoped to the role that emitted it"
+fi
+
+# `any_of` asked for `next_agent equals plan` and got any non-empty value, so
+# a dispatch straight to dev satisfied "routed through plan".
+CT5="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT5" --phase P0 --actor orchestrator \
+  --action handoff_enqueued --data '{"next_agent":"finalize","reason":"close it"}' >/dev/null 2>&1
+if python3 -I gates/contract.py --agent orchestrator --phase post --workspace "$CT5" --no-escalate >/dev/null 2>&1; then
+  bad "any_of accepted a handoff to finalize as a route through plan or dev"
+else
+  ok "any_of honors its equals"
+fi
+
+# A contract that escapes the declared vocabulary is refused, not half-read.
+# Only inputs/produces kinds were validated, so a typo in a `when.kind`
+# silently disabled the rule instead of refusing the contract.
+CT6="$(mktemp -d)"
+# The template reader lives under HARNESS_DIR/scripts; without it the load
+# fails on that and the assertion never reaches the vocabulary check.
+mkdir -p "$CT6/agents/ghost" "$CT6/scripts"
+cp scripts/sync-agents.py "$CT6/scripts/sync-agents.py"
+cat > "$CT6/agents/ghost/contract.yaml" <<'YAML'
+name: ghost
+inputs_required: []
+produces_required: []
+hand_off_to:
+  - ghost
+cross_field_constraints:
+  - name: broken
+    when:
+      key: x
+      kind: trace_fieldz
+    then:
+      key: y
+      kind: metadata
+YAML
+if HARNESS_DIR="$CT6" python3 -I - <<'PY' >/dev/null 2>&1
+import sys
+sys.path.insert(0, ".")
+from gates import contract as c
+c.HARNESS_DIR = __import__("pathlib").Path(__import__("os").environ["HARNESS_DIR"])
+c.load_contract("ghost")
+PY
+then
+  bad "contract.py read a contract whose when.kind is not in the vocabulary"
+else
+  ok "contract.py refuses a contract that escapes its vocabulary"
+fi
+
+rm -rf "$CT" "$CT3" "$CT4" "$CT5" "$CT6"
 unset QUANT_CONTEXT_DIR
-rm -rf "$CT"
+
+# ── the four criticals: contracts that could not be satisfied at all ─────────
+# Each named a field nothing writes, so the role was refused before it began.
+# `issue.description` is not in the ctx schema (issue is additionalProperties:
+# false and carries key/id/title/created_at/updated_at); the writable,
+# schema-backed, actually-written equivalent is `shared.goal` -- 21 of 25 real
+# ctx documents have one.
+CT7="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT7/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init QUANT-900 --id x --title t --agent orchestrator >/dev/null 2>&1
+bash bin/ctx set QUANT-900 --key goal --value "ship the thing" >/dev/null 2>&1
+bash bin/ctx set QUANT-900 --key acceptance --value "it works" >/dev/null 2>&1
+
+# The question here is "is it satisfiable", so the exit code is the assertion.
+# (The constraint fixture above greps a *name*, because a missing output would
+# otherwise make it pass with the rule deleted.)
+if python3 -I gates/contract.py --agent orchestrator --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "orchestrator can start once the goal is on record"
+else
+  bad "orchestrator cannot start: $(python3 -I gates/contract.py --agent orchestrator --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+if python3 -I gates/contract.py --agent plan --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "plan can start once the goal is on record"
+else
+  bad "plan cannot start: $(python3 -I gates/contract.py --agent plan --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+# finalize's pre demanded `mr_url` (nothing writes that name; the PR URL is
+# recorded as `pr_url`) plus `merge_commit_sha` and `ac_checklist` -- and the
+# merge sha is recorded *by* finalize, in the pr_merged event it emits after
+# this check. Requiring the merge before the close-out is circular.
+python3 -I tools/trace_writer.py emit --workspace "$CT7" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P2 --actor dev \
+  --field pr_url --value "https://github.com/o/r/pull/9" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P1 --actor plan \
+  --field ac_checklist --value "[\"a\",\"b\"]" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
+if python3 -I gates/contract.py --agent finalize --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "finalize can start a close-out with what exists before the merge"
+else
+  bad "finalize cannot start a close-out: $(python3 -I gates/contract.py --agent finalize --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+# dev's single-turn rule must fire on the data that actually carries the plan
+# shape, and not on a plan that declared the other mode.
+
+# dev-debug is routed to by a failure -- a red test_run or a review that found
+# defects -- not by a `blocked_set`, whose reason-code whitelist has no entry
+# for a code defect. Its outputs also demanded code_changed + test_run, which
+# the instructions' own "this is a config problem, not code" outcome can never
+# produce, and a post failure bounces back to the role -- so the run parked.
+CT8="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT8/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init QUANT-901 --id x --title t --agent orchestrator >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P3 --actor test \
+  --action test_run --data '{"cmd":"pytest","exit_code":1,"log_path":"t.log","test_count":5,"failed_count":3}' >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
+  ok "dev-debug can start on the failure that routed it"
+else
+  bad "dev-debug cannot start: $(python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+python3 -I tools/trace_writer.py writeback --workspace "$CT8" --phase P4 --actor dev-debug \
+  --field finding --value "the config value was stale, not the code" --target QUANT-901 --issue-id QUANT-901 >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
+  ok "dev-debug can close out a non-code finding"
+else
+  bad "dev-debug cannot close out a non-code finding: $(python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+rm -rf "$CT7" "$CT8"
+unset QUANT_CONTEXT_DIR
+
+# `bin/mc metadata set` is a dual-write: the issue record and the trace have to
+# agree. Plan's six keys went in through this verb and never reached the
+# trace, so `gates/contract.py --agent plan --phase post` -- which reads
+# writebacks -- reported all six missing and bounced a compliant run back to
+# Plan. Same rule as bin/post-comment's, and the half that was missing.
+CT9="$(mktemp -d)"
+MS9="$(mktemp -d)"
+cat > "$MS9/multica" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$MS9/multica"
+mkdir -p "$CT9/task"
+QUANT_WORKSPACE="$CT9" QUANT_AGENT=plan MULTICA_BIN="$MS9/multica" \
+  bash bin/mc metadata DEV-1 set --key delivery_mode --value complete_single_turn >/dev/null 2>&1
+if grep -q '"field": *"delivery_mode"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "bin/mc metadata set records the write on the trace"
+else
+  bad "bin/mc metadata set left no trace of the write"
+fi
+
+# …and it must not turn a non-role caller into one. An unrecognised actor is a
+# human, never a role that would then own someone else's outputs.
+QUANT_WORKSPACE="$CT9" QUANT_AGENT=not_a_role MULTICA_BIN="$MS9/multica" \
+  bash bin/mc metadata DEV-1 set --key recommended_mode --value split_by_ac >/dev/null 2>&1
+if grep -q '"actor": *"human"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "a metadata write by an unknown caller is recorded as human"
+else
+  bad "a metadata write invented a role for its actor"
+fi
+rm -rf "$CT9" "$MS9"
 
 # Bounce routing: a gate that stops a run and names nobody parks it. Every
 # gate must declare a BOUNCE_TARGET inside the closed enum, and finalize's
@@ -1970,9 +2275,121 @@ else
   bad "a cleared bypass still applies"
 fi
 
-# An expired bypass is history, not permission.
-python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
-  --action gate_bypass_set --data '{"gate":"G3","reason":"stale","by":"nachuan","evidence":"HUM-3","expires_at":"2020-01-01"}' >/dev/null 2>&1
+# --gate accepts both spellings of a hard check, and `live_bypass` matches the
+# recorded name exactly. A set under one and a clear under the other therefore
+# revoked nothing while telling the operator it had — the deadlock this tool
+# exists to break, left in place by the tool meant to break it.
+bash bin/gate-bypass set QUANT-1 --gate H3 --reason "metadata path down" \
+    --by nachuan --evidence "HUM-5" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+bash bin/gate-bypass clear QUANT-1 --gate metadata_complete --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q 'metadata path down'; then
+  bad "clearing under the route name left the waiver live"
+else
+  ok "set and clear agree across the two spellings of a hard check"
+fi
+
+bash bin/gate-bypass set QUANT-1 --gate metadata_complete --reason "route name form" \
+    --by nachuan --evidence "HUM-6" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+bash bin/gate-bypass clear QUANT-1 --gate H3 --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q 'route name form'; then
+  bad "clearing under the check id left the waiver live"
+else
+  ok "clearing under the check id revokes a waiver recorded under the route name"
+fi
+
+# A gate name nothing will honour writes a bypass nothing will read, while the
+# command prints success. The operator walks away thinking the deadlock broke.
+if bash bin/gate-bypass set QUANT-1 --gate g3 --reason "typo" --by nachuan \
+     --evidence "HUM-7" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted a gate name outside the known set"
+else
+  ok "gate-bypass refuses a gate name it cannot honour"
+fi
+if bash bin/gate-bypass set QUANT-1 --gate G99 --reason "typo" --by nachuan \
+     --evidence "HUM-7" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted G99"
+else
+  ok "gate-bypass refuses an unknown G id"
+fi
+
+# The metadata half is the copy a *person* skimming the issue reads, and it is
+# one upserted key per class of record. Today the value is a single object, so
+# a second waiver overwrites the first: the record shows one live override
+# while `finalize` reports two. The key name stays (`archery_approvals` is the
+# one the issue record already uses) — it is the *value* that has to carry the
+# whole live set. `bin/mc metadata` exposes no read, so the value is projected
+# back out of the trace the command has just appended to. Its own workspace:
+# these writes are deliberately live, and they would otherwise be read as
+# waivers by the expiry fixtures that follow on $BT.
+MT="$(mktemp -d)"
+MS="$(mktemp -d)"
+cat > "$MS/multica" <<'STUB'
+#!/usr/bin/env bash
+log="$(dirname "$0")/writes.log"
+key=""; val=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --key)   key="${2:-}"; shift 2 ;;
+    --value) val="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\t%s\n' "$key" "$val" >> "$log"
+exit 0
+STUB
+chmod +x "$MS/multica"
+
+MULTICA_BIN="$MS/multica" bash bin/gate-bypass set QUANT-1 --gate G3 --reason "first" \
+  --by nachuan --evidence "HUM-8" --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MULTICA_BIN="$MS/multica" bash bin/gate-bypass set QUANT-1 --gate H3 --reason "second" \
+  --by nachuan --evidence "HUM-9" --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MARK="$(grep -E '^gate_bypass\b' "$MS/writes.log" 2>/dev/null | tail -1 | cut -f2-)"
+if printf '%s' "$MARK" | grep -q 'G3' && printf '%s' "$MARK" | grep -q 'H3'; then
+  ok "every live waiver is in the metadata marker"
+else
+  bad "the metadata marker lost a live waiver: ${MARK:-<nothing written>}"
+fi
+
+MULTICA_BIN="$MS/multica" bash bin/prod-approve grant QUANT-1 --operation backfill \
+  --by nachuan --reason "first" --ticket T-1 --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MULTICA_BIN="$MS/multica" bash bin/prod-approve grant QUANT-1 --operation prod_ddl \
+  --by nachuan --reason "second" --ticket T-2 --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MARK="$(grep -E '^archery_approvals\b' "$MS/writes.log" 2>/dev/null | tail -1 | cut -f2-)"
+if printf '%s' "$MARK" | grep -q 'backfill' && printf '%s' "$MARK" | grep -q 'prod_ddl'; then
+  ok "every live approval is in the metadata marker"
+else
+  bad "the metadata marker lost a live approval: ${MARK:-<nothing written>}"
+fi
+rm -rf "$MS" "$MT"
+
+# An expired bypass is history, not permission. Written straight onto the
+# trace rather than through `emit`, because that is what the record of a
+# waiver that was live when it was written and has since lapsed looks like:
+# `emit` refuses a past-dated expiry on purpose, and the read side still has
+# to treat one as history rather than as a hole.
+python3 -I - "$BT" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1]) / "task" / "execution_trace.jsonl"
+p.parent.mkdir(parents=True, exist_ok=True)
+seq = 1
+if p.is_file():
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            seq = max(seq, int(json.loads(line).get("seq", 0)) + 1)
+        except Exception:
+            pass
+ev = {"ts": "2020-01-01T00:00:00+0000", "seq": seq, "phase": "M-1", "actor": "human",
+      "action": "gate_bypass_set",
+      "data": {"gate": "G3", "reason": "stale", "by": "nachuan",
+               "evidence": "HUM-3", "expires_at": "2020-01-01"}}
+with p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+PY
 BJ="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
   ok "an expired bypass does not apply"
@@ -2152,6 +2569,904 @@ if [ "$HONESTY" = "ok" ]; then
   ok "finalize: H6/H7, derived verification_level, unclear=reject, severity routing"
 else
   bad "finalize honesty checks: $HONESTY"
+fi
+
+# --- batch 4a · 证据按窗裁: seq 窗 / phase 窗 / 结论性 / 去重 ----------------
+# 证据不裁窗是假绿假红的系统源。一条陈旧的 pass 给新代码背书，一个 phase 借
+# 另一个 phase 的 action 过关，重复和失败的证据凑数——三处都是全 run 一锅数。
+WINDOW_A="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g07_verdict_external as g7
+from gates import g08_phase_sequence as g8
+from gates import g06_ac_completeness as g6
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G7 · 陈旧 pass 不得给后面背书。测试和审批都在 code_changed 之前，
+# 声称通过的 iteration_completed 在之后——那是旧代码的证据。
+stale = [
+    ev("test_run", "test", 1, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 2, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("code_changed", "dev", 3, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+]
+if g7.check(stale).passed:
+    bad.append("G7 let a pre-change test vouch for post-change code")
+
+# 同一条轨迹，证据在 code_changed 之后——这才是当前代码的证据，必须过。
+fresh = [
+    ev("code_changed", "dev", 1, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 3, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+]
+if not g7.check(fresh).passed:
+    bad.append("G7 refused a pass backed by post-change test and review")
+
+# plan_reviewed 是计划评审，不是工作通过声称——不该被要求 test_run + review 背书。
+plan_only = [
+    ev("plan_reviewed", "orchestrator", 1, phase="P2", verdict="approved",
+       findings_count=0, must_fix_count=0),
+]
+if not g7.check(plan_only).passed:
+    bad.append("G7 demanded test+review backing for a plan review")
+
+# G8 · phase 借用。P3 的 test_run 兼职 P4，P7 的 phase_completed 自证。
+borrow = [
+    ev("test_run", "test", 1, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=1, failed_count=0),
+    ev("phase_completed", "dev", 2, phase="P4"),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("handoff_enqueued", "dev", 4, phase="P6", next_agent="review",
+       reason="review it"),
+    ev("phase_completed", "finalize", 5, phase="P7"),
+]
+if g8.check(borrow).passed:
+    bad.append("G8 let P3 evidence satisfy P4 and phase_completed self-certify P7")
+
+# 每个 phase 自己出证据——这才是阶梯。
+own = [
+    ev("plan_drafted", "plan", 1, phase="P1", path="p.md", sections=3, ac_count=1),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=1, failed_count=0),
+    ev("review_verdict", "review", 4, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("handoff_enqueued", "dev", 6, phase="P6", next_agent="review",
+       reason="review it"),
+    ev("writeback", "finalize", 7, phase="P7", field="status_done",
+       value="done", target="multica", issue_id="K"),
+]
+if not g8.check(own).passed:
+    bad.append("G8 refused a ladder whose phases each carry their own evidence")
+
+# G6 · 证据要结论、去重、且在 PR 之前。两条失败 + 一条重复 + 一条 PR 之后补的
+# 凑成 ac_count=3，那是半交付被当整交付。
+plan = ev("plan_drafted", "dev", 1, phase="P1", path="p.md", sections=5, ac_count=3)
+fail1 = ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=1,
+           log_path="t.log", test_count=3, failed_count=3)
+fail2 = ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=1,
+           log_path="t.log", test_count=3, failed_count=3)
+pr = ev("pr_created", "dev", 4, phase="P6", url="https://x/pr/1",
+        target_branch="develop", source_branch="f", sha="abc")
+late = ev("test_run", "test", 5, phase="P3", cmd="pytest", exit_code=0,
+          log_path="t.log", test_count=3, failed_count=0)
+if g6.check([plan, fail1, fail2, pr, late]).passed:
+    bad.append("G6 counted failing and duplicate evidence and a post-PR backfill")
+
+# 三条真正结论、互不重复、都在 PR 之前——必须过。
+good = [
+    plan,
+    ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 3, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("pr_created", "dev", 5, phase="P6", url="https://x/pr/1",
+       target_branch="develop", source_branch="f", sha="abc"),
+]
+if not g6.check(good).passed:
+    bad.append("G6 refused three conclusive distinct pre-PR evidence points")
+
+# blocked_set ac_partial_needs_split 是明写的逃生口，不是装饰。
+blocked = [
+    plan, fail1, fail2,
+    ev("blocked_set", "dev", 4, phase="P7", reason_code="ac_partial_needs_split",
+       evidence="only 8 of 24 combos landed"),
+    ev("pr_created", "dev", 5, phase="P6", url="https://x/pr/1",
+       target_branch="develop", source_branch="f", sha="abc"),
+]
+if not g6.check(blocked).passed:
+    bad.append("G6 refused the documented ac_partial_needs_split escape")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_A" = "ok" ]; then
+  ok "windowed evidence: G7 seq / G8 phase / G6 conclusive+distinct+pre-PR"
+else
+  bad "windowed evidence (batch 4a): $WINDOW_A"
+fi
+
+# --- batch 4b · escalate 窗 / 撞墙收尾 / ctx 归属 --------------------------
+# escalate 是给「打到上限的那几次」的决定，不是整条轨迹的免检牌；撞墙收尾
+# 认得出工作；ctx 要认这一个 issue，工具进程不是待判角色。
+WINDOW_B="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g05_loop_breaker as g5
+from gates import g01_task_type as g1
+from gates import g17_ctx_coverage as g17
+from gates import verdict as vd
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G5 · 一次早期 escalate 不得永久关掉三振。它是给「已经打到上限的那几次」
+# 的决定，不是给整条轨迹的免检牌。
+early_escalate = [
+    ev("escalate_request", "orchestrator", 1, phase="P0", reason="infra_unavailable",
+       detail="runner is down"),
+    ev("iteration_completed", "dev", 2, phase="P5", verdict="fail", round=1),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="fail", round=2),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="fail", round=3),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="fail", round=4),
+    ev("iteration_completed", "dev", 6, phase="P5", verdict="fail", round=5),
+    ev("iteration_completed", "dev", 7, phase="P5", verdict="fail", round=6),
+]
+if g5.check(early_escalate).passed:
+    bad.append("G5 let an early escalate disarm three-strike for good")
+
+# 打到上限时才escalate——这是正确的决定，必须过。
+on_time = [
+    ev("iteration_completed", "dev", 1, phase="P5", verdict="fail", round=1),
+    ev("iteration_completed", "dev", 2, phase="P5", verdict="fail", round=2),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="fail", round=3),
+    ev("escalate_request", "dev", 4, phase="P7", reason="loop_limit",
+       detail="three strikes"),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="fail", round=4),
+]
+if not g5.check(on_time).passed:
+    bad.append("G5 refused an escalate raised at the limit")
+
+# attempt 字段不是整数时按 trace_writer 的口径忽略，不能炸门，也不能当数。
+mixed = [
+    ev("retry_attempt", "dev", 1, phase="P5", operation="uv sync", attempt=1),
+    ev("retry_attempt", "dev", 2, phase="P5", operation="uv sync", attempt="2"),
+    ev("retry_attempt", "dev", 3, phase="P5", operation="uv sync", attempt=True),
+]
+try:
+    r = g5.check(mixed)
+    if r.passed:
+        bad.append("G5 counted a bool attempt as a strike and passed")
+except Exception as exc:
+    bad.append(f"G5 crashed on a non-integer attempt: {exc!r}")
+
+# G1 · blocked/escalated 收尾是「认得出工作」的，不是 unknown。撞墙也是结论。
+blocked_run = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-1",
+       agent="dev", role="dev"),
+    ev("blocked_set", "dev", 2, phase="P7", reason_code="infra_unavailable",
+       evidence="no runner"),
+    ev("escalate_request", "orchestrator", 3, phase="P7", reason="loop_limit"),
+]
+if not g1.check(blocked_run).passed:
+    bad.append("G1 refused a blocked run as unidentified work")
+if g1.infer_task_type(blocked_run) == "unknown":
+    bad.append("G1 inferred unknown for a run that ended blocked")
+
+# verdict.py 是同一规则的第二份实现，两份必须同判。
+if vd.infer_task_type(blocked_run) != g1.infer_task_type(blocked_run):
+    bad.append("verdict.py and G1 disagree on the type of a blocked run")
+
+# 真的什么都没有——那才是 unknown。
+if g1.check([ev("context_read", "dev", 1, phase="P0", path="x")]).passed:
+    bad.append("G1 passed a trace with no identifying work at all")
+
+# G17 · ctx 要认这一个 issue，不是目录里第一份带 issue 键的 json。
+import json, tempfile, os
+from pathlib import Path as P
+td = tempfile.mkdtemp()
+os.makedirs(P(td) / "issue-context")
+other = {"issue": {"key": "QUANT-OTHER"}, "summary": {"per_agent": {}}, "agents": {}}
+mine = {"issue": {"key": "QUANT-901"}, "summary": {"per_agent": {}}, "agents": {}}
+(P(td) / "issue-context" / "a-other.json").write_text(json.dumps(other), encoding="utf-8")
+(P(td) / "issue-context" / "b-mine.json").write_text(json.dumps(mine), encoding="utf-8")
+
+work = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-901",
+       agent="dev", role="dev"),
+]
+doc = g17._find_ctx(td, work)
+if not doc or (doc.get("issue") or {}).get("key") != "QUANT-901":
+    bad.append("G17 picked up another issue's ctx document")
+
+# ocr 是二审进程，没有 ctx 段；判它「没写」是把工具当角色。dev 写了 judgement，
+# 所以这条红了就只能是 ocr 被点名。
+td2 = tempfile.mkdtemp()
+os.makedirs(P(td2) / "issue-context")
+wrote = {"issue": {"key": "QUANT-901"},
+         "summary": {"per_agent": {"dev": "changed a.py"}},
+         "agents": {"dev": {"notes": [{"text": "did the thing"}]}}}
+(P(td2) / "issue-context" / "mine.json").write_text(json.dumps(wrote), encoding="utf-8")
+ocr_verdict = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-901",
+       agent="dev", role="dev"),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("review_verdict", "ocr", 3, phase="P4", verdict="approved_with_caveats",
+       findings_count=4, must_fix_count=0),
+]
+r = g17.check(ocr_verdict, workspace=td2)
+if not r.passed:
+    bad.append(f"G17 demanded a ctx judgement from ocr: {r.evidence[:80]}")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_B" = "ok" ]; then
+  ok "windowed evidence: G5 escalate-at-the-limit / G1 blocked-identified / G17 issue+actor"
+else
+  bad "windowed evidence (batch 4b): $WINDOW_B"
+fi
+
+# --- batch 4c · merge 声明对照 / 送达关联 / 派工计数 / 分支按 PR ----------------
+# 声明要对照真的那一次 merge；送达要关联到这一单；一次 handoff 派一个任务；
+# 分支只要求删掉真合掉的那条。
+WINDOW_C="$(python3 -I - <<'PY'
+
+import sys, json
+sys.path.insert(0, ".")
+from gates import g02_pr_lifecycle as g2
+from gates import g20_dispatch_mention as g20
+from gates import g23_assignment_dispatched as g23
+from gates import g27_branch_cleaned as g27
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+pr = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+        target_branch="develop", source_branch="f", sha="abc")
+test = ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+          log_path="t", test_count=1, failed_count=0)
+
+# G2 · #49 phase_completed 自证不是 PR 之后的实证。
+if g2.check([pr, ev("phase_completed", "dev", 2, phase="P7")]).passed:
+    bad.append("G2 let a bare phase_completed stand as post-PR evidence")
+
+# G2 · #145 规范收尾 status_done=done / issue_status=done 是 merge 声明。
+for fld in ("status_done", "issue_status"):
+    wb = ev("writeback", "finalize", 3, phase="P7", field=fld, value="done",
+            target="multica", issue_id="K")
+    if g2.check([pr, test, wb]).passed:
+        bad.append(f"G2 did not treat {fld}=done as a merge claim")
+
+# G2 · #146 没有 pr_created 也要跑 merge 声明规则。
+wb_sha = ev("writeback", "finalize", 1, phase="P7", field="merge_commit_sha",
+            value="deadbeef", target="multica", issue_id="K")
+if g2.check([wb_sha]).passed:
+    bad.append("G2 skipped the merge-claim rule when there is no pr_created")
+
+# G2 · #147 声明要对照真的那一次 merge，不是「有过一次 merge」。
+pr_a = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+          target_branch="develop", source_branch="a", sha="aaa")
+merged_b = ev("pr_merged", "orchestrator", 2, phase="P7", url="https://x/pr/2",
+              merge_commit_sha="bbb")
+claim_a = ev("writeback", "dev", 3, phase="P7", field="merge_commit_sha",
+             value="aaa", target="multica", issue_id="K")
+if g2.check([pr_a, merged_b, claim_a, test]).passed:
+    bad.append("G2 accepted a merge sha of a PR that never merged")
+
+# 对照上了就必须过。
+merged_a = ev("pr_merged", "orchestrator", 4, phase="P7", url="https://x/pr/1",
+              merge_commit_sha="aaa")
+if not g2.check([pr_a, merged_b, test, merged_a, claim_a]).passed:
+    bad.append("G2 refused a merge sha that matches a real pr_merged")
+
+# G20 · #107 无 comment id 时，别处的 writeback 不得替这一单送达；
+#        #3 子串不算精确。
+h1 = ev("handoff_enqueued", "orchestrator", 1, phase="P6", next_agent="dev",
+        reason="do it")
+unrelated = ev("writeback", "plan", 2, phase="P7", field="comment",
+               value="totally-unrelated-note", target="multica", issue_id="K")
+if g20.check([h1, unrelated]).passed:
+    bad.append("G20 let an unrelated writeback deliver a handoff")
+mine = ev("writeback", "orchestrator", 2, phase="P7", field="comment",
+          value="c9", target="multica", issue_id="K")
+if not g20.check([h1, mine]).passed:
+    bad.append("G20 refused the dispatcher's own delivery writeback")
+
+h2 = ev("handoff_enqueued", "orchestrator", 1, phase="P6", next_agent="dev",
+        reason="do it", comment="beef")
+sub = ev("writeback", "plan", 2, phase="P7", field="comment",
+         value="dead-beef-cafe-unrelated", target="multica", issue_id="K")
+if g20.check([h2, sub]).passed:
+    bad.append("G20 let a substring match count as delivery")
+
+exact = ev("writeback", "plan", 2, phase="P7", field="comment", value="beef",
+           target="multica", issue_id="K")
+if not g20.check([h2, exact]).passed:
+    bad.append("G20 refused an exact comment-id delivery")
+
+# G23 · #111 一次 handoff 不得替两个任务派工；分配之前的 handoff 不算。
+alloc = ev("writeback", "plan", 5, phase="P1", field="assignment",
+           value=json.dumps({"items": [
+               {"task": "T1", "agent": "dev", "brief_ref": "b1"},
+               {"task": "T2", "agent": "dev", "brief_ref": "b2"},
+           ]}), target="multica", issue_id="K")
+one_hand = ev("handoff_enqueued", "orchestrator", 6, phase="P6",
+              next_agent="dev", reason="go")
+if g23.check([alloc, one_hand]).passed:
+    bad.append("G23 let one handoff dispatch two tasks")
+
+early_hand = ev("handoff_enqueued", "orchestrator", 1, phase="P6",
+                next_agent="dev", reason="go")
+if g23.check([early_hand, alloc]).passed:
+    bad.append("G23 counted a handoff from before the allocation")
+
+two_hands = [
+    ev("handoff_enqueued", "orchestrator", 6, phase="P6", next_agent="dev",
+       reason="go"),
+    ev("handoff_enqueued", "orchestrator", 7, phase="P6", next_agent="dev",
+       reason="and go"),
+]
+if not g23.check([alloc] + two_hands).passed:
+    bad.append("G23 refused two handoffs for two tasks")
+
+# G23 · #112 坏掉的 assignment 是发现，不是静默跳过。
+broken = ev("writeback", "plan", 1, phase="P1", field="assignment",
+            value="{not json", target="multica", issue_id="K")
+r = g23.check([broken])
+if r.passed:
+    bad.append("G23 silently skipped a malformed assignment and passed")
+
+# G27 · #113 只要求删掉「真合掉的那条」的分支。
+pr1 = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+         target_branch="develop", source_branch="feat/one", sha="a")
+pr2 = ev("pr_created", "dev", 2, phase="P6", url="https://x/pr/2",
+         target_branch="develop", source_branch="feat/two", sha="b")
+merged1 = ev("pr_merged", "finalize", 3, phase="P7", url="https://x/pr/1",
+             merge_commit_sha="m1")
+del1 = ev("branch_deleted", "finalize", 4, phase="P7", branch="feat/one",
+          url="https://x/pr/1")
+r = g27.check([pr1, pr2, merged1, del1])
+if not r.passed:
+    bad.append("G27 requires every created branch deleted once any PR merges: "
+               + r.evidence[:70])
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_C" = "ok" ]; then
+  ok "windowed evidence: G2 merge-identity / G20 correlate / G23 count / G27 by-PR"
+else
+  bad "windowed evidence (batch 4c): $WINDOW_C"
+fi
+
+# --- batch 4d · 章在证据之后 / 被取代的不计 / 取最新 ----------------------
+# phase_completed 不能先盖章后干活；data.phase 胡写不得跳过检查；被重规划
+# 取代的 plan、被改口的评审、被补上的 todo，都按最新的那一次算。
+WINDOW_D="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g04_checklist_completeness as g4
+from gates import g16_plan_feasibility as g16
+from gates import finalize as fin
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G4 · #88 phase_completed 先、证据后 —— 橡皮章，等活干完了再补章。
+r = g4.check([
+    ev("phase_completed", "dev", 1, phase="P2"),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+])
+if r.passed:
+    bad.append("G4 accepted evidence written after phase_completed")
+
+# 证据在先，章在后 —— 这才对。
+r = g4.check([
+    ev("code_changed", "dev", 1, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("phase_completed", "dev", 2, phase="P2"),
+])
+if not r.passed:
+    bad.append("G4 refused evidence that preceded phase_completed")
+
+# G4 · #148 data.phase 是胡写的，整条检查被跳过。event 自己的 phase 才是准的。
+bogus = {"action": "phase_completed", "actor": "dev", "phase": "P2", "seq": 1,
+         "data": {"phase": "xx", "duration_sec": 1}}
+if g4.check([bogus]).passed:
+    bad.append("G4 skipped the whole check on a bogus data.phase")
+
+# G16 · #154 被取代的 plan 不该再被计。补救是重规划，而重规划留着旧事件。
+r = g16.check([
+    ev("plan_finalized", "plan", 1, phase="P1", delivery_mode="bogus",
+       recommended_mode="x", total_estimate_min=10, iteration_count=1),
+    ev("plan_finalized", "plan", 2, phase="P1",
+       delivery_mode="complete_single_turn",
+       recommended_mode="complete_single_turn", total_estimate_min=30,
+       iteration_count=1),
+])
+if not r.passed:
+    bad.append("G16 graded a superseded plan_finalized: " + r.evidence[:70])
+
+# finalize · #34 verification_level 也要按「每个来源取最新」。改过口的评审
+# 不得让后来的 full 成立。
+overturned = ev("review_verdict", "review", 1, phase="P4", verdict="approved",
+                findings_count=0, must_fix_count=0)
+later_no = ev("review_verdict", "review", 2, phase="P4", verdict="needs_changes",
+              findings_count=2, must_fix_count=2)
+test = ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=0,
+          log_path="l", test_count=1, failed_count=0)
+level, note = fin.verification_level([overturned, later_no, test])
+if level == "full":
+    bad.append(f"verification_level called an overturned review full ({note})")
+
+# 改口之后又批回来 —— 取最新，必须是 full。
+reapproved = ev("review_verdict", "review", 4, phase="P4", verdict="approved",
+                findings_count=0, must_fix_count=0)
+level2, _ = fin.verification_level([overturned, later_no, test, reapproved])
+if level2 != "full":
+    bad.append(f"verification_level refused a re-approved review: {level2}")
+
+# finalize · #125 H6 取的是历史并集，todo 一开就永远关不上。
+open_then_closed = [
+    ev("writeback", "plan", 1, phase="P1", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+       target="K", issue_id="K"),
+    ev("writeback", "dev", 2, phase="P7", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":"docs/vol.md"}]',
+       target="K", issue_id="K"),
+]
+r = fin.check_kb_writeback_complete(open_then_closed, use_gh=False)
+if not r.get("passed"):
+    bad.append("H6 never closed a todo the later writeback filled in: "
+               + str(r.get("evidence"))[:70])
+
+# 真开着的还得红。
+still_open = [
+    ev("writeback", "plan", 1, phase="P1", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+       target="K", issue_id="K"),
+]
+r = fin.check_kb_writeback_complete(still_open, use_gh=False)
+if r.get("passed"):
+    bad.append("H6 passed a todo nobody filled in")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_D" = "ok" ]; then
+  ok "windowed evidence: G4 ordering+data.phase / G16 latest plan / finalize latest verdict+todo"
+else
+  bad "windowed evidence (batch 4d): $WINDOW_D"
+fi
+
+# --- batch 5a · 证据写入的健壮性 ------------------------------------------
+# 一个坏字节不得打死所有门；action 不是字符串时 checker 要报伤不能自己炸；
+# 巨大 seq 不得 OOM；上限按字节不按字符。
+BT5="$(mktemp -d)"
+WINDOW_E="$(BT5="$BT5" python3 -I - <<'PY'
+
+import sys, json, os
+sys.path.insert(0, ".")
+from pathlib import Path
+from tools import trace_writer as tw
+
+bad = []
+td = Path(os.environ.get("BT5", "/tmp/tw-batch5"))
+td.mkdir(parents=True, exist_ok=True)
+tracedir = td / "task"
+tracedir.mkdir(exist_ok=True)
+p = tracedir / "execution_trace.jsonl"
+
+# #180 一个坏字节不得打死整个读取。坏行跳过，好行照读——这是 read_trace
+# 自己写的承诺（「one bad line must not blind every gate」），只是
+# read_text 严格解码在承诺兑现之前就先炸了。
+good = ('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":"task_started",'
+        '"data":{"issue_key":"K","agent":"dev","role":"dev"}}\n').encode("utf-8")
+bad_byte = b'{"ts":"t","seq":2,"phase":"P0","actor":"dev","action":"context_read","data":{"path":"\xff\xfe"}}\n'
+p.write_bytes(good + bad_byte)
+try:
+    evs = tw.read_trace(p)
+    if len(evs) < 1:
+        bad.append(f"#180 read_trace dropped the good line too: {len(evs)}")
+except Exception as exc:
+    bad.append(f"#180 read_trace raised {type(exc).__name__} on one bad byte")
+
+# check_trace 同样不许炸——它要报伤，不是跟着一起瞎。
+try:
+    probs = tw.check_trace(p)
+    kinds = {q.get("kind") for q in probs}
+    if not probs:
+        bad.append("#180 check_trace saw no damage in a trace with a bad byte")
+except Exception as exc:
+    bad.append(f"#180 check_trace raised {type(exc).__name__} on one bad byte")
+
+# #181 action 不是字符串时，checker 要报伤，不能自己 TypeError。
+p.write_text('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":["x"],"data":{}}\n',
+             encoding="utf-8")
+try:
+    probs = tw.check_trace(p)
+    if not any(q.get("kind") for q in probs):
+        bad.append("#181 check_trace saw no problem in an action=[] line")
+except Exception as exc:
+    bad.append(f"#181 check_trace raised {type(exc).__name__} on action=[]")
+
+# #182 一个巨大的 seq 不得让 list(range(...)) 把内存吃光。gap 检查要按
+# 「实际出现的 seq」而不是按数值区间铺开。
+p.write_text('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":"task_started",'
+             '"data":{"issue_key":"K","agent":"dev","role":"dev"}}\n'
+             '{"ts":"t","seq":999999999,"phase":"P0","actor":"dev","action":"context_read",'
+             '"data":{"path":"x"}}\n', encoding="utf-8")
+import resource
+try:
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    probs = tw.check_trace(p)
+    after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    grew = after - before
+    if grew > 200_000:  # >200MB resident growth
+        bad.append(f"#182 check_trace grew {grew}KB RSS on a large seq")
+    if not any(q.get("kind") == "seq_gap" for q in probs):
+        bad.append("#182 check_trace did not report the seq gap")
+except Exception as exc:
+    bad.append(f"#182 check_trace raised {type(exc).__name__} on a large seq")
+
+# #221 上限是字节，不是字符。16K 个中文字 = 48K 字节，不该从 16K 的缝里漏过去。
+payload = {"field": "note", "value": "中" * 8000,
+           "target": "multica", "issue_id": "K"}
+n_chars = len(json.dumps(payload, ensure_ascii=False))
+n_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+if n_bytes > tw.MAX_DATA_BYTES >= n_chars:
+    try:
+        tw._validate_event("P7", "dev", "writeback", payload, strict=True)
+        bad.append(f"#221 accepted {n_bytes} bytes because len() said {n_chars} chars")
+    except tw.TraceError:
+        pass  # correctly refused
+    except Exception as exc:
+        bad.append(f"#221 raised the wrong error: {type(exc).__name__}")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+rm -rf "$BT5"
+if [ "$WINDOW_E" = "ok" ]; then
+  ok "trace_writer survives a bad byte, a non-string action, a large seq; limits by bytes"
+else
+  bad "trace_writer robustness (batch 5a): $WINDOW_E"
+fi
+
+# --- batch 5b · 二审结论可信 ---------------------------------------------
+# 「读不出报告」不是「零发现」；上一轮的报告不是本次结论；未知 severity 不
+# 降级；一条 finding 只算一次；事件要记所审 range；工具故障不是策略拒绝。
+TPRB_PY="$(mktemp)"
+cat > "$TPRB_PY" <<'PY'
+import sys, json, os, subprocess, tempfile, shutil
+from pathlib import Path
+
+bad = []
+TPR = Path("bin/third-party-review").resolve()
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"
+(ws / "task").mkdir(parents=True)
+repo = td / "repo"
+repo.mkdir()
+(repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+# A fake `ocr`: writes whatever the fixture says, so the script's whole path
+# runs without a network or an LLM.
+fakebin = td / "bin"
+fakebin.mkdir()
+ocr = fakebin / "ocr"
+ocr.write_text("""#!/usr/bin/env bash
+OUT=""
+REPO=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) OUT="${2:-}"; shift 2 ;;
+    --repo)   REPO="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$FAKE_OCR_FAIL" ]; then
+  echo "fake ocr: simulated tool failure" >&2
+  exit 3
+fi
+if [ -n "$FAKE_OCR_NOWRITE" ]; then
+  exit 0
+fi
+printf '%s' "$FAKE_OCR_JSON" > "$OUT"
+printf '%s' "$REPO" > "$FAKE_OCR_REPO_SEEN"
+exit 0
+""", encoding="utf-8")
+ocr.chmod(0o755)
+
+def run(args, env=None):
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["FAKE_OCR_REPO_SEEN"] = str(td / "repo-seen")
+    if env:
+        e.update(env)
+    return subprocess.run(["bash", str(TPR)] + args, capture_output=True,
+                          text=True, env=e, cwd=str(repo))
+
+def trace_events():
+    tr = ws / "task" / "execution_trace.jsonl"
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def verdict_event():
+    for ev in reversed(trace_events()):
+        if ev.get("action") == "review_verdict":
+            return ev
+    return None
+
+def reset_trace():
+    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+
+# #29 A report whose findings key is unreadable is a tooling error, not an
+# empty review. "Could not parse" and "found nothing" are two facts.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"findings": [{"severity": "critical"}]}'})
+if r.returncode != 2:
+    bad.append(f"#29 an unreadable findings key exited {r.returncode}, expected 2")
+
+# A genuinely empty review records an approval.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": []}'})
+ev = verdict_event()
+if r.returncode != 0:
+    bad.append(f"#29 an empty review exited {r.returncode}, expected 0")
+elif not ev or (ev.get("data") or {}).get("verdict") not in ("approved", "approved_with_caveats"):
+    bad.append(f"#29 an empty review did not record an approval: {(ev or {}).get('data')}")
+
+# #108 ocr succeeds but writes no report: the previous round's report is still
+# on disk and must not be graded as this round's conclusion.
+reset_trace()
+(ws / "task" / "ocr-report.json").write_text(
+    '{"comments": [{"severity": "critical", "category": "bug"}]}', encoding="utf-8")
+r = run([], env={"FAKE_OCR_NOWRITE": "1"})
+ev = verdict_event()
+if r.returncode != 2 or ev is not None:
+    bad.append(f"#108 a run that wrote no report exited {r.returncode} and recorded {ev}")
+(ws / "task" / "ocr-report.json").unlink(missing_ok=True)
+
+# #110 An unclassifiable severity must not be downgraded to low. A finding this
+# harness cannot place is a blocking one until someone maps it.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": [{"severity": "blocker", "category": "bug"}]}'})
+ev = verdict_event()
+d = (ev or {}).get("data") or {}
+if r.returncode == 0 or d.get("verdict") in ("approved", "approved_with_caveats"):
+    bad.append(f"#110 an unknown severity read as approved (rc={r.returncode}, data={d})")
+
+# #111 One finding is one finding. Counting it as a blocking severity and again
+# as a blocking category produced must_fix_count > findings_count.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": [{"severity": "critical", "category": "security"}]}'})
+d = (verdict_event() or {}).get("data") or {}
+if d.get("must_fix_count", 0) > d.get("findings_count", 0):
+    bad.append(f"#111 must_fix_count {d.get('must_fix_count')} > findings_count {d.get('findings_count')}")
+
+# #112 The event records which revision was reviewed, so a conclusion cannot be
+# attached to a different one.
+reset_trace()
+r = run(["--from", "main", "--to", "feature"],
+        env={"FAKE_OCR_JSON": '{"comments": []}'})
+d = (verdict_event() or {}).get("data") or {}
+if not (d.get("reviewed_from") or d.get("reviewed_to") or d.get("reviewed_commit")):
+    bad.append(f"#112 review_verdict records no range/head: {sorted(d)}")
+
+# #106 A truncated value flag is a usage error (2), not "the second opinion
+# refused the change" (1).
+r = run(["--from"])
+if r.returncode != 2:
+    bad.append(f"#106 a truncated --from exited {r.returncode}, expected 2")
+
+# #109 An ocr tool failure is a tooling error (2), not a policy refusal (1).
+reset_trace()
+r = run([], env={"FAKE_OCR_FAIL": "1"})
+if r.returncode != 2:
+    bad.append(f"#109 an ocr tool failure exited {r.returncode}, expected 2")
+
+# #109 (the other half) A report that is not valid JSON is a tooling error.
+# An uncaught json.loads exited 1, which the contract calls "the second
+# opinion refused the change" -- a tool fault read as a policy decision.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": "{not json"})
+if r.returncode != 2:
+    bad.append(f"#109 an unparseable report exited {r.returncode}, expected 2")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+TPRB="$(python3 -I "$TPRB_PY")"
+rm -f "$TPRB_PY"
+if [ "$TPRB" = "ok" ]; then
+  ok "third-party-review: unreadable report, stale report, unknown severity, double-count, range, exit codes"
+else
+  bad "third-party-review (batch 5b): $TPRB"
+fi
+
+# --- batch 5c · 交付证据写准 ------------------------------------------------
+# 标题是必填的不能同时当证据；## 结论 查全文；/note 不是送达；--delegate 是
+# 派工要发 handoff_enqueued；成员回来关掉上一单；轨迹写进 workspace 不是 cwd。
+PC_PY="$(mktemp)"
+cat > "$PC_PY" <<'PY'
+import sys, json, os, subprocess, tempfile, shutil
+from pathlib import Path
+
+bad = []
+ROOT = Path(".").resolve()
+PC = ROOT / "bin" / "post-comment"
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"
+ws.mkdir()
+repo = td / "repo"
+repo.mkdir()
+
+fakebin = td / "bin"
+fakebin.mkdir()
+(fakebin / "multica").write_text("""#!/usr/bin/env bash
+if [ "$1" = "issue" ] && [ "$2" = "comment" ] && [ "$3" = "add" ]; then
+  echo "comment-uuid-1"; exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "get" ]; then
+  echo '{"identifier":"QUANT-901","key":"QUANT-901","id":"QUANT-901","title":"t"}'
+  exit 0
+fi
+exit 0
+""", encoding="utf-8")
+(fakebin / "multica").chmod(0o755)
+
+(fakebin / "ctx").write_text("""#!/usr/bin/env bash
+STATE_FILE="$FAKE_CTX_STATE"
+CMD="$1"; shift
+case "$CMD" in
+  get)
+    STATE=""; [ -f "$STATE_FILE" ] && STATE="$(cat "$STATE_FILE")"
+    printf '{"key":"QUANT-901","id":"QUANT-901","state":"%s"}\n' "${STATE:-}"
+    exit 0 ;;
+  state)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --state) printf '%s' "${2:-}" > "$STATE_FILE"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+""", encoding="utf-8")
+(fakebin / "ctx").chmod(0o755)
+
+(fakebin / "mention").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+(fakebin / "mention").chmod(0o755)
+
+def run(args, body, agent="Dev"):
+    bodyf = td / "body.md"
+    bodyf.write_text(body, encoding="utf-8")
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["FAKE_CTX_STATE"] = str(td / "ctx-state.json")
+    return subprocess.run(
+        ["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
+         "--agent", agent] + args,
+        capture_output=True, text=True, env=e, cwd=str(repo))
+
+def trace_events():
+    tr = ws / "task" / "execution_trace.jsonl"
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def reset():
+    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    (td / "ctx-state.json").unlink(missing_ok=True)
+
+# #24 The mandatory `## 结论` heading is Chinese. Counting the whole body means
+# a terminal comment whose reasoning is English always passes. The heading is
+# required, so it cannot also be the evidence for "this is in Chinese".
+reset()
+r = run(["--terminal"], "## 结论\nLGTM\n\nLooks fine.\n")
+if r.returncode == 0:
+    bad.append("#24 a terminal comment whose only Chinese is the required heading passed: " + r.stderr.strip()[-90:])
+
+reset()
+r = run(["--terminal"], "## 结论\n代码改完了，测试通过。\n")
+if r.returncode != 0:
+    bad.append("#24 real Chinese reasoning was refused: " + r.stderr.strip()[-90:])
+
+# #205 The non-terminal prohibition on `## 结论` is about the body, not line 1.
+reset()
+r = run([], "Dispatch to Dev.\n## 结论\nall done\n")
+if r.returncode == 0:
+    bad.append("#205 a non-terminal comment carried a heading on line 2: " + r.stderr.strip()[-90:])
+
+# #25 A /note wakes nobody, so it is not a delivery. A delivery writeback for
+# it fed G20's "the handoff reached the issue" check.
+reset()
+r = run(["--note"], "just a record, nobody mentioned here\n")
+actions = [e.get("action") for e in trace_events()]
+if "writeback" in actions:
+    bad.append(f"#25 a --note emitted a delivery writeback: {actions} (rc={r.returncode} {r.stderr.strip()[-60:]})")
+
+# #26 `--delegate` is a dispatch. G20/G23 read `handoff_enqueued`; the script
+# only wrote ctx state and a log entry, so a real dispatch read as "no
+# dispatch in this run" and G20 passed without inspecting anything.
+reset()
+r = run(["--delegate", "Dev"],
+        "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+actions = [e.get("action") for e in trace_events()]
+if "handoff_enqueued" not in actions:
+    bad.append(f"#26 --delegate emitted no handoff_enqueued: {actions}")
+
+# #27 The delegate's state is set in_progress and nothing in the sanctioned
+# path clears it, so every later dispatch to that agent is refused. The member
+# showing up again is what closes the previous one.
+reset()
+run(["--delegate", "Dev"],
+    "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+run([], "Done, moving on.\n", agent="Dev")     # the delegate reports back
+r = run(["--delegate", "Dev"],
+        "Another one, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+if r.returncode != 0:
+    bad.append("#27 a second delegation was refused by a state nothing clears: "
+               + r.stderr.strip()[-90:])
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+PCB="$(python3 -I "$PC_PY")"
+rm -f "$PC_PY"
+if [ "$PCB" = "ok" ]; then
+  ok "post-comment: heading-as-evidence, note-is-not-delivery, delegate-is-a-handoff, state clears, workspace"
+else
+  bad "post-comment evidence (batch 5c): $PCB"
 fi
 
 # End to end: a close-out that claims no code delivery while a merge landed is

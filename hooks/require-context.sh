@@ -8,6 +8,14 @@
 #
 # Scope: only runs Multica started on an issue. A chat session has no issue_id
 # in the task-context marker, so Mika's conversations are untouched.
+#
+# Why there is no `onFailure: "block"` on this hook: that key is real
+# (Claude Code v2.1.295+, `command`/`http` hooks), and it is what makes a
+# *PreToolUse* timeout fail closed — `hooks/guard-mention.sh` relies on it.
+# It has **no effect on `Stop`**, so a timeout here is fail-open whatever the
+# settings say. That is deliberate: a Stop hook that blocks forever with no way
+# out is worse than a run that ends without a log entry, which is what the
+# circuit breaker below is for. Do not add the key expecting it to gate this.
 set -euo pipefail
 
 # A Stop hook that crashes must not wedge the turn: allow and say so. The

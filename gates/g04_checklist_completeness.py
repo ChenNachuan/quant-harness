@@ -48,16 +48,39 @@ def check(events: list[dict], workspace=None) -> GateResult:
 
     for done in events_with(events, "phase_completed"):
         data = done.get("data") or {}
-        phase = data.get("phase") or done.get("phase")
+        # The event's own `phase` is the validated one; `data.phase` is not
+        # checked by trace_writer at all. A mismatch used to `continue` past
+        # the whole check -- a rubber stamp that dodges inspection by lying
+        # about which phase it is stamping.
+        phase = done.get("phase")
+        claimed = data.get("phase")
+        if claimed is not None and claimed != phase:
+            problems.append(
+                f"phase_completed at seq {done.get('seq')} says phase "
+                f"{claimed!r} in its data but is recorded as {phase!r}"
+            )
         if phase not in COMPLETABLE:
             continue
-        in_phase = [e for e in events
-                    if e.get("phase") == phase and e.get("action") != "phase_completed"]
+        # Evidence must already have existed when the phase was closed.
+        # Scanning the whole phase let the work happen afterwards and the
+        # stamp go on first -- which is the opposite of what this gate's own
+        # hint says to do.
+        done_seq = done.get("seq")
+        in_phase = []
+        for e in events:
+            if e.get("phase") != phase or e.get("action") == "phase_completed":
+                continue
+            s = e.get("seq")
+            if (isinstance(done_seq, int) and isinstance(s, int)
+                    and not isinstance(done_seq, bool) and not isinstance(s, bool)
+                    and s > done_seq):
+                continue
+            in_phase.append(e)
         allowed = set(EVIDENCE_ACTIONS[phase])
         if not any(e.get("action") in allowed for e in in_phase):
             problems.append(
                 f"phase {phase} marked completed at seq {done.get('seq')} "
-                f"but contains none of {sorted(allowed)}"
+                f"but had none of {sorted(allowed)} before that"
             )
         if data.get("duration_sec") is not None:
             try:

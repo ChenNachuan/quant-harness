@@ -187,17 +187,44 @@ fi
 if [ "$METADATA" -eq 1 ]; then
   MC="$(find_multica)"
   # `archery_approvals` is the key the issue record already uses for this
-  # class of sign-off, so keep one name rather than inventing a second.
-  MARK="$(python3 -I -c '
-import json, sys
-print(json.dumps({
-    "operation": sys.argv[1], "by": sys.argv[2], "reason": sys.argv[3],
-    "ticket": sys.argv[4], "expires_at": sys.argv[5],
-}, ensure_ascii=False))
-' "$OPERATION" "$BY" "$REASON" "$TICKET" "$EXPIRES")"
+  # class of sign-off, so keep one name rather than inventing a second. The
+  # *value* carries every approval now in force, not just this one: metadata
+  # is an upsert, and a single object made a second grant erase the first from
+  # the only place a person looks.
+  #
+  # `bin/mc metadata` exposes no read, so the value is projected back out of
+  # the trace this command has just appended to. The trace is the fact; this
+  # is its snapshot, which is what issue metadata is for.
+  MARK="$(python3 -I - "$WORKSPACE" "$HERE/.." <<'PY'
+import datetime, json, sys
+from pathlib import Path
+ws, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root / "tools"))
+import trace_writer as tw  # noqa: E402
+
+today = datetime.datetime.now(datetime.timezone.utc).date()
+live = {}
+for e in tw.read_trace(tw.trace_path(ws)):
+    if e.get("action") != "prod_op_approved" or e.get("actor") != tw.HUMAN_ACTOR:
+        continue
+    d = e.get("data") or {}
+    op = str(d.get("operation") or "")
+    if not op:
+        continue
+    try:
+        day = datetime.date.fromisoformat(str(d.get("expires_at")))
+    except (TypeError, ValueError):
+        continue
+    if day < today:
+        continue
+    live[op] = {"by": d.get("by"), "reason": d.get("reason"),
+                "ticket": d.get("ticket"), "expires_at": d.get("expires_at")}
+print(json.dumps(live, ensure_ascii=False, sort_keys=True))
+PY
+)" || die "could not project the live approvals out of the trace"
   if ! "$MC" issue metadata set "$ISSUE" --key archery_approvals --value "$MARK" >/dev/null 2>&1; then
     echo "prod-approve: recorded in the trace, but metadata write failed" >&2
-    echo "              run: $MC issue metadata set $ISSUE --key archery_approvals --value '<json>'" >&2
+    echo "              run: $MC issue metadata set $ISSUE --key archery_approvals --value $(printf '%q' "$MARK")" >&2
     exit 1
   fi
 fi
