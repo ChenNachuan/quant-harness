@@ -35,7 +35,7 @@ from gates._lib import (  # noqa: E402
     BOUNCE_TARGETS,
     Case,
     GateResult,
-    assemble_prompt,
+    owner_gate_claim,
     iter_agent_dirs,
     iter_gate_modules,
     run_cli,
@@ -133,7 +133,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
     prompts: dict[str, str] = {}
     for d in iter_agent_dirs():
         try:
-            prompts[d.name] = assemble_prompt(d)
+            prompts[d.name] = owner_gate_claim(d)
         except Exception as exc:  # noqa: BLE001 - a broken template is a finding
             problems.append(f"cannot assemble prompt for {d.name}: {exc}")
 

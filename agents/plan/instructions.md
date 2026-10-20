@@ -81,3 +81,4 @@ allocated. **The plan is in metadata, not in the comment.** Cap: 1200 bytes.
 
 If the issue is too vague to plan — no acceptance criteria, or criteria
 nobody could check — say so and hand back rather than inventing a plan.
+

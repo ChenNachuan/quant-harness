@@ -3584,6 +3584,65 @@ else
   bad "gate remedies (batch 7): $RX"
 fi
 
+# --- G11/G12 判的是本角色自己的声明，不是共享前缀 ---------------------
+# 前缀把 29 道门列给每个人，判拼装 prompt 就人人已接线。对象是 seat 自己的
+# gates: 声明；G11 管「提到没有」，G12 管「有没有可抄可跑的调用」。
+GW_PY="$(mktemp)"
+cat > "$GW_PY" <<'PY'
+
+import sys, tempfile, shutil
+sys.path.insert(0, ".")
+from pathlib import Path
+from gates import g11_no_orphan_gates as g11
+from gates import g12_gates_wired as g12
+from gates._lib import owner_gate_claim, owner_brief
+
+bad = []
+td = Path(tempfile.mkdtemp())
+
+# The shared prefix lists all 29 gates for everybody. Grading the *assembled*
+# prompt made every owner read as wired for every gate it owns -- the false
+# green this whole pair of gates exists to refuse. The object is the seat's
+# own claim now.
+role = td / "agents" / "dev"
+role.mkdir(parents=True)
+(role / "agent.yaml").write_text("name: dev\n", encoding="utf-8")
+(role / "instructions.md").write_text("Just do the work.\n", encoding="utf-8")
+
+claim = owner_gate_claim(role)
+if g11._cited(claim, "G1", "gates.g01_task_type"):
+    bad.append("a brief that names nothing counts as citing G1")
+if g11._cited("the shared prefix says run G10 and G11", "G1", "gates.g01_task_type"):
+    bad.append("G1 is cited by the text G10 — a whole-token match must not see it")
+
+# A seat that claims its gates in agent.yaml is cited.
+(role / "agent.yaml").write_text("name: dev\ngates: [G1, G2, G3]\n", encoding="utf-8")
+claim = owner_gate_claim(role)
+if not g11._cited(claim, "G1", "gates.g01_task_type"):
+    bad.append("a structured gates: claim is not read as a citation")
+if not g11._cited(claim, "G3", "gates.g03_metadata_writeback"):
+    bad.append("G3 in a gates: claim is not read as a citation")
+
+# G12: naming a gate in prose is not invoking it. That division is the point —
+# G11 owns "is it mentioned", G12 owns "is there a command you can copy".
+if g12._invoked("I run G1 and check G2", "G1", "gates.g01_task_type"):
+    bad.append("G12 counted prose as an invocation")
+if not g12._invoked("run `python3 gates/g01_task_type.py --workspace .`", "G1",
+                    "gates.g01_task_type"):
+    bad.append("G12 did not count a real command as an invocation")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+GW="$(python3 -I "$GW_PY")"
+rm -f "$GW_PY"
+if [ "$GW" = "ok" ]; then
+  ok "G11/G12 grade the seat's own claim, not the shared prefix"
+else
+  bad "G11/G12 wiring (structural): $GW"
+fi
+
 # End to end: a close-out that claims no code delivery while a merge landed is
 # a wash-trade, and it bounces to the orchestrator — not to whoever happens to
 # be next in the list.

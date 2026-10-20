@@ -423,6 +423,48 @@ def prompt_tiers(agent_dir: Path) -> list[str]:
     return [str(t) for t in tiers]
 
 
+def owner_gate_claim(agent_dir: Path) -> str:
+    """The seat's own `gates:` claim from agent.yaml, plus its brief.
+
+    The shared prefix lists all 29 gates for everybody, so grading the
+    assembled prompt made every owner read as wired. This is the per-role
+    claim: a structured list in the role's own agent.yaml, and whatever the
+    brief says on top.
+    """
+    parts: list[str] = []
+    y = agent_dir / "agent.yaml"
+    if y.is_file():
+        text = y.read_text(encoding="utf-8")
+        grab = False
+        for line in text.splitlines():
+            if line.startswith("gates:"):
+                parts.append(line)
+                grab = line.rstrip().endswith("[") or line.rstrip().endswith(":")
+                continue
+            if grab:
+                if line.startswith((" ", "\t", "-", "#")):
+                    parts.append(line)
+                    continue
+                grab = False
+    parts.append(owner_brief(agent_dir))
+    return "\n".join(parts)
+
+
+def owner_brief(agent_dir: Path) -> str:
+    """The role's own instructions, with no shared prefix.
+
+    `assemble_prompt` is prefixes + this file, and the prefixes are shared by
+    every role. G11/G12 grading the assembled result meant the bulk gate list
+    in `_prefix.core.md` cited all 29 gates for everybody, and every owner read
+    as wired. What those two gates own is what *this* role says about the
+    gates -- which is this file and nothing else.
+    """
+    p = agent_dir / "instructions.md"
+    if not p.is_file():
+        return ""
+    return p.read_text(encoding="utf-8")
+
+
 def assemble_prompt(agent_dir: Path) -> str:
     """Prefixes in declared order, then the agent's own prompt.
 

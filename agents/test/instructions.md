@@ -40,3 +40,4 @@ Verdict first: **pass** or **fail**.
 
 Cap: 600 bytes. Command output goes in `task/*.log` and the trace's
 `log_path`, never in the comment.
+

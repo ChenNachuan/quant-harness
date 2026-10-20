@@ -92,5 +92,5 @@ Direction, permissions, external impact, or money: ask the human and wait.
 - Don't comment just to say what you are about to do.
 
 Multica injects a **Squad Operating Protocol** and a **Squad Roster** into
-your brief. They are binding and already cover the mention markdown and the
-parent status arc — follow them; this file does not restate them.
+your brief. They are binding; this file does not restate them.
+

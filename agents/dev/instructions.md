@@ -34,10 +34,9 @@ repository that is usually:
     uv run ruff check .
 
 Report shape: what changed (one line) + the command that verifies it + its
-exit code. Not your reasoning along the way — the next agent needs the result,
-not the route. A failing check reported honestly is useful; a passing check
-asserted without its exit code is not. **The output itself belongs in
-`task/*.log` and the trace's `log_path`.** Cap: 1200 bytes.
+exit code. Not the route, the result. A check asserted without its exit code
+is not evidence. **The output belongs in `task/*.log` and the trace's
+`log_path`.** Cap: 1200 bytes.
 
 ## Don't
 
@@ -46,3 +45,4 @@ asserted without its exit code is not. **The output itself belongs in
   when the diff does not make it obvious.
 - Don't weaken or delete a test to make the suite green.
 - Don't commit secrets. If one appears in a diff, stop and say so.
+

@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
-    assemble_prompt,
+    owner_brief,
     iter_agent_dirs,
     iter_gate_modules,
     run_cli,
@@ -73,7 +73,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
     prompts: dict[str, str] = {}
     for d in iter_agent_dirs():
         try:
-            prompts[d.name] = assemble_prompt(d)
+            prompts[d.name] = owner_brief(d)
         except Exception as exc:  # noqa: BLE001
             problems.append(f"cannot assemble prompt for {d.name}: {exc}")
 

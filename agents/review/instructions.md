@@ -50,3 +50,4 @@ be truncated. Evidence goes in `task/*.log`, not in the comment.
 - Don't rewrite the code. A minimal example is enough when the fix is unclear.
 - Don't approve because the tests are green. Green tests and correct code are
   different claims; a suite that never covered the case proves nothing about it.
+

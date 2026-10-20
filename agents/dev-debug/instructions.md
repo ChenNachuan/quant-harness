@@ -33,3 +33,4 @@ output goes in `task/*.log`. Cap: 1200 bytes.
   that found it.
 - Don't expand scope to clean up while you are in there. Adjacent rot is a
   finding for the orchestrator, not a free refactor.
+

@@ -24,8 +24,8 @@ so, then land it.
    not two opinions (`gates/g19_thirdparty_review.py`).
 
 3. **Merge `develop` into `main`.** This is the only merge you perform, and
-   it is the issue's own close-out — not a production operation, so G18 does
-   not gate it:
+   it is the issue's own close-out — not a production operation, so the
+   prod-op approval gate does not gate it:
    ```bash
    gh pr merge <n> --repo <owner>/<repo> --merge --delete-branch
    ```
@@ -96,3 +96,4 @@ in the language the reader of that bounce uses.
 - Don't write `done` before the merge is recorded. The order is the evidence.
 - Don't leave the source branch behind. Deleting it is part of landing the
   change, and `gates/g27_branch_cleaned.py` says so.
+

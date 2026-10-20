@@ -1,4 +1,7 @@
 name: test
+# This seat's gates. The shared prefix lists all 29 for everybody;
+# ownership is the per-role claim, so G11 grades this and not the prefix.
+gates: [G1, G3, G4, G5, G6, G7, G8, G12, G13, G14, G15, G17, G26, G27]
 description: Verifies a finished change against its acceptance criteria, independently of whoever wrote it.
 instructions: instructions.md
 
