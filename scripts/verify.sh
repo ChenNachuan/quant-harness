@@ -848,6 +848,183 @@ fi
 
 unset QUANT_CONTEXT_DIR
 
+# --- L: the bound is a contract, not a writer-side habit --------------------
+# `enforce_caps` truncates on write, so the file stays small. But `ctx validate`
+# is the only check on a HAND-EDITED context, and `_validate` implements
+# `minItems` and never `maxItems` -- so the schema cannot express a ceiling and
+# an unbounded document passes. Two bounds, and the one that matters for
+# hand-edits is the one that was missing.
+L_PY="$(mktemp)"
+cat > "$L_PY" <<'LPY'
+import sys, json, copy
+sys.path.insert(0, ".")
+from bin import ctx
+
+bad = []
+
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+def base():
+    # Built to satisfy every required field the schema names, so a refusal can
+    # only mean the bound under test. A fixture that goes red for "missing
+    # required field" proves nothing about the ceiling it is named after.
+    return {
+        "version": 1,
+        "issue": {"key": "QUANT-1", "id": "QUANT-1", "title": "t",
+                  "created_at": "2026-01-01T00:00:00Z",
+                  "updated_at": "2026-01-01T00:00:00Z"},
+        "shared": {"goal": "g", "acceptance": [], "constraints": [],
+                   "decisions": [], "artifacts": []},
+        "agents": {"dev": {"role": "dev", "state": "in_progress", "notes": []}},
+        "log": [],
+    }
+
+def check(label, mutate, should="refuse"):
+    doc = base()
+    mutate(doc)
+    try:
+        ctx.validate_doc(doc)
+        refused = False
+        err = ""
+    except ctx.CtxError as e:
+        refused = True
+        err = str(e).replace("\n", " ")[:150]
+    if should == "refuse":
+        want("validate refuses " + label, refused, err)
+    else:
+        want("validate accepts " + label, not refused, err)
+
+# _validate implements minItems but not maxItems, so no array ceiling could be
+# expressed at all. This is the primitive the rest of these sit on.
+def setitem(doc, path, val):
+    node = doc
+    for p in path[:-1]:
+        node = node[p]
+    node[path[-1]] = val
+
+check("recent_comments over its rolling window",
+      lambda d: setitem(d, ["recent_comments"], {"comments": [
+          {"at": "2026-01-01T00:00:00Z", "author": "a", "human": False,
+           "comment": "c", "content": "x"} for _ in range(50)]}))
+
+
+check("notes over 10 per agent",
+      lambda d: d["agents"]["dev"].update({"notes": [
+          {"at": "2026-01-01T00:00:00Z", "text": "n"} for _ in range(50)]}))
+
+check("a note over 400 chars",
+      lambda d: d["agents"]["dev"].update({"notes": [
+          {"at": "2026-01-01T00:00:00Z", "text": "t" * 5000}]}))
+
+check("log entries over the roll",
+      lambda d: d.update({"log": [
+          {"at": "2026-01-01T00:00:00Z", "agent": "dev", "action": "updated",
+           "summary": "s"} for _ in range(5000)]}))
+
+check("a log summary with no bound",
+      lambda d: d.update({"log": [
+          {"at": "2026-01-01T00:00:00Z", "agent": "dev", "action": "updated",
+           "summary": "s" * 50000}]}))
+
+check("human_decisions over the roll",
+      lambda d: d.update({"summary": {"human_decisions": [
+          {"at": "2026-01-01T00:00:00Z", "text": "d"} for _ in range(50)]}}))
+
+check("a human decision with unbounded text",
+      lambda d: d.update({"summary": {"human_decisions": [
+          {"at": "2026-01-01T00:00:00Z", "text": "d" * 50000}]}}))
+
+# #165 per_agent keys are unconstrained while agents keys are not. A typo'd
+# slot name validates and G17 then cannot find summary.per_agent[actor] --
+# the agent wrote judgement and the gate reports it missing.
+check("a malformed per_agent slot name",
+      lambda d: d.update({"summary": {"per_agent": {"bad name!": "v"}}}))
+
+check("a malformed agent key",
+      lambda d: d.update({"agents": {"bad name!": {"role": "dev"}}}))
+
+# #214 `format: date-time` is an annotation this validator ignores. The writer
+# emits %Y-%m-%dT%H:%M:%SZ; a fabricated value passes, and ctx brief sorts
+# recent_comments by the at STRING, so a bad one silently reorders the window.
+check("a fabricated created_at",
+      lambda d: d["issue"].update({"created_at": "whenever"}))
+check("a fabricated log timestamp",
+      lambda d: d.update({"log": [
+          {"at": "not-a-time", "agent": "dev", "action": "updated",
+           "summary": "s"}]}))
+
+# Positive controls: a document the writer itself produces must stay valid.
+good = base()
+good["recent_comments"] = {"comments": [
+    {"at": "2026-01-01T00:00:00Z", "author": "a", "human": False,
+     "comment": "c", "content": "x"} for _ in range(8)]}
+good["agents"]["dev"]["notes"] = [
+    {"at": "2026-01-01T00:00:00Z", "text": "n"} for _ in range(10)]
+good["log"] = [{"at": "2026-01-01T00:00:00Z", "agent": "dev",
+                "action": "updated", "summary": "s"} for _ in range(50)]
+good["summary"] = {"human_decisions": [
+    {"at": "2026-01-01T00:00:00Z", "text": "d"} for _ in range(5)]}
+try:
+    ctx.validate_doc(good)
+    want("validate accepts a document at exactly the caps", True)
+except ctx.CtxError as e:
+    want("validate accepts a document at exactly the caps", False,
+         str(e).replace("\n", " ")[:150])
+
+# enforce_caps must roll what the schema bounds. A write that truncates and
+# then validates has to land inside the contract -- and a roll that lost
+# content must raise `stale`, the same signal the other caps use.
+big = base()
+big["recent_comments"] = {"comments": [
+    {"at": "2026-01-01T00:00:00Z", "author": "a", "human": False,
+     "comment": "c", "content": "x"} for _ in range(50)]}
+big["agents"]["dev"]["notes"] = [
+    {"at": "2026-01-01T00:00:00Z", "text": "t" * 5000} for _ in range(50)]
+big["log"] = [{"at": "2026-01-01T00:00:00Z", "agent": "dev",
+               "action": "updated", "summary": "s" * 50000} for _ in range(5000)]
+big["summary"] = {"human_decisions": [
+    {"at": "2026-01-01T00:00:00Z", "text": "d" * 50000} for _ in range(50)]}
+capped = ctx.enforce_caps(copy.deepcopy(big))
+want("enforce_caps rolls log",
+     len(capped.get("log", [])) <= 50, "got %d" % len(capped.get("log", [])))
+want("enforce_caps caps a log summary",
+     all(len(e.get("summary") or "") <= 200 for e in capped.get("log", [])),
+     "got %s" % [len(e.get("summary") or "") for e in capped.get("log", [])][:3])
+want("enforce_caps rolls human_decisions",
+     len((capped.get("summary") or {}).get("human_decisions") or []) <= 5,
+     "got %d" % len((capped.get("summary") or {}).get("human_decisions") or []))
+want("enforce_caps caps human_decisions text",
+     all(len(e.get("text") or "") <= 500
+         for e in (capped.get("summary") or {}).get("human_decisions") or []))
+want("enforce_caps sets stale when a roll lost content",
+     bool((capped.get("summary") or {}).get("stale")))
+
+# And after the roll the document must be schema-valid -- that is the whole
+# point of the two agreeing.
+try:
+    ctx.validate_doc(capped)
+    want("a capped document is schema-valid", True)
+except ctx.CtxError as e:
+    want("a capped document is schema-valid", False,
+         str(e).replace("\n", " ")[:150])
+
+print("L problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+LPY
+if LOUT="$(python3 -I "$L_PY" 2>&1)"; then
+  ok "context caps are a contract the validator enforces"
+else
+  bad "context caps: $LOUT"
+fi
+rm -f "$L_PY"
+
+unset QUANT_CONTEXT_DIR
+
 # ── 12. Delegation fan-out, /note, hook trace ─────────────────────────
 # Multica's pending-task dedup is thread-scoped, so it will not stop one
 # comment carrying two mentions from running two agents in parallel. The gate

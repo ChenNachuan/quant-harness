@@ -29,10 +29,14 @@
         "title": { "type": "string" },
         "created_at": {
           "type": "string",
-          "description": "RFC 3339 UTC timestamp."
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "description": "RFC 3339 UTC timestamp. The in-tree validator reads `pattern`, not `format`, so this is the shape the writer emits (%Y-%m-%dT%H:%M:%SZ)."
         },
         "updated_at": {
           "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
           "description": "RFC 3339 UTC timestamp. Refreshed on every ctx write."
         }
       }
@@ -65,7 +69,7 @@
             "additionalProperties": false,
             "required": ["at", "by", "decision"],
             "properties": {
-              "at": { "type": "string", "format": "date-time" },
+              "at": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
               "by": {
                 "type": "string",
                 "description": "Agent name that made the call."
@@ -86,7 +90,7 @@
             "additionalProperties": false,
             "required": ["path", "by"],
             "properties": {
-              "at": { "type": "string", "format": "date-time" },
+              "at": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
               "path": { "type": "string" },
               "by": { "type": "string" },
               "comment": { "type": ["string", "null"] }
@@ -119,15 +123,16 @@
           },
           "notes": {
             "type": "array",
-            "description": "Append-only notes private to this agent. Carry a comment pointer when they came from one.",
+            "maxItems": 10,
+            "description": "Append-only notes private to this agent. Carry a comment pointer when they came from one. Rolled to MAX_NOTES_PER_AGENT; this states the same bound so ctx validate refuses a longer one.",
             "items": {
               "type": "object",
               "additionalProperties": false,
               "required": ["at", "text"],
               "properties": {
-                "at": { "type": "string", "format": "date-time" },
+                "at": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
                 "comment": { "type": ["string", "null"] },
-                "text": { "type": "string" }
+                "text": { "type": "string", "maxLength": 400 }
               }
             }
           }
@@ -136,13 +141,14 @@
     },
     "log": {
       "type": "array",
-      "description": "Append-only audit trail of every significant action on the issue. The Stop hook requires at least one entry per task run.",
+      "maxItems": 50,
+      "description": "Rolling audit trail of significant actions on the issue. The Stop hook requires at least one entry per task run; the roll keeps the most recent MAX_LOG_ENTRIES so a long-lived issue does not grow without bound.",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["at", "agent", "action", "summary"],
         "properties": {
-          "at": { "type": "string", "format": "date-time" },
+          "at": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
           "agent": { "type": "string" },
           "action": {
             "enum": [
@@ -161,7 +167,7 @@
             "type": ["string", "null"],
             "description": "MULTICA_TASK_ID of the run that wrote this entry. The Stop hook uses it to prove a run left a trace."
           },
-          "summary": { "type": "string" }
+          "summary": { "type": "string", "maxLength": 200 }
         }
       }
     },
@@ -185,19 +191,20 @@
         "per_agent": {
           "type": "object",
           "description": "One short slot per agent, that agent's own view of what it did and found.",
-          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "propertyNames": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9][A-Za-z0-9 _.-]*$" },
           "additionalProperties": { "type": "string", "maxLength": 80 }
         },
         "human_decisions": {
           "type": "array",
-          "description": "What a human decided or constrained. Kept verbatim — a person's own words are not paraphrased away.",
+          "description": "What a human decided or constrained. Kept verbatim — a person's own words are not paraphrased away. Rolled to MAX_HUMAN_DECISIONS, with each entry capped at MAX_HUMAN_DECISION_CHARS; a truncation raises `stale`.",
+          "maxItems": 5,
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["at", "text"],
             "properties": {
-              "at": { "type": "string", "format": "date-time" },
-              "text": { "type": "string" },
+              "at": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
+              "text": { "type": "string", "maxLength": 500 },
               "comment": { "type": ["string", "null"] }
             }
           }
@@ -216,12 +223,13 @@
       "properties": {
         "comments": {
           "type": "array",
+          "maxItems": 8,
           "items": {
             "type": "object",
             "additionalProperties": false,
             "required": ["at", "author", "content"],
             "properties": {
-              "at": { "type": "string", "format": "date-time" },
+              "at": { "type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" },
               "author": { "type": "string" },
               "human": { "type": "boolean" },
               "comment": { "type": ["string", "null"] },

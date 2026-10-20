@@ -63,6 +63,19 @@ MAX_GLOBAL_SUMMARY_CHARS = 100
 MAX_NOTES_PER_AGENT = 10       # rolling, oldest dropped
 MAX_NOTE_CHARS = 400
 
+# The two lists `enforce_caps` used to skip entirely. A ceiling that exists in
+# only one place is not a ceiling -- `ctx validate` is the only check on a
+# hand-edited context, and it reads the schema, not this file -- so these three
+# are mirrored into schemas/issue-context.schema.json and verified to match.
+MAX_LOG_ENTRIES = 50           # rolling, oldest dropped
+MAX_LOG_SUMMARY_CHARS = 200    # per log entry
+MAX_HUMAN_DECISIONS = 5        # rolling, oldest dropped
+MAX_HUMAN_DECISION_CHARS = 500
+
+# The one place a timestamp shape is written. The schema carries the same
+# pattern; `format: date-time` is an annotation this validator does not read.
+TS_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$")
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -122,6 +135,13 @@ def _validate(value: Any, schema: dict, path: str, errors: list[str]) -> None:
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             errors.append(f"{path}: needs at least {schema['minItems']} items")
+        # `minItems` was here and `maxItems` was not, which meant the schema
+        # could not express a ceiling at all. The writer truncated; the only
+        # check on a hand-edited file could not refuse. Same shape, other end.
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(
+                f"{path}: more than {schema['maxItems']} items (got {len(value)})"
+            )
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for i, item in enumerate(value):
@@ -327,6 +347,35 @@ def enforce_caps(doc: dict) -> dict:
                     if len(t) > MAX_NOTE_CHARS:
                         n["text"] = t[:MAX_NOTE_CHARS]
                         lost = True
+
+    # The two lists this function used to skip. `log` was append-only with no
+    # ceiling at all -- post-comment writes one entry per comment -- so the
+    # "total ceiling is constant" claim above was false for it. `human_decisions`
+    # was rolled in the one command that appends it and nowhere else, so a
+    # hand-edited document carried the unbounded version past every check.
+    log = doc.get("log")
+    if isinstance(log, list) and len(log) > MAX_LOG_ENTRIES:
+        doc["log"] = log[-MAX_LOG_ENTRIES:]
+        lost = True
+    for e in (doc.get("log") or []):
+        if isinstance(e, dict):
+            sm = str(e.get("summary") or "")
+            if len(sm) > MAX_LOG_SUMMARY_CHARS:
+                e["summary"] = sm[:MAX_LOG_SUMMARY_CHARS]
+                lost = True
+
+    sm = doc.get("summary")
+    if isinstance(sm, dict):
+        hist = sm.get("human_decisions")
+        if isinstance(hist, list) and len(hist) > MAX_HUMAN_DECISIONS:
+            sm["human_decisions"] = hist[-MAX_HUMAN_DECISIONS:]
+            lost = True
+        for n in sm.get("human_decisions") or []:
+            if isinstance(n, dict):
+                t = str(n.get("text") or "")
+                if len(t) > MAX_HUMAN_DECISION_CHARS:
+                    n["text"] = t[:MAX_HUMAN_DECISION_CHARS]
+                    lost = True
 
     if lost:
         doc.setdefault("summary", {})["stale"] = True
@@ -766,6 +815,12 @@ def _summary_into(key: str, args: argparse.Namespace) -> int:
     if args.agent:
         if args.text is None:
             raise CtxError("--agent needs --text")
+        # Same rule the schema states for the slot name. A malformed key used
+        # to be written, validate cleanly, and then be invisible to G17 (which
+        # looks up `summary.per_agent[actor]`) -- the agent wrote judgement and
+        # the gate reported it missing.
+        if not AGENT_NAME_RE.match(args.agent):
+            raise CtxError(f"--agent {args.agent!r} must match {AGENT_NAME_RE.pattern}")
         block.setdefault("per_agent", {})[args.agent] = args.text
     if args.human_decision is not None:
         entry: dict[str, Any] = {"at": now_iso(), "text": args.human_decision}
