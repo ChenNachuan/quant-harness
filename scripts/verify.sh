@@ -129,7 +129,7 @@ for f in harness/setup.sh harness/daemon/daemon-harness.sh; do
   HIT="$(grep -nE "$BOUNDED" "$f" 2>/dev/null || true)"
   if [ -n "$HIT" ]; then
     bad "$f creates Multica records"
-    printf '%s\n' "$HIT" | while read -r line; do note "$line"; done
+    printf '%s\n' "$HIT" | while read -r line; do note "$line"; done || true
   else
     ok "$f creates no skill/agent/squad"
   fi
@@ -736,7 +736,13 @@ if "$CTX" validate >/dev/null 2>&1; then
   ok "ctx validate ignores roster.json / index.json"
 else
   bad "ctx validate treats tool state as an issue document"
-  "$CTX" validate 2>&1 | while read -r line; do note "$line"; done
+  # Diagnostic: prints what `ctx validate` said so the failure is debuggable.
+  # Under `set -euo pipefail` a producer that exits non-zero -- exactly what a
+  # failing validate does -- aborted the whole script here, so the one command
+  # meant to explain a `bad` could stop every later section and the
+  # `verify: FAILED` summary from ever printing. `|| true` at the tail covers
+  # the pipeline as a whole.
+  "$CTX" validate 2>&1 | while read -r line; do note "$line"; done || true
 fi
 
 # Three-layer ctx: structured is derived (zero LLM), summary is judgement and
@@ -1153,21 +1159,32 @@ else
 fi
 
 # bin/mc's closed set: out-of-set verbs and flags exit 2 and print the set.
-if bash bin/mc create x >/dev/null 2>&1; then
+#
+# `MULTICA_BIN=/bin/false` on every one of these. Without it the command dies
+# at `find_multica` with "multica CLI not found" and the assertion calls that a
+# refusal -- so the test would pass with the STATUS_VALUES check deleted. The
+# stub makes the lookup succeed and fail later, so the exit code can only come
+# from the check under test.
+MC_EARLY="MULTICA_BIN=/bin/false"
+if env $MC_EARLY bash bin/mc create x >/dev/null 2>&1; then
   bad "mc accepted an out-of-set verb"
 else
   ok "mc refuses an out-of-set verb"
 fi
-if bash bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
+if env $MC_EARLY bash bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
   bad "mc accepted an out-of-set flag"
 else
   ok "mc refuses an out-of-set flag"
 fi
-if bash bin/mc status QUANT-1 frobnicated >/dev/null 2>&1; then
-  bad "mc accepted a status outside the closed set"
-else
-  ok "mc refuses a status outside the closed set"
-fi
+# Assert on the REASON, not just the exit code. An exit code alone cannot tell
+# "the closed set refused it" from "the CLI lookup failed" -- and the latter
+# would pass even with the STATUS_VALUES check deleted. The stub already pins
+# the lookup; the message pins which check fired.
+MC_OUT="$(env $MC_EARLY bash bin/mc status QUANT-1 frobnicated 2>&1 || true)"
+case "$MC_OUT" in
+  *"status must be one of"*) ok "mc refuses a status outside the closed set" ;;
+  *) bad "mc refused frobnicated for the wrong reason: $(printf '%s' "$MC_OUT" | tr '\n' ' ' | head -c 120)" ;;
+esac
 if bash bin/mc issue-get >/dev/null 2>&1; then
   bad "mc accepted a missing positional"
 else
@@ -1639,7 +1656,7 @@ fi
 # a lint run recorded as test_run is history: `check` re-validating it would
 # report FAIL schema on events that were legal when written, and move the
 # "refused forever" problem from G14 onto the integrity checker.
-printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task" 2>/dev/null || true
+printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}'
 mkdir -p "$TT2/task"
 printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task/execution_trace.jsonl"
 if tw check --workspace "$TT2" >/dev/null 2>&1; then
