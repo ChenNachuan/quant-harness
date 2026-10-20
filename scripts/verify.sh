@@ -861,6 +861,20 @@ mkdir -p "$GT"
 export QUANT_CONTEXT_DIR="$GT/ctx"
 mkdir -p "$QUANT_CONTEXT_DIR"
 
+# A cached roster, so identity can be checked offline. `--delegate` names a
+# target; whether that name is the agent the body will wake is a fact about the
+# roster, not about the label the author typed next to the UUID.
+cat > "$QUANT_CONTEXT_DIR/roster.json" <<'ROSTER'
+{
+  "fetched_at": 1,
+  "agents": [
+    {"name": "Dev",  "id": "e22daaff-17f7-4cde-b61c-0cdb5d90cba8", "archived": false},
+    {"name": "Test", "id": "2ddfc130-348a-4d96-b05f-83b124779a6d", "archived": false}
+  ],
+  "squads": []
+}
+ROSTER
+
 targets() { printf '%s\n' "$2" > "$GT/b.md"; "$MT" targets "$GT/b.md" 2>/dev/null; }
 
 T1="$(targets x 'go [@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8) please')"
@@ -933,6 +947,118 @@ else
   bad "post-comment refused a well-formed single delegation"
 fi
 
+# --- #88: a delegation is keyed on identity, not on a display label -----
+# Multica wakes the UUID. A label is decoration: `[@Dev](mention://agent/<other>)`
+# with `--delegate Dev` would record Dev and run <other>.
+# #88 --delegate keys on the display name while Multica wakes the UUID.
+# `[@Dev](mention://agent/<someone-else>)` with `--delegate Dev` is accepted,
+# and the work goes to someone else under Dev's name in the record.
+printf '[Dev](mention://agent/11111111-1111-4111-8111-111111111111)\n' > "$GT/wrong-uuid.md"
+# keep the [@ form the real bodies use
+printf '[@Dev](mention://agent/11111111-1111-4111-8111-111111111111)\n' > "$GT/wrong-uuid.md"
+if "$PC" DEV-X --content-file "$GT/wrong-uuid.md" --agent probe --delegate Dev --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a delegation whose UUID is not the named agent"
+else
+  ok "post-comment refuses a delegation whose UUID is not the named agent"
+fi
+
+# The inverse: naming the target by its UUID is the precise form and must work.
+if "$PC" DEV-X --content-file "$GT/one.md" --agent probe \
+     --delegate e22daaff-17f7-4cde-b61c-0cdb5d90cba8 --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a delegation named by UUID"
+else
+  bad "post-comment refused a delegation named by its UUID"
+fi
+
+# A name the roster does not know cannot be verified against any UUID. That is
+# not a pass -- it is the exact state in which the wrong agent gets the work.
+printf '[@Ghost](mention://agent/33333333-3333-4333-8333-333333333333)\n' > "$GT/ghost.md"
+if "$PC" DEV-X --content-file "$GT/ghost.md" --agent probe --delegate Ghost --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a delegation to a name it cannot resolve"
+else
+  ok "post-comment refuses a delegation to an unresolvable name"
+fi
+
+# --- K: the mention regexes ---------------------------------------------
+# Two regexes, two notions of "this mention is real". `targets` hands the id
+# straight to Multica; `check` decides what to strip before bare-@ detection.
+# If they disagree, a body can be silent to the gate and inert to the queue.
+K_PY="$(mktemp)"
+cat > "$K_PY" <<'KPY'
+import sys
+sys.path.insert(0, ".")
+from bin import mention as M
+
+bad = []
+
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+REAL = "e22daaff-17f7-4cde-b61c-0cdb5d90cba8"
+TRUNC = "e22daaff"          # short enough to look like a hex token, not an id
+GARBAGE = "not-an-uuid-at-all"
+
+# A truncated id is NOT a delegation target. `targets` hands the id straight
+# to Multica, which wakes nobody on a partial UUID -- the comment looks like a
+# delegation and is a no-op. A plus-quantifier hex pattern accepted it.
+want("targets: a truncated id is not a working mention",
+     bool(M.WORKING_MENTION.search("[@Dev](mention://agent/%s)" % TRUNC)), False)
+want("targets: a garbage id is not a working mention",
+     bool(M.WORKING_MENTION.search("[@Dev](mention://agent/%s)" % GARBAGE)), False)
+want("targets: a real uuid is a working mention",
+     bool(M.WORKING_MENTION.search("[@Dev](mention://agent/%s)" % REAL)), True)
+want("targets: `all` is a working mention",
+     bool(M.WORKING_MENTION.search("[@All](mention://agent/all)")), True)
+
+# VALID_MENTION decides what is stripped before bare-@ detection. A malformed
+# mention must NOT be stripped: it renders as text and wakes nobody, which is
+# exactly the failure `mention check` exists to catch. Stripping it made the
+# one case the gate is named after pass silently.
+want("check: a malformed mention is not stripped as valid",
+     bool(M.VALID_MENTION.search("[@Dev](mention://agent/%s)" % GARBAGE)), False)
+want("check: a malformed mention surfaces as a bare mention",
+     M.find_bare_mentions("[@Dev](mention://agent/%s)" % GARBAGE, ["Dev"]), ["Dev"])
+want("check: a truncated id surfaces as a bare mention",
+     M.find_bare_mentions("[@Dev](mention://agent/%s)" % TRUNC, ["Dev"]), ["Dev"])
+want("check: a real mention is stripped and stays silent",
+     M.find_bare_mentions("[@Dev](mention://agent/%s)" % REAL, ["Dev"]), [])
+
+# Inert kinds (issue/project) are well-formed markdown that never enqueues
+# work. They must still be stripped -- a body may link an issue without
+# delegating -- and must never count as a target.
+want("check: an issue link is well-formed and stays silent",
+     M.find_bare_mentions("[X](mention://issue/%s)" % REAL, ["X"]), [])
+want("targets: an issue link is not a working mention",
+     bool(M.WORKING_MENTION.search("[X](mention://issue/%s)" % REAL)), False)
+
+# BARE_AT's lookbehind is Unicode word-char, so a CJK character before @
+# swallows the mention entirely -- and this repo's comments are Chinese.
+want("check: a bare @ preceded by CJK is caught",
+     M.find_bare_mentions("联系@Dev 麻烦看一下", ["Dev"]), ["Dev"])
+want("check: a bare @ at the start of CJK prose is caught",
+     M.find_bare_mentions("@Dev中文", ["Dev"]), ["Dev"])
+want("check: a CJK name after CJK prose is caught",
+     M.find_bare_mentions("请@张三 过目", ["张三"]), ["张三"])
+want("check: ASCII prose still caught",
+     M.find_bare_mentions("ping @Dev now", ["Dev"]), ["Dev"])
+want("check: a package specifier is still not a person",
+     M.find_bare_mentions("package @scope/name", ["scope"]), [])
+
+print("K-regex problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+KPY
+if KOUT="$(python3 -I "$K_PY" 2>&1)"; then
+  ok "mention regexes: one UUID shape, CJK is a boundary"
+else
+  bad "mention regexes: $KOUT"
+fi
+rm -f "$K_PY"
+
 # Language follows the reader. `blocked` and `escalated` are terminal by
 # definition — a human judges them — so they are Chinese and open with a
 # 结论. Everything addressed to another agent is English.
@@ -986,6 +1112,18 @@ fi
 # failure and left the gate untested wherever multica is not installed —
 # exactly the CI runner's condition.
 NOCLI_DIR="$(mktemp -d)"
+# A cached roster is data, not a CLI. The realistic offline case is "refreshed
+# earlier, network gone", and the gate has to resolve identity from disk.
+cat > "$NOCLI_DIR/roster.json" <<'ROSTER'
+{
+  "fetched_at": 1,
+  "agents": [
+    {"name": "Dev",  "id": "e22daaff-17f7-4cde-b61c-0cdb5d90cba8", "archived": false},
+    {"name": "Test", "id": "2ddfc130-348a-4d96-b05f-83b124779a6d", "archived": false}
+  ],
+  "squads": []
+}
+ROSTER
 if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" \
      QUANT_CONTEXT_DIR="$NOCLI_DIR" \
      "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Dev \
@@ -3465,8 +3603,20 @@ esac
 """, encoding="utf-8")
 (fakebin / "ctx").chmod(0o755)
 
-(fakebin / "mention").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
-(fakebin / "mention").chmod(0o755)
+# No `mention` stub. post-comment calls `$HERE/mention`, not the one on PATH --
+# one path means one gate -- so a PATH stub here was dead code that let the
+# real bin/mention run and find no roster. Identity resolution is a fact about
+# the cached roster, so this fixture supplies one.
+ctxdir = td / "ctx"
+ctxdir.mkdir()
+(ctxdir / "roster.json").write_text(json.dumps({
+    "fetched_at": 1,
+    "agents": [
+        {"name": "Dev",  "id": "11111111-1111-1111-1111-111111111111", "archived": False},
+        {"name": "Test", "id": "22222222-2222-2222-2222-222222222222", "archived": False},
+    ],
+    "squads": [],
+}, ensure_ascii=False), encoding="utf-8")
 
 def run(args, body, agent="Dev"):
     bodyf = td / "body.md"
@@ -3474,6 +3624,7 @@ def run(args, body, agent="Dev"):
     e = dict(os.environ)
     e["PATH"] = f"{fakebin}:{e['PATH']}"
     e["QUANT_WORKSPACE"] = str(ws)
+    e["QUANT_CONTEXT_DIR"] = str(ctxdir)
     e["FAKE_CTX_STATE"] = str(td / "ctx-state.json")
     return subprocess.run(
         ["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),

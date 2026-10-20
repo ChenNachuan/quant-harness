@@ -312,10 +312,30 @@ if [ -n "$DELEGATE" ]; then
   WANT_LABEL=$(printf '%s\n' "$TARGETS" | cut -f3)
 
   [ "$WANT_KIND" = "agent" ] || die "--delegate expects an agent mention, body carries a $WANT_KIND mention"
-  # Match the delegate against the mention's own display name. No roster lookup:
-  # this gate must run offline, and the body already names the target.
-  if [ "$WANT_LABEL" != "$DELEGATE" ]; then
-    die "body delegates to '$WANT_LABEL' but --delegate names '$DELEGATE'"
+  # Match the delegate against the mention's IDENTITY, not its display label.
+  # Multica wakes the UUID in the mention URL; the label is whatever the author
+  # typed between the brackets. `[@Dev](mention://agent/<someone-else>)` used to
+  # pass a `--delegate Dev` check and hand the task to someone else under Dev's
+  # name in the record. A label is a claim; the UUID is the fact.
+  #
+  # Offline by design: resolve through the cached roster only (`--cached`), so
+  # the gate never stalls on a CLI call. A name we cannot resolve is not a pass
+  # -- it is exactly the state in which the wrong agent gets the work.
+  RESOLVED=""
+  case "$DELEGATE" in
+    # Already an identity. Take it as one rather than looking up a "name" that
+    # is a UUID -- and rather than forcing the caller to know which form the
+    # roster holds.
+    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-*)
+      RESOLVED="$DELEGATE" ;;
+    *)
+      RESOLVED="$("$MENTION" uuid --cached "$DELEGATE" 2>/dev/null || true)" ;;
+  esac
+  if [ -z "$RESOLVED" ]; then
+    die "cannot verify --delegate '$DELEGATE': not in the cached roster (run: bin/mention refresh). Naming a target this gate cannot resolve is not a delegation."
+  fi
+  if [ "$RESOLVED" != "$WANT_ID" ]; then
+    die "body delegates to '$WANT_LABEL' ($WANT_ID) but --delegate names '$DELEGATE' ($RESOLVED)"
   fi
 
   # An un-closed delegation is the sequential half of the same problem. The

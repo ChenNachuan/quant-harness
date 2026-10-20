@@ -30,15 +30,27 @@ from pathlib import Path
 ROSTER_TTL = 300  # seconds
 MAX_OUTPUT = 200
 
-VALID_MENTION = re.compile(r"\[@[^\]]*\]\(mention://[^)]*\)")
+# One UUID shape, shared. A mention markdown whose id is not a UUID is not
+# mention markdown at all -- it renders as text and wakes nobody -- so it must
+# not be stripped before bare-@ detection, and it must not count as a target.
+# Two independent notions of "looks like a mention" is exactly how the two
+# disagreed: `targets` sent `0d4f0f3e` to Multica as an agent id while `check`
+# waved through anything inside `mention://`.
+UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+VALID_MENTION = re.compile(
+    r"\[@[^\]]*\]\(mention://(?:[a-z]+/(?:%s)|[a-z]+/all)\)" % UUID
+)
 # A mention that actually enqueues work: agent and squad. issue/project are
 # inert links and member/all are notifications, so they do not count as a
 # delegation target.
 WORKING_MENTION = re.compile(
-    r"\[@([^\]]*)\]\(mention://(agent|squad)/([0-9a-fA-F-]+|all)\)"
+    r"\[@([^\]]*)\]\(mention://(agent|squad)/(%s|all)\)" % UUID
 )
 # @ preceded by something that is not a word char, a slash, or another @.
-BARE_AT = re.compile(r"(?<![\w@/])@")
+# ASCII word chars only: `\w` is Unicode, so a CJK character before @ made the
+# lookbehind fail and the mention invisible. Comments in this repo are Chinese.
+BARE_AT = re.compile(r"(?<![A-Za-z0-9_@/])@")
 # An agent/squad name we have not got in the roster: a capitalized token, or a
 # run of CJK. Lowercase prose (@param, @example) is deliberately not matched.
 NAME_TOKEN = re.compile(r"[A-Za-z0-9_-]+|[一-鿿]+")
@@ -289,7 +301,10 @@ def _boundary(rest_after: str) -> bool:
     if not rest_after:
         return True
     c = rest_after[0]
-    if c.isalnum() or c in "_-":
+    # ASCII only. `isalnum()` is True for CJK, which made `@Dev中文` read as one
+    # long name that no roster holds -- reported by nobody. A CJK character
+    # ends an ASCII name; a CJK name is matched as its own run by NAME_TOKEN.
+    if (c.isascii() and c.isalnum()) or c in "_-":
         return False
     if c == "/":
         return False
@@ -422,7 +437,7 @@ def usage() -> str:
         "  mention check <file|->     fail if the body has a bare @Name\n"
         "  mention check --cached F   same, never touching the multica CLI\n"
         "  mention targets <file|->   agent/squad targets a body would enqueue\n"
-        "  mention uuid <name>        print just the UUID\n"
+        "  mention uuid [--cached] <name>  print just the UUID\n"
         "  mention json               print the cached roster as JSON"
     )
 
@@ -466,10 +481,19 @@ def main(argv: list[str]) -> int:
             return 0
 
         if op in ("agent", "squad", "uuid"):
+            # `--cached` keeps a caller offline: resolve from whatever roster is
+            # on disk rather than paying a CLI round trip. post-comment's
+            # identity gate runs before every delegation and must not stall on
+            # the network -- and an identity check that needs a login is an
+            # identity check that does not run.
+            cached_only = False
+            while rest and rest[0] == "--cached":
+                cached_only = True
+                rest = rest[1:]
             if not rest:
                 raise MentionError(f"{op} needs a name")
             kind = None if op == "uuid" else op
-            k, entry = find_entry(load_roster(), kind, " ".join(rest))
+            k, entry = find_entry(load_roster(cached_only=cached_only), kind, " ".join(rest))
             print(entry["id"] if op == "uuid" else markdown(k, entry))
             return 0
 
