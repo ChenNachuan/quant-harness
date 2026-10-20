@@ -367,12 +367,41 @@ def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
 # ── check ────────────────────────────────────────────────────────────────────
 
 
+#: `ts_regression` is a clue, not a verdict. It used to land in the same
+#: `problems` list as schema damage, and `cmd_check` exited 1 on any problem --
+#: so a trace written across two timezones failed the checker even though the
+#: comment at the check says "Not fatal: clocks drift across machines". A field
+#: that is deliberately not the ordering authority (`seq` is) must not be able
+#: to flip an exit code.
+NON_FATAL_KINDS = {"ts_regression"}
+
+
 def _ts_key(raw: str):
-    """Sortable timestamp. Falls back to the raw string when unparseable."""
+    """Aware datetime, or None when unparseable.
+
+    Aware, always: comparing a naive timestamp to an offset one raises
+    TypeError and took the whole check down instead of reporting the damaged
+    line. `Z` and the bare `+0800` are both rewritten to what every Python
+    understands -- `fromisoformat` only learned `Z` in 3.11, and the system
+    interpreter this repo still targets is older.
+
+    A naive timestamp is read as UTC: `seq` is the ordering authority and `ts`
+    is for humans, so a missing offset is the writer's shorthand, not a reason
+    to refuse the file.
+    """
+    s = str(raw).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    m = re.match(r"^(.*?)([+-])(\d{2})(\d{2})$", s)
+    if m:
+        s = f"{m.group(1)}{m.group(2)}{m.group(3)}:{m.group(4)}"
     try:
-        return (0, datetime.datetime.fromisoformat(raw))
+        dt = datetime.datetime.fromisoformat(s)
     except ValueError:
-        return (1, raw)
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
 
 
 def check_trace(path: Path) -> list[dict]:
@@ -447,14 +476,20 @@ def check_trace(path: Path) -> list[dict]:
         # %z offset, and lexicographic order is only valid when every event
         # shares one -- a trace produced across machines in different zones
         # reads as a regression when it is not.
-        if isinstance(ts, str) and last_ts is not None and _ts_key(ts) < _ts_key(last_ts):
-            # Not fatal: clocks drift across machines. Reported so a reader can
-            # spot an inserted line, which `seq` would not reveal on its own.
-            problems.append({
-                "kind": "ts_regression",
-                "line": lineno,
-                "detail": f"{ts} is earlier than the previous {last_ts}",
-            })
+        if isinstance(ts, str) and last_ts is not None:
+            # Compare as times. Both sides have to parse and both have to be
+            # aware; otherwise skip the comparison rather than guess.
+            cur, prev = _ts_key(ts), _ts_key(last_ts)
+            if cur is not None and prev is not None and cur < prev:
+                # Not fatal: clocks drift across machines. Reported so a
+                # reader can spot an inserted line, which `seq` would not
+                # reveal on its own. See NON_FATAL_KINDS for what that means
+                # for the exit code.
+                problems.append({
+                    "kind": "ts_regression",
+                    "line": lineno,
+                    "detail": f"{ts} is earlier than the previous {last_ts}",
+                })
         if isinstance(ts, str):
             last_ts = ts
 
@@ -536,7 +571,11 @@ def cmd_check(a: argparse.Namespace) -> int:
             print(f"FAIL {p.get('kind')} line={p.get('line', '-')} {p.get('detail', '')}")
     else:
         print("ok   trace is sound")
-    return 1 if problems else 0
+    # Only the problems that are actually fatal move the exit code. A
+    # `ts_regression` is printed and listed, and `check` still says the file is
+    # sound -- which is what the comment at the check promised.
+    fatal = [q for q in problems if q.get("kind") not in NON_FATAL_KINDS]
+    return 1 if fatal else 0
 
 
 def cmd_actions(_a: argparse.Namespace) -> int:
