@@ -1254,8 +1254,20 @@ want("nesting: a parent that is a child is refused",
      mc.parent_is_nested({"parent_issue_id": "x"}), True)
 want("nesting: a top-level parent is allowed",
      mc.parent_is_nested({"parent_issue_id": None}), False)
-want("nesting: an unreadable record is not a pass",
-     mc.parent_is_nested({"parent_issue_id": "x"}), True)
+# An unreadable record is NOT what the label above used to assert. That line
+# fed `{"parent_issue_id": "x"}` -- a readable, nested parent, the exact same
+# input and expectation as the case before it -- and passed for the same
+# reason, which is no reason at all. `parent_is_nested` is a pure predicate:
+# on a record it cannot read it returns False, because a lookup failure must
+# not be certified "safe to nest" either. The refusal belongs to the caller
+# (bin/mc.py: a missing record is `return 2`), so "not a pass" has to be
+# proven at the caller, which is the e2e below.
+want("nesting: an unreadable record is declined, not certified safe",
+     mc.parent_is_nested(None), False)
+want("nesting: a non-dict record is declined, not certified safe",
+     mc.parent_is_nested("garbage"), False)
+want("nesting: an empty record is declined, not certified safe",
+     mc.parent_is_nested({}), False)
 
 # Human-proxy gate. `bin/mc` refuses a top-level issue because those are opened
 # by a person; Mika is the human typing hand, so it may. It must learn that
@@ -1341,6 +1353,19 @@ try:
     mc.fetch_issue_json = lambda _mc, key: {"id": "p", "parent_issue_id": "x"}
     rc2 = mc.main(["issue-create", "--title", "child", "--parent", "QUANT-1", "--stage", "1"])
     want("e2e: a nested parent is still refused", rc2, 2)
+
+    # The shape the "unreadable" label named and never tested. A lookup that
+    # comes back empty is not permission -- "could not check" is exactly the
+    # state in which PAS-37 -> 40 -> 42 happened -- so the create must be
+    # refused AND must never reach the multica call. Testing only the pure
+    # predicate cannot reach this: `parent_is_nested` answers False and the
+    # refusal is entirely in the caller.
+    del _raised[:]
+    mc.fetch_issue_json = lambda _mc, key: None
+    rc3 = mc.main(["issue-create", "--title", "child", "--parent", "QUANT-1", "--stage", "1"])
+    want("e2e: an unreadable parent refuses the create", rc3, 2)
+    want("e2e: an unreadable parent never reaches the multica call",
+         any(k[0] == "run" for k in _raised), False)
 finally:
     (mc.find_multica, mc.resolve_human_proxy,
      mc.fetch_issue_json, subprocess.run) = _saved
