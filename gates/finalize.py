@@ -5,7 +5,7 @@ Pure mechanics. No LLM is consulted for Layer 1: a hard-gate failure is a
 reject, and asking a model whether a fact is a fact is how objective checks
 get talked out of firing.
 
-    python3 gates/finalize.py --workspace . [--json] [--gh]
+    python3 gates/finalize.py --workspace . [--json] [--no-gh]
 
 exit 0 everything passes · exit 1 anything failed · exit 2 refused
 
@@ -177,7 +177,10 @@ def _branch_exists(owner: str, repo: str, branch: str) -> bool | None:
         return None
     if out.returncode == 0:
         return True
-    if "Not Found" in (out.stderr or "") or out.returncode == 1:
+    # Only a genuine 404 means the ref is gone. `gh api` exits 1 for 401/403,
+    # rate limits and 5xx too, and treating those as "branch absent" made
+    # H1's live cleanup cross-check pass on a request that never answered.
+    if "Not Found" in (out.stderr or ""):
         return False
     return None
 
@@ -341,9 +344,15 @@ def check_metadata_complete(events: list[dict], use_gh: bool = True) -> dict:
     prs = _lib.events_with(events, "pr_created")
     if prs:
         urls = {str((e.get("data") or {}).get("url", "")) for e in prs}
-        blob = " ".join(f"{(e.get('data') or {}).get('field','')}="
-                        f"{(e.get('data') or {}).get('value','')}" for e in writes)
-        if not any(u and u in blob for u in urls):
+        # Exact values. A writeback carrying .../pull/12 used to satisfy the
+        # check for a created .../pull/1 -- substring matching on a blob is
+        # how one PR's URL vouched for another's.
+        written_values = {
+            str((e.get("data") or {}).get("value", ""))
+            for e in writes
+            if str((e.get("data") or {}).get("field", "")) in ("pr_url", "url")
+        }
+        if not any(u and u in written_values for u in urls):
             return {"name": "H3", "passed": False,
                     "evidence": "PR opened but no writeback carries its URL"}
     return {"name": "H3", "passed": True,
@@ -642,14 +651,19 @@ def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
 def _infer_task_type(events: list[dict]) -> str:
     """What kind of work this was, from the events — never from a claim.
 
-    Same rule `gates/verdict.py` uses, kept here so the two cannot disagree
-    about what a run was while deciding what to do about it.
+    One implementation, over in G1 (`gates/verdict.py` reads it from there
+    too). Three copies of this inference drifted, and a skip-table keyed on a
+    type the infer never returned -- `operation` -- was a dead row.
     """
-    if _lib.has(events, "code_changed") or _lib.has(events, "pr_created"):
-        return "development"
-    if _lib.has(events, "writeback") or _lib.has(events, "handoff_enqueued"):
-        return "analysis"
-    return "unknown"
+    from gates.g01_task_type import infer_task_type
+    kind = infer_task_type(events)
+    # An operation is production work with no code to review: it carries the
+    # prod_op events and none of the delivery ones.
+    if (kind == "unknown"
+            and (_lib.has(events, "prod_op_executed")
+                 or _lib.has(events, "prod_op_approved"))):
+        return "operation"
+    return kind
 
 
 def live_bypasses(events: list[dict]) -> list[dict]:
@@ -659,7 +673,10 @@ def live_bypasses(events: list[dict]) -> list[dict]:
     (`metadata_complete`); both are accepted, so both are searched. This is
     the list a close-out has to surface — an override nobody sees is a hole.
     """
-    names = ["H1", "H2", "H3", "H4", "H5"]
+    # Derive the ids from the table. Hardcoding H1..H5 meant a waiver set
+    # under `--gate H6` or `--gate H7` was honoured by run_all and never
+    # surfaced here -- an override nobody sees is a hole.
+    names = list(HARD_GATE_TO_BOUNCE)
     names += [r["name"] for r in HARD_GATE_TO_BOUNCE.values()]
     found: dict[str, dict] = {}
     for n in names:

@@ -64,7 +64,11 @@ find_multica() {
 }
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+  # Stop at the first line that is not a header comment. A hardcoded
+  # `sed -n '2,Np'` drifts: three of these printed `set -euo pipefail`,
+  # `HERE=` and `CTX=` as if they were documentation, and one truncated its
+  # own help before the usage block ended.
+  awk 'NR>1 && !/^#/ {exit} NR>1 {sub(/^# ?/,""); print}' "$0"
   exit 2
 }
 

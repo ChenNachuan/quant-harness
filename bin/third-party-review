@@ -48,7 +48,14 @@ if [ -f "$HERE/../quant-context.env" ]; then
 fi
 
 die() { echo "third-party-review: $*" >&2; exit 2; }
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() {
+  # Stop at the first line that is not a header comment. A hardcoded
+  # `sed -n '2,Np'` drifts: three of these printed `set -euo pipefail`,
+  # `HERE=` and `CTX=` as if they were documentation, and one truncated its
+  # own help before the usage block ended.
+  awk 'NR>1 && !/^#/ {exit} NR>1 {sub(/^# ?/,""); print}' "$0"
+  exit 2
+}
 
 WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
 FROM=""
@@ -82,7 +89,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-[ -n "$FROM" ] || [ -n "$COMMIT" ] || [ -n "$TO" ] || true
+# `--commit` together with `--from`/`--to` used to be silently accepted and
+# then both were passed to ocr, which reads one mode. Refuse the mix so the
+# caller picks a shape instead of guessing which one won.
+if [ -n "$COMMIT" ] && { [ -n "$FROM" ] || [ -n "$TO" ]; }; then
+  die "--commit and --from/--to are two different reviews; pick one"
+fi
 if [ -n "$TO" ] && [ -z "$FROM" ]; then
   die "--to needs --from (a range is two ends)"
 fi

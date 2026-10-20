@@ -4,8 +4,12 @@ on:
   push:
     tags: ['v*']
 
+# Read by default. `contents: write` is granted only on the step that
+# publishes -- `scripts/verify.sh` and the unit tests execute repo and gate
+# code, and running those with a write-capable token is more privilege than
+# they need.
 permissions:
-  contents: write
+  contents: read
 
 # 同一个 tag 被删掉又重建时可能排进两个发布 run。绝不能让第二个打断
 # 第一个的 gh release create，所以 cancel-in-progress 必须是 false。
@@ -35,6 +39,8 @@ jobs:
         run: python3 -I -m unittest discover tests -v
 
       - name: Create GitHub Release
+        permissions:
+          contents: write
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -54,8 +60,8 @@ jobs:
             echo "Pin this ref when pointing a Multica daemon at the repo:"
             echo
             echo '```'
-            echo "harness_repo = <git url>"
-            echo "harness_ref  = $tag"
+            echo "MULTICA_HARNESS_REPO=<git url>"
+            echo "MULTICA_HARNESS_REF=$tag"
             echo '```'
             echo
             echo "### Changes"

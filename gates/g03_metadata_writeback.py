@@ -32,11 +32,14 @@ def check(events: list[dict], workspace=None) -> GateResult:
 
     if prs:
         pr_urls = {str((e.get("data") or {}).get("url", "")) for e in prs}
-        written = " ".join(
-            f"{(e.get('data') or {}).get('field','')}={(e.get('data') or {}).get('value','')}"
+        # Exact values, not a substring of a concatenation: a writeback for
+        # https://x/pr/10 used to satisfy the check for https://x/pr/1.
+        written_values = {
+            str((e.get("data") or {}).get("value", ""))
             for e in writes
-        )
-        if not any(u and u in written for u in pr_urls):
+            if str((e.get("data") or {}).get("field", "")) in ("pr_url", "url", "comment")
+        }
+        if not any(u and u in written_values for u in pr_urls):
             problems.append(
                 "a PR was opened but no writeback carries its URL — the issue record will not show it"
             )

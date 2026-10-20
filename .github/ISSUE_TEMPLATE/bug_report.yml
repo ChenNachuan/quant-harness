@@ -15,6 +15,10 @@ body:
         - bin/ CLI
         - hooks/
         - prompts/
+        - rules/
+        - schemas/
+        - squads/
+        - templates/
         - scripts/sync-agents.py
         - tools/trace_writer.py
         - CI / GitHub Actions

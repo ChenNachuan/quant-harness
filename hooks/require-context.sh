@@ -57,7 +57,9 @@ CTX="$(cd "$HERE/../bin" 2>/dev/null && pwd)/ctx"
 MAX_BLOCKS=5
 
 # Bounded read: a plain `cat` waits for EOF and would hang the Stop hook on an
-# open stdin. See the same block in guard-mention.sh.
+# open stdin. See the same block in guard-mention.sh. The value is discarded
+# on purpose: draining stdin is what stops the Stop hook hanging, so the read
+# is the point and the variable is not.
 INPUT="$(python3 -I -c '
 import os, select, sys, time
 buf = b""

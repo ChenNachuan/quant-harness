@@ -317,6 +317,32 @@ def refuse(msg: str) -> "None":
     raise SystemExit(2)
 
 
+def forwarded_flags(spec: dict, args: argparse.Namespace,
+                    exclude: frozenset[str] = frozenset()) -> list[str]:
+    """The declared flags the caller actually passed.
+
+    `metadata` used to return before this loop, so `--output` and `--json` --
+    which its own VERBS entry declares -- were parsed and then dropped. A
+    caller asking for JSON got the default rendering. `exclude` keeps the
+    flags the verb has already placed itself: metadata writes `--key`/
+    `--value`/`--type` inline and must not emit them twice.
+    """
+    out: list[str] = []
+    for name in sorted(spec["flags"]):
+        if name in exclude:
+            continue
+        attr = name.lstrip("-").replace("-", "_")
+        if not hasattr(args, attr):
+            continue
+        val = getattr(args, attr)
+        if val is None or val is False:
+            continue
+        out.append(name)
+        if val is not True:
+            out.append(str(val))
+    return out
+
+
 def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str],
                 human_proxy: bool = False) -> list[str]:
     """Turn the closed shape into the underlying multica command."""
@@ -341,7 +367,8 @@ def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]
             if not args.key:
                 refuse("metadata delete needs --key")
             out += ["--key", args.key]
-        return out + extra
+        return out + forwarded_flags(
+            spec, args, frozenset({"--key", "--value", "--type"})) + extra
 
     out = list(spec["impl"])
 
@@ -365,16 +392,7 @@ def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]
     if verb == "assign" and not (args.to or args.to_id or args.unassign):
         refuse("assign needs --to, --to-id or --unassign")
 
-    for name in sorted(spec["flags"]):
-        attr = name.lstrip("-").replace("-", "_")
-        if not hasattr(args, attr):
-            continue
-        val = getattr(args, attr)
-        if val is None or val is False:
-            continue
-        out.append(name)
-        if val is not True:
-            out.append(str(val))
+    out += forwarded_flags(spec, args)
 
     # --start opts back into enqueuing a run. The default is --no-start,
     # because recording what is already happening must not spawn work.

@@ -65,7 +65,7 @@
             "additionalProperties": false,
             "required": ["at", "by", "decision"],
             "properties": {
-              "at": { "type": "string" },
+              "at": { "type": "string", "format": "date-time" },
               "by": {
                 "type": "string",
                 "description": "Agent name that made the call."
@@ -86,7 +86,7 @@
             "additionalProperties": false,
             "required": ["path", "by"],
             "properties": {
-              "at": { "type": "string" },
+              "at": { "type": "string", "format": "date-time" },
               "path": { "type": "string" },
               "by": { "type": "string" },
               "comment": { "type": ["string", "null"] }
@@ -125,7 +125,7 @@
               "additionalProperties": false,
               "required": ["at", "text"],
               "properties": {
-                "at": { "type": "string" },
+                "at": { "type": "string", "format": "date-time" },
                 "comment": { "type": ["string", "null"] },
                 "text": { "type": "string" }
               }
@@ -142,7 +142,7 @@
         "additionalProperties": false,
         "required": ["at", "agent", "action", "summary"],
         "properties": {
-          "at": { "type": "string" },
+          "at": { "type": "string", "format": "date-time" },
           "agent": { "type": "string" },
           "action": {
             "enum": [
@@ -196,7 +196,7 @@
             "additionalProperties": false,
             "required": ["at", "text"],
             "properties": {
-              "at": { "type": "string" },
+              "at": { "type": "string", "format": "date-time" },
               "text": { "type": "string" },
               "comment": { "type": ["string", "null"] }
             }
@@ -221,7 +221,7 @@
             "additionalProperties": false,
             "required": ["at", "author", "content"],
             "properties": {
-              "at": { "type": "string" },
+              "at": { "type": "string", "format": "date-time" },
               "author": { "type": "string" },
               "human": { "type": "boolean" },
               "comment": { "type": ["string", "null"] },

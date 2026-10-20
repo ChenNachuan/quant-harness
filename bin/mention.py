@@ -156,7 +156,16 @@ def load_roster(force: bool = False, cached_only: bool = False) -> dict:
     except MentionError:
         # A gate must not go dark because the CLI is missing or the network is
         # down. Fall back to whatever roster we have — stale is better than
-        # none — and let the name-shape heuristic cover the rest.
+        # none — and let the name-shape heuristic cover the rest. The comment
+        # always said this; the body returned an empty roster and threw the
+        # cached one away.
+        try:
+            stale = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            stale = None
+        if isinstance(stale, dict) and "agents" in stale:
+            stale.setdefault("squads", [])
+            return stale
         return {
             "fetched_at": 0.0,
             "agents": [],

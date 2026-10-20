@@ -82,6 +82,18 @@ def check(events: list[dict], workspace=None) -> GateResult:
             actual.add(str(f).lstrip("./"))
 
     if not declared:
+        # A missing plan file and a plan file with no `## Files` heading are
+        # two different failures with two different fixes. Telling someone
+        # "add a ## Files section" when the file is not there at all sends
+        # them to edit a thing they cannot open.
+        if missing_plan:
+            return GateResult(
+                gate=GATE_ID, passed=False,
+                evidence=f"plan file {missing_plan} does not exist — nothing "
+                         f"declares what will change",
+                hint="write the plan first; `## Files` belongs in it",
+                detail={"missing_plan": missing_plan},
+            )
         return GateResult(
             gate=GATE_ID, passed=False,
             evidence="plan file has no `## Files` section listing what will change",

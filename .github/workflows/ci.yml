@@ -41,11 +41,18 @@ jobs:
       - name: Unit tests
         run: python3 -I -m unittest discover tests -v
 
-  # Component rows point at real git repos. Resolving them needs network and
-  # credentials, so it is a separate job that stays green while _COMPONENTS is
-  # empty and starts exercising rows the moment one is added.
+  # Component rows point at real git repos. Resolving them is a network call,
+  # and on a pull_request the rows come from the PR -- a fork can point `repo`
+  # at any URL and `git ls-remote` will connect to it. That is a request the
+  # PR author chooses the destination of, made from a runner that may hold
+  # credentials. Two defences, both required:
+  #
+  #   1. only resolve on push to a branch this repo controls, never on
+  #      pull_request -- PR content does not decide what git dials
+  #   2. even then, `repo` must be on the allowlist before it is used
   components:
     name: Resolve component refs
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # 解析 _COMPONENTS 只是几次 git ls-remote；10 分钟足够，也能拦住网络挂死。
     timeout-minutes: 10
@@ -56,14 +63,14 @@ jobs:
         run: |
           set -euo pipefail
           rows=0
+          # Split the way daemon-harness.sh splits. This was a third copy of
+          # the parser, and the manual %%|* chain let a short row through.
           while IFS= read -r row || [ -n "$row" ]; do
             row="${row%%$'\r'}"
             [ -z "${row// /}" ] && continue
             case "$row" in \#*) continue ;; esac
 
-            name="${row%%|*}";  rest="${row#*|}"
-            repo="${rest%%|*}"; rest="${rest#*|}"
-            ref="${rest%%|*}"
+            IFS='|' read -r name repo ref _ _ <<<"$row"
 
             name="$(printf '%s' "$name" | xargs)"
             repo="$(printf '%s' "$repo" | xargs)"
@@ -75,6 +82,17 @@ jobs:
               echo "::error::malformed _COMPONENTS row: $row"
               exit 1
             fi
+
+            # Allowlist. The URL is what the row says, and on a push the row
+            # is this repo's own content -- but a mistyped or moved row must
+            # not become a request to an arbitrary host either.
+            case "$repo" in
+              https://github.com/ChenNachuan/*|git@github.com:ChenNachuan/*) ;;
+              *)
+                echo "::error::component $name: repo $repo is not on the ChenNachuan allowlist"
+                exit 1
+                ;;
+            esac
 
             rows=$((rows + 1))
             echo "resolving $name -> $repo@$ref"

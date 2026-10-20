@@ -61,12 +61,22 @@ SETTLED = ("filled", "declined")
 
 def _backfill_value(events: list[dict]) -> str | None:
     """Last `description_backfill` written back, or None. Mirrors the
-    "last writeback wins" rule the other gates read metadata with."""
+    "last writeback wins" rule the other gates read metadata with.
+
+    An actor cut, but a looser one than `_committed`'s. The allocation is
+    plan's alone -- an orchestrator that writes `assignment` has re-derived
+    the cut. The description is different: "filled" is plan's, and "declined"
+    is a person choosing not to fill it, which is a settlement either way.
+    What is *not* allowed is another agent's seat writing either.
+    """
     value = None
     for e in events_with(events, "writeback"):
         d = e.get("data") or {}
-        if d.get("field") == META_DESCRIPTION_BACKFILL:
-            value = d.get("value")
+        if d.get("field") != META_DESCRIPTION_BACKFILL:
+            continue
+        if e.get("actor") not in ("plan", "human"):
+            continue
+        value = d.get("value")
     return None if value is None else str(value)
 
 
@@ -132,21 +142,30 @@ def self_test() -> list[Case]:
     return [
         Case("no-plan-finalized-yet", [], True,
              note="nothing to enforce; G25 covers working without a plan"),
+        # The seat is named on purpose. `ev`'s default is `dev`, and a
+        # description the dev backfilled is not the settlement plan owes --
+        # the field is one `plan` writes after its checklist, and a decline
+        # is a person's call.
         Case("plan-finalized-description-settled",
-             [ev("plan_finalized", actor="plan"), ev("writeback",
+             [ev("plan_finalized", actor="plan"), ev("writeback", actor="plan",
                  field=META_DESCRIPTION_BACKFILL, value="filled")],
              True),
         Case("plan-finalized-human-declined",
-             [ev("plan_finalized", actor="plan"), ev("writeback",
+             [ev("plan_finalized", actor="plan"), ev("writeback", actor="human",
                  field=META_DESCRIPTION_BACKFILL, value="declined")],
              True,
              note="a human choosing not to fill is a settlement, not a gap"),
+        Case("backfill-by-another-seat-is-not-a-settlement",
+             [ev("plan_finalized", actor="plan"), ev("writeback", actor="dev",
+                 field=META_DESCRIPTION_BACKFILL, value="filled")],
+             False,
+             note="anyone could settle the description otherwise"),
         Case("plan-finalized-description-stale",
              [ev("plan_finalized", actor="plan")],
              False,
              note="the human confirmed but nothing was pasted"),
         Case("plan-finalized-no-decline-record",
-             [ev("plan_finalized", actor="plan"), ev("writeback",
+             [ev("plan_finalized", actor="plan"), ev("writeback", actor="plan",
                  field=META_DESCRIPTION_BACKFILL, value="pending")],
              False),
         # G25 accepts an `assignment` writeback in place of `plan_finalized`, so

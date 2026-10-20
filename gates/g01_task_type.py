@@ -62,10 +62,11 @@ def check(events: list[dict], workspace=None) -> GateResult:
         if not has(events, "test_run"):
             problems.append("development run emitted no test_run")
     elif task_type == "analysis":
-        if has(events, "code_changed"):
-            problems.append("analysis run emitted code_changed")
-        if has(events, "pr_created"):
-            problems.append("analysis run opened a PR")
+        # No branch here for code_changed / pr_created: `infer_task_type`
+        # returns `development` the moment either is present, so those two
+        # could never co-occur with `analysis`. They were dead code that read
+        # like a check.
+        pass
     elif task_type == "blocked":
         # A wall is a conclusion, not a blank. It claims no delivery, so it is
         # owed none -- but it must be a wall and not a quiet walk-away.

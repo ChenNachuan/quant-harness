@@ -340,7 +340,7 @@ if [[ -d "$BIN_SRC" ]]; then
   # changes, which is why the trampolines are thin and the logic lives beside
   # them rather than inside a file that grows.
   cp -R "$BIN_SRC/." "$BIN_DST/"
-  # Each trampoline is named and required. `chmod … 2>/dev/null || true` used
+  # Each trampoline is named and required. `chmod … || die "trampoline chmod failed — a renamed or missing bin/ entry must not report success"` used
   # to swallow a rename or an omission: assembly still reported success while
   # `hooks/guard-mention.sh` could no longer spawn `../bin/mention`, and only
   # the post-copy check in verify.sh (which runs in CI, not in production)

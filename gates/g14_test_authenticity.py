@@ -61,16 +61,27 @@ def _imports(tree: ast.AST) -> set[str]:
             for a in node.names:
                 out.add((a.name or "").split(".")[0])
         elif isinstance(node, ast.ImportFrom):
-            if node.level and node.module:
+            if node.module:
                 out.add(node.module.split(".")[0])
-            elif node.module:
-                out.add(node.module.split(".")[0])
+            # `from . import mod` has level=1 and module=None; the names are
+            # the import. The old branch required both and so recorded
+            # nothing -- a relative import of the very module under test
+            # looked like "no real import at all".
+            elif node.level:
+                for a in node.names:
+                    if a.name and a.name != "*":
+                        out.add(a.name.split(".")[0])
     return out
 
 
 def _has_assert(tree: ast.AST) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, ast.Assert):
+            # `assert True` asserts nothing. A suite of those met the "has an
+            # assertion" half of the check while testing zero behaviour.
+            probe = node.test
+            if isinstance(probe, ast.Constant) and probe.value in (True, False, None, 1, 0, ""):
+                continue
             return True
         if isinstance(node, ast.Call):
             fn = node.func

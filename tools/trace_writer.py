@@ -118,7 +118,6 @@ EVENT_FIELDS = ("ts", "seq", "phase", "actor", "action", "data")
 
 MAX_DATA_BYTES = 16 * 1024
 
-_ACTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$")
 
 
 class TraceError(Exception):
@@ -366,6 +365,14 @@ def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
 # ── check ────────────────────────────────────────────────────────────────────
 
 
+def _ts_key(raw: str):
+    """Sortable timestamp. Falls back to the raw string when unparseable."""
+    try:
+        return (0, datetime.datetime.fromisoformat(raw))
+    except ValueError:
+        return (1, raw)
+
+
 def check_trace(path: Path) -> list[dict]:
     """Integrity problems. Empty list means the file is sound."""
     problems: list[dict] = []
@@ -434,7 +441,11 @@ def check_trace(path: Path) -> list[dict]:
             problems.append({"kind": "schema", "line": lineno, "detail": str(exc)})
 
         ts = ev.get("ts")
-        if isinstance(ts, str) and last_ts is not None and ts < last_ts:
+        # Compare as times, not as strings. `_now_iso` writes local time with a
+        # %z offset, and lexicographic order is only valid when every event
+        # shares one -- a trace produced across machines in different zones
+        # reads as a regression when it is not.
+        if isinstance(ts, str) and last_ts is not None and _ts_key(ts) < _ts_key(last_ts):
             # Not fatal: clocks drift across machines. Reported so a reader can
             # spot an inserted line, which `seq` would not reveal on its own.
             problems.append({

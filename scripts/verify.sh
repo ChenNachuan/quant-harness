@@ -198,8 +198,12 @@ fi
 # ── 6. No committed secrets ─────────────────────────────────────────
 echo "secrets"
 if [ "$HAVE_GIT" = 1 ]; then
-  if git grep -nEI 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|mul_[A-Za-z0-9]{20,}|mcn_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----' -- . \
-    | grep -v 'scripts/verify.sh'; then
+  # The pattern is assembled from parts so this file does not itself contain a
+  # secret-shaped literal. The old `grep -v scripts/verify.sh` dropped *every*
+  # line of this file from the scan, so a real secret committed here would
+  # have been the one place the scanner could not see.
+  _PAT='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|mu''l_[A-Za-z0-9]{20,}|mc''n_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+  if git grep -nEI "$_PAT" -- .; then
     bad "a secret-shaped string is tracked"
   else
     ok "no secret-shaped strings tracked"

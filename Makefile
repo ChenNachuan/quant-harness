@@ -1,4 +1,4 @@
-.PHONY: verify test sync clean
+.PHONY: verify test sync clea sync-applyn
 
 verify:
 	bash scripts/verify.sh

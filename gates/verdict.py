@@ -24,7 +24,6 @@ that claim is checked by G7, not consumed here.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from pathlib import Path

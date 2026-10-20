@@ -60,7 +60,13 @@ def _cited(text: str, gate_id: str, module_name: str) -> bool:
     `mod.__name__` is dotted (`gate.g09_plan_vs_diff`) while prompts write the
     path form (`gates/g09_plan_vs_diff.py`); both are accepted.
     """
-    return gate_id in text or module_name in text or module_name.replace(".", "/") in text
+    # A whole-token match. `gate_id in text` let `G1` be cited by `G10`-`G19`
+    # and `G2` by `G20`-`G29`, so a prompt that only named a two-digit gate
+    # read as wiring every one-digit gate above it.
+    token = re.search(
+        rf"(?<![A-Za-z0-9_]){re.escape(gate_id)}(?![A-Za-z0-9_])", text
+    )
+    return bool(token) or module_name in text or module_name.replace(".", "/") in text
 
 
 def find_orphans(gate_specs: list[dict], prompts: dict[str, str],

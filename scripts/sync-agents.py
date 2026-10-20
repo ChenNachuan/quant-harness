@@ -99,10 +99,13 @@ def _looks_like_map_entry(payload: str) -> bool:
         return False
     key, _, val = payload.partition(":")
     key = key.strip()
+    val = val.strip()
     if not _KEY_RE.match(key):
         return False
     # A value that looks like a URL or a time is a scalar in prose, not a key.
-    return not key.startswith("http")
+    # The guard tested `key`, which never starts with "http" -- it was
+    # measuring the wrong side of the colon and never refused anything.
+    return not val.startswith("http")
 
 
 def parse_template(text: str, path: str) -> dict:
@@ -471,7 +474,13 @@ def main() -> int:
         # disappears without anyone noticing.
         for a in agents:
             first = PROMPTS_DIR / f"_prefix.{a['tiers'][0]}.md"
-            head = first.read_text(encoding="utf-8").strip().splitlines()[0]
+            prefix_text = first.read_text(encoding="utf-8").strip()
+            if not prefix_text:
+                raise SyncError(
+                    f"{first} is empty — a silent empty prefix is how a tier "
+                    f"disappears without anyone noticing"
+                )
+            head = prefix_text.splitlines()[0]
             if a["instructions"].lstrip().splitlines()[0] != head:
                 raise SyncError(
                     f"{a['name']}: assembled prompt does not begin with "
@@ -482,6 +491,12 @@ def main() -> int:
             # `$HARNESS_ROOT/…`; comparing against the raw file would flag every
             # prompt that ends by naming a tool. Compare like for like.
             tail = rewrite_harness_paths(tail)
+            if not tail.strip():
+                raise SyncError(
+                    f"{a['name']}: instructions.md is empty — an empty brief "
+                    f"passes an endswith('') check and assembles to a prompt "
+                    f"with nothing in it"
+                )
             if not a["instructions"].rstrip().endswith(tail[-80:]):
                 raise SyncError(
                     f"{a['name']}: assembled prompt does not end with its instructions.md"
@@ -556,6 +571,11 @@ def main() -> int:
             print(f"  keep   skills [{', '.join(a['skills'])}]")
 
     all_agent_templates = load_agents()
+
+    # --only narrows agents; it left every squad to reconcile regardless, so
+    # `--only dev` still rewrote descriptions on squads nobody asked about.
+    if args.only:
+        squads = [s for s in squads if s["name"] == args.only]
 
     for sq in squads:
         print(f"\nsquad {sq['name']}  ->  {sq['server_name']}")
