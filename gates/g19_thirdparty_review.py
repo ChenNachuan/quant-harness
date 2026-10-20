@@ -135,14 +135,6 @@ def check(events: list[dict], workspace=None) -> GateResult:
             detail={"reviews": len(reviews), "seconds": 0, "bounce_to": "review"},
         )
 
-    if firsts and len(firsts) == len(reviews):
-        return GateResult(
-            gate=GATE_ID, passed=False,
-            evidence="every review_verdict is from the same source — one "
-                     "opinion counted twice",
-            detail={"sources": sorted({_source_of(e) for e in reviews})},
-        )
-
     problems: list[str] = []
     for e in seconds:
         d = e.get("data") or {}

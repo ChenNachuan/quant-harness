@@ -180,6 +180,14 @@ fi
 # rest — the close-out, the request for acceptance.
 #
 # POSIX grep has no \p{Han}, and this must work on BSD grep too.
+# Validate before anything is posted. `ctx log` rejected a bad --action or a
+# name it does not know, but only *after* the comment had gone out and the
+# writeback had been written -- a typo left a comment on the issue and a trace
+# entry the log then refused to match.
+case "$ACTION" in
+  created|routed|delegated|started|updated|completed|blocked|escalated) ;;
+  *) die "--action must be one of created|routed|delegated|started|updated|completed|blocked|escalated, got '$ACTION'" ;;
+esac
 case "$ACTION" in
   blocked|escalated) TERMINAL=1 ;;
 esac
