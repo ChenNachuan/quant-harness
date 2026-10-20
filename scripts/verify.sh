@@ -478,7 +478,7 @@ if [ -n "$SYS_PY" ]; then
   if "$SYS_PY" -c 'import py_compile,sys
 from pathlib import Path
 bad=[]
-for root in ("harness","scripts"):
+for root in ("gates","tools","bin","hooks","scripts"):
     for p in sorted(Path(root).rglob("*.py")):
         if "__pycache__" in str(p): continue
         try: py_compile.compile(str(p), doraise=True)
