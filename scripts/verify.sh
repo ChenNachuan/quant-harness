@@ -159,9 +159,13 @@ while IFS= read -r row || [ -n "$row" ]; do
   [ -z "${row// /}" ] && continue
   case "$row" in \#*) continue ;; esac
 
-  name="${row%%|*}";  rest="${row#*|}"
-  repo="${rest%%|*}"; rest="${rest#*|}"
-  ref="${rest%%|*}"
+  # Split the way daemon-harness.sh splits -- IFS on every pipe -- so a row
+  # that is short a field lands short a field here too. The old manual
+  # %%|* chain left `ref` holding `repo` for a two-field row: verify said ok
+  # and the daemon dropped the component.
+  IFS='|' read -r name repo ref _ _ <<EOFROW
+$row
+EOFROW
 
   name="$(printf '%s' "$name" | xargs)"
   repo="$(printf '%s' "$repo" | xargs)"
@@ -177,6 +181,19 @@ while IFS= read -r row || [ -n "$row" ]; do
   fi
 done < harness/daemon/_COMPONENTS
 note "component rows parsed: $rows"
+
+# A row short a field is a finding here and a dropped component in the daemon.
+# The manual %%|* split used to leave `ref` holding `repo`, so verify said ok
+# and the daemon never shipped the thing.
+_SHORT_REF="$(IFS='|' read -r _n _r f _ _ <<EOFROW
+name|repo
+EOFROW
+printf '%s' "$f")"
+if [ -z "$_SHORT_REF" ]; then
+  ok "a two-field _COMPONENTS row is caught by the same split the daemon uses"
+else
+  bad "a two-field _COMPONENTS row still parses as having a ref '$_SHORT_REF'"
+fi
 
 # ── 6. No committed secrets ─────────────────────────────────────────
 echo "secrets"
@@ -857,25 +874,30 @@ else
   bad "targets: counted an inert link as a target: $T3"
 fi
 
+# Each refusal asserts on the *reason*, not just a non-zero exit. Without
+# `--dry-run` and without a message check, a body that got past the policy
+# gates failed later with "multica CLI not found" and the fixture called that
+# a policy refusal. Exit codes alone cannot tell the two apart.
+pc_refuses() {  # pc_refuses <expected-substring> <args...>
+  local want="$1"; shift
+  local out rc=0
+  out="$("$PC" DEV-X "$@" --agent probe --dry-run 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    bad "post-comment accepted: $*"
+    return
+  fi
+  case "$out" in
+    *"$want"*) ok "post-comment refuses: $want" ;;
+    *) bad "post-comment refused $* for the wrong reason: $(printf '%s' "$out" | tr '\n' ' ' | head -c 120)" ;;
+  esac
+}
+
 printf '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8) and [@Test](mention://agent/2ddfc130-348a-4d96-b05f-83b124779a6d)\n' > "$GT/fan.md"
-if "$PC" DEV-X --content-file "$GT/fan.md" --agent probe >/dev/null 2>&1; then
-  bad "post-comment accepted a two-agent fan-out"
-else
-  ok "post-comment refuses a two-agent fan-out"
-fi
+pc_refuses "Delegate one task to one agent" --content-file "$GT/fan.md"
 
 printf '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8)\n' > "$GT/one.md"
-if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Test >/dev/null 2>&1; then
-  bad "post-comment accepted --delegate naming a different agent"
-else
-  ok "post-comment refuses --delegate that does not match the body"
-fi
-
-if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --note --delegate Dev >/dev/null 2>&1; then
-  bad "post-comment accepted --note with --delegate"
-else
-  ok "post-comment refuses --note together with --delegate"
-fi
+pc_refuses "but --delegate names" --content-file "$GT/one.md" --delegate Test
+pc_refuses "mutually exclusive" --content-file "$GT/one.md" --note --delegate Dev
 
 # /note is what makes a comment inert. Assert the prefix lands as the body's
 # first token — isNoteComment matches on the first whitespace-delimited token,

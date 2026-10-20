@@ -81,9 +81,13 @@ def find_over_budget(prefix_dir=None, agents_dir=None) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None, roles=None) -> GateResult:
+def check(events: list[dict], workspace=None, roles=None,
+          prefix_dir=None, agents_dir=None) -> GateResult:
     del events, workspace  # this gate inspects the harness, not a run
-    # `roles` is a test seam; live runs introspect the assembled tree.
+    # `roles`, `prefix_dir` and `agents_dir` are test seams; live runs
+    # introspect the assembled tree. A fixture that reaches the real `check`
+    # is what proves the gate; one that calls a helper copy proves only the
+    # copy, and the gate can rot underneath a green run.
     dirs = list(roles) if roles is not None else list(iter_agent_dirs())
     if not dirs:
         # Not a pass. A budget measured against nothing used to report
@@ -99,7 +103,7 @@ def check(events: list[dict], workspace=None, roles=None) -> GateResult:
                  "every prompt within budget.",
             detail={"roles": 0, "bounce_to": "human"},
         )
-    problems = find_over_budget()
+    problems = find_over_budget(prefix_dir=prefix_dir, agents_dir=agents_dir)
 
     # Assembled size only makes sense for templates that assemble.
     try:
@@ -138,12 +142,31 @@ def check(events: list[dict], workspace=None, roles=None) -> GateResult:
 
 
 def self_test() -> list[Case]:
-    def make(label: str, prefixes: dict[str, int], briefs: dict[str, int],
+    # Through `check`, against a real tree on disk. `_find_in_memory` is a
+    # second copy of the ceiling rule written for fixtures; a self-test that
+    # calls it proves the copy and lets the gate's own path rot underneath.
+    import tempfile
+
+    def build(prefix_bytes: int, brief_bytes: int):
+        root = Path(tempfile.mkdtemp())
+        pdir = root / "prompts"
+        adir = root / "agents" / "dev"
+        pdir.mkdir(parents=True)
+        adir.mkdir(parents=True)
+        (pdir / "_prefix.core.md").write_bytes(b"x" * prefix_bytes)
+        (adir / "instructions.md").write_bytes(b"y" * brief_bytes)
+        (adir / "agent.yaml").write_text("name: dev\n", encoding="utf-8")
+        return root, pdir, root / "agents", [adir]
+
+    def make(label: str, prefix_bytes: int, brief_bytes: int,
              expect_pass: bool) -> Case:
-        def probe(_events, _ws, _p=prefixes, _b=briefs):
-            problems = _find_in_memory(_p, _b)
-            return GateResult(gate=GATE_ID, passed=not problems,
-                              evidence="; ".join(problems) or "within budget")
+        def probe(_events, _ws, _pb=prefix_bytes, _bb=brief_bytes):
+            root, pdir, adir, roles = build(_pb, _bb)
+            try:
+                return check([], roles=roles, prefix_dir=pdir, agents_dir=adir)
+            finally:
+                import shutil
+                shutil.rmtree(root, ignore_errors=True)
 
         return Case(label, [], expect_pass, check_fn=probe)
 
@@ -151,16 +174,10 @@ def self_test() -> list[Case]:
         return check([], roles=[])
 
     return [
-        make("within-budget",
-             {"_prefix.core.md": 100}, {"dev": 100}, True),
-        make("prefix-over",
-             {"_prefix.core.md": MAX_PREFIX_BYTES + 1}, {"dev": 100}, False),
-        make("brief-over",
-             {"_prefix.core.md": 100},
-             {"dev": MAX_INSTRUCTIONS_BYTES + 1}, False),
-        make("both-over",
-             {"_prefix.core.md": MAX_PREFIX_BYTES + 1},
-             {"dev": MAX_INSTRUCTIONS_BYTES + 1}, False),
+        make("within-budget", 100, 100, True),
+        make("prefix-over", MAX_PREFIX_BYTES + 1, 100, False),
+        make("brief-over", 100, MAX_INSTRUCTIONS_BYTES + 1, False),
+        make("both-over", MAX_PREFIX_BYTES + 1, MAX_INSTRUCTIONS_BYTES + 1, False),
         # A budget measured against nothing is not a pass. With no role
         # templates in view this used to report success while measuring 0B of
         # prompt — the exact vacuous green G24 refuses in its own way.

@@ -60,7 +60,12 @@ def _live_target(url: str) -> tuple[str | None, str]:
     return d.get("baseRefName"), "verified"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, live=None) -> GateResult:
+    """`live` is a test seam. The self-test must not put a GitHub PR url in
+    front of `gh` with the CLI on PATH — that is a real network request from
+    the gate's own test suite. Live runs use `_live_target`.
+    """
+    live = live if live is not None else _live_target
     prs = events_with(events, "pr_created")
     if not prs:
         return GateResult(gate=GATE_ID, passed=True,
@@ -79,7 +84,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
                 f"{INTEGRATION_BRANCH} or a release/* branch"
             )
 
-        live, how = _live_target(url)
+        live, how = live(url)
         notes.append(f"{url or '(no url)'}: {how}")
         if live and not base_is_deliverable(live):
             problems.append(f"PR {url} really targets {live!r} ({how})")
@@ -106,8 +111,15 @@ def self_test() -> list[Case]:
                 "data": {"url": url, "target_branch": target,
                          "source_branch": "f", "sha": "abc"}}
 
-    def make(label: str, events, expect_pass: bool) -> Case:
-        return Case(label, events, expect_pass)
+    # A GitHub-shaped url with `gh` on PATH makes the gate issue a real
+    # `gh pr view` — from the self-test. The seam keeps the suite hermetic.
+    def offline(_url):
+        return None, "unverified: fixture"
+
+    def make(label, events, expect_pass):
+        def probe(_events, _ws, _e=events, _ok=expect_pass):
+            return check(_e, live=offline)
+        return Case(label, [], expect_pass, check_fn=probe)
 
     U = "https://github.com/o/r/pull/1"
     return [
