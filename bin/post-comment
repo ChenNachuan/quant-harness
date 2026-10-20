@@ -162,7 +162,14 @@ fi
 # ── gate 1: no bare @Name may leave this process ─────────────────────────────
 # --cached: this gate must be deterministic and must not reach the network. A
 # cached roster catches real names; the name-shape heuristic catches the rest.
-"$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
+# A `/note` wakes nobody by definition, so the bare-@ risk this gate exists to
+# stop cannot happen there. Running it anyway refused notes like `ping @Alice`
+# -- forcing a UUID on a name that was never going to wake anyone is friction
+# with no safety gain. Only comments that CAN join the dispatch chain are held
+# to the canonical-mention rule.
+if [ "$NOTE" -eq 0 ]; then
+  "$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
+fi
 
 # ── gate 1b/1c: the reader decides the language and the shape ───────────────
 # There are exactly two kinds of comment and they are not interchangeable.

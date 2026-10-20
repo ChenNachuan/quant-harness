@@ -125,7 +125,7 @@ ACTIVITY_VALUES = {"action", "no_action", "failed"}
 VALUE_FLAGS = {
     "--output", "--key", "--value", "--type", "--to", "--to-id",
     "--thread", "--tail", "--recent", "--since", "--before",
-    "--before-id", "--reason",
+    "--before-id", "--reason", "--status",
     "--title", "--description-file", "--parent", "--stage", "--priority",
 }
 META_OPS = {"set": "set", "del": "delete", "delete": "delete"}
