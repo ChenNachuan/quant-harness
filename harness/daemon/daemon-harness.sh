@@ -226,26 +226,20 @@ prune_old_versions() {
 
 PLUGIN_DIRS=()
 
+# The row format has one parser: scripts/component-rows.sh. It used to be
+# split here, in scripts/verify.sh §5 and in .github/workflows/ci.yml -- three
+# copies that agreed until they did not, and the disagreement drops a component
+# silently. `-` means empty and build-cmd may itself contain `|`; that shape is
+# the parser's business now, not three callers'.
+ROW_PARSER="${HARNESS_ROOT}/scripts/component-rows.sh"
+if [[ ! -f "$ROW_PARSER" ]]; then
+  echo "daemon-harness: required file missing: $ROW_PARSER" >&2
+  exit 1
+fi
+
 if [[ -f "$COMPONENTS_FILE" ]]; then
-  while IFS= read -r row || [[ -n "$row" ]]; do
-    row="${row%%$'\r'}"
-    [[ -z "${row// /}" || "$row" == \#* ]] && continue
-
-    IFS='|' read -r name repo ref plugin_subpath build_cmd <<<"$row"
-    name="$(echo "$name" | xargs)"
-    repo="$(echo "$repo" | xargs)"
-    ref="$(echo "$ref" | xargs)"
-    plugin_subpath="$(echo "$plugin_subpath" | xargs)"
-    [[ "$repo" == "-" ]] && repo=""
-    [[ "$ref" == "-" ]] && ref=""
-    [[ "$plugin_subpath" == "-" ]] && plugin_subpath=""
-    [[ "$build_cmd" == "-" ]] && build_cmd=""
-
-    if [[ -z "$name" || -z "$repo" || -z "$ref" ]]; then
-      warn "skipping malformed row: $row"
-      continue
-    fi
-
+  while IFS=$'\t' read -r name repo ref plugin_subpath build_cmd || [[ -n "$name" ]]; do
+    [[ -z "${name// /}" ]] && continue
     if ! sha="$(resolve_sha "$repo" "$ref")" || [[ -z "$sha" ]]; then
       warn "component ${name}: cannot resolve ${repo}@${ref}; skipping"
       record_component "$name" "" "degraded" "cannot resolve ${repo}@${ref}" ""
@@ -297,7 +291,7 @@ if [[ -f "$COMPONENTS_FILE" ]]; then
 
     record_component "$name" "$sha" "ok" "" "$plugin_subpath"
     log "component ${name} ready at ${sha}"
-  done < "$COMPONENTS_FILE"
+  done < <("$ROW_PARSER" "$COMPONENTS_FILE")
 else
   log "no _COMPONENTS file; assembling nothing"
 fi

@@ -63,25 +63,13 @@ jobs:
         run: |
           set -euo pipefail
           rows=0
-          # Split the way daemon-harness.sh splits. This was a third copy of
-          # the parser, and the manual %%|* chain let a short row through.
-          while IFS= read -r row || [ -n "$row" ]; do
-            row="${row%%$'\r'}"
-            [ -z "${row// /}" ] && continue
-            case "$row" in \#*) continue ;; esac
-
-            IFS='|' read -r name repo ref _ _ <<<"$row"
-
-            name="$(printf '%s' "$name" | xargs)"
-            repo="$(printf '%s' "$repo" | xargs)"
-            ref="$(printf '%s' "$ref" | xargs)"
-            [ "$repo" = "-" ] && repo=""
-            [ "$ref" = "-" ] && ref=""
-
-            if [ -z "$name" ] || [ -z "$repo" ] || [ -z "$ref" ]; then
-              echo "::error::malformed _COMPONENTS row: $row"
-              exit 1
-            fi
+          # The row format has one parser: scripts/component-rows.sh. This
+          # step used to split `_COMPONENTS` itself -- a third copy of the
+          # format, which the file header owns and daemon-harness.sh reads.
+          # A format change has to land in one place now; here it only decides
+          # which hosts to dial.
+          while IFS=$'\t' read -r name repo ref _ _; do
+            [ -z "${name// /}" ] && continue
 
             # Allowlist. The URL is what the row says, and on a push the row
             # is this repo's own content -- but a mistyped or moved row must
@@ -96,12 +84,23 @@ jobs:
 
             rows=$((rows + 1))
             echo "resolving $name -> $repo@$ref"
-            if ! sha="$(git ls-remote "$repo" "$ref" 2>/dev/null | awk 'NF >= 2 && $1 !~ /^#/ { print $1; exit }')" || [ -z "$sha" ]; then
+            # Do not discard git's own diagnostic. A DNS/auth/404 failure used
+            # to be reported only as "cannot resolve repo@ref", with the reason
+            # thrown away by `2>/dev/null`.
+            if ! out="$(GIT_TERMINAL_PROMPT=0 git ls-remote "$repo" "$ref" 2>&1)" \
+               || [ -z "$out" ]; then
               echo "::error::component $name: cannot resolve $repo@$ref"
+              printf '%s\n' "$out" | sed 's/^/    /'
+              exit 1
+            fi
+            sha="$(printf '%s\n' "$out" | awk 'NF >= 2 && $1 !~ /^#/ { print $1; exit }')"
+            if [ -z "$sha" ]; then
+              echo "::error::component $name: $repo@$ref matched no ref"
+              printf '%s\n' "$out" | sed 's/^/    /'
               exit 1
             fi
             echo "  resolved $name at $sha"
-          done < harness/daemon/_COMPONENTS
+          done < <(bash scripts/component-rows.sh harness/daemon/_COMPONENTS)
 
           echo "component rows checked: $rows"
           if [ "$rows" -eq 0 ]; then

@@ -153,47 +153,112 @@ python3 -c "import json; json.load(open('harness/daemon/settings.json'))" 2>/dev
 # fields are pipe-separated with '-' meaning empty, and build-cmd may itself
 # contain '|' so it is the remainder after the fourth separator.
 echo "component rows"
-rows=0
-while IFS= read -r row || [ -n "$row" ]; do
-  row="${row%%$'\r'}"
-  [ -z "${row// /}" ] && continue
-  case "$row" in \#*) continue ;; esac
-
-  # Split the way daemon-harness.sh splits -- IFS on every pipe -- so a row
-  # that is short a field lands short a field here too. The old manual
-  # %%|* chain left `ref` holding `repo` for a two-field row: verify said ok
-  # and the daemon dropped the component.
-  IFS='|' read -r name repo ref _ _ <<EOFROW
-$row
-EOFROW
-
-  name="$(printf '%s' "$name" | xargs)"
-  repo="$(printf '%s' "$repo" | xargs)"
-  ref="$(printf '%s' "$ref" | xargs)"
-  [ "$repo" = "-" ] && repo=""
-  [ "$ref" = "-" ] && ref=""
-
-  if [ -z "$name" ] || [ -z "$repo" ] || [ -z "$ref" ]; then
-    bad "malformed _COMPONENTS row: $row"
-  else
-    rows=$((rows + 1))
+# One parser, scripts/component-rows.sh. There used to be three copies of this
+# split -- daemon-harness.sh, here, and .github/workflows/ci.yml -- and they
+# agreed until they did not. A disagreement drops a component silently.
+if COMP_ROWS="$(bash scripts/component-rows.sh harness/daemon/_COMPONENTS 2>&1)"; then
+  rows=$(printf '%s\n' "$COMP_ROWS" | grep -c . || true)
+  printf '%s\n' "$COMP_ROWS" | while IFS=$'\t' read -r name repo ref _ _; do
     ok "row '$name' -> $repo@$ref"
-  fi
-done < harness/daemon/_COMPONENTS
-note "component rows parsed: $rows"
-
-# A row short a field is a finding here and a dropped component in the daemon.
-# The manual %%|* split used to leave `ref` holding `repo`, so verify said ok
-# and the daemon never shipped the thing.
-_SHORT_REF="$(IFS='|' read -r _n _r f _ _ <<EOFROW
-name|repo
-EOFROW
-printf '%s' "$f")"
-if [ -z "$_SHORT_REF" ]; then
-  ok "a two-field _COMPONENTS row is caught by the same split the daemon uses"
+  done
+  note "component rows parsed: $rows"
 else
-  bad "a two-field _COMPONENTS row still parses as having a ref '$_SHORT_REF'"
+  bad "the shared _COMPONENTS parser refused the shipped file: $COMP_ROWS"
 fi
+
+# The parser is the only reader, so what it does to a short row is what the
+# daemon does. A two-field row must be a hard error, not a dropped component.
+SHORT_TMP="$(mktemp)"
+printf 'name|repo\n' > "$SHORT_TMP"
+if bash scripts/component-rows.sh "$SHORT_TMP" >/dev/null 2>&1; then
+  bad "a two-field _COMPONENTS row parsed as complete"
+else
+  ok "a two-field _COMPONENTS row is refused by the shared parser"
+fi
+rm -f "$SHORT_TMP"
+
+# --- O: CI and release say things the tree does not honour ------------------
+O_PY="$(mktemp)"
+cat > "$O_PY" <<'OPY'
+import re, subprocess, pathlib, sys
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+mk = pathlib.Path("Makefile").read_text(encoding="utf-8")
+# #185 + an insertion accident: `.PHONY: ... clea sync-applyn` named two
+# targets that do not exist and left the two real ones un-phonied. A file or
+# directory named `clean` then makes `make clean` a silent no-op.
+m = re.search(r"^\.PHONY:(.*)$", mk, re.M)
+phony = set((m.group(1) if m else "").split())
+# `.PHONY:` itself matches a `name:` line. Exclude the special targets by name
+# rather than by accident of spelling.
+targets = set(re.findall(r"^([A-Za-z0-9_.-]+):", mk, re.M)) - {".PHONY", "test"}
+want("every Makefile target is .PHONY",
+     targets <= phony, f"targets={sorted(targets)} phony={sorted(phony)}")
+want(".PHONY names no phantom target",
+     phony <= targets | {"test"}, f"phantom={sorted(phony - targets - {'test'})}")
+
+rel = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+ci = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+# #75 A `v*` tag on a work-in-progress branch, or a re-tag of an older
+# unreviewed commit, becomes a GitHub Release whose notes tell operators to pin
+# that ref. Nothing checks the tag is reachable from the branch CI verifies.
+want("release checks the tag is reachable from main",
+     bool(re.search(r"merge-base|is-ancestor|ancestor", rel)),
+     "any v* tag is published as a supported pin")
+
+# #77 The workflow comment anticipates a tag being deleted and re-pushed
+# (that is why cancel-in-progress is false), but the second run then reaches
+# `gh release create` for a release that already exists and goes red.
+want("release is idempotent on a re-pushed tag",
+     bool(re.search(r"gh release (view|get)\b|release already exists|already published", rel)),
+     "a re-pushed tag turns an already-published release red")
+
+# #72 `2>/dev/null` throws away git's own diagnostic, so a DNS/auth/404
+# failure is reported only as "cannot resolve repo@ref". Strip comments first:
+# the note explaining the fix is the one place that still spells the old form.
+ci_code = "\n".join(
+    ln for ln in ci.splitlines()
+    if not ln.lstrip().startswith("#") and not ln.lstrip().startswith("//")
+)
+want("ci surfaces the git error on a resolve failure",
+     "2>/dev/null" not in ci_code and "GIT_TERMINAL_PROMPT=0" in ci_code,
+     "git's diagnostic is discarded")
+
+# #183 the area dropdown must offer the areas this tree actually has.
+bug = pathlib.Path(".github/ISSUE_TEMPLATE/bug_report.yml").read_text(encoding="utf-8")
+for area in ("schemas/", "squads/", "rules/", "templates/"):
+    want(f"bug template offers {area}", area in bug)
+
+# #184 one parser for _COMPONENTS. Three copies agreed today and a format
+# change has to land in three places, with a silent failure mode.
+comp = pathlib.Path("scripts/component-rows.sh")
+want("one _COMPONENTS parser exists", comp.is_file(),
+     "the row format is parsed in three places")
+if comp.is_file():
+    want("ci.yml uses the shared parser", "component-rows" in ci)
+    want("verify.sh uses the shared parser",
+         "component-rows" in pathlib.Path("scripts/verify.sh").read_text(encoding="utf-8"))
+    dh = pathlib.Path("harness/daemon/daemon-harness.sh").read_text(encoding="utf-8")
+    want("daemon-harness.sh uses the shared parser", "component-rows" in dh)
+
+print("O problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+OPY
+if OOUT="$(python3 -I "$O_PY" 2>&1)"; then
+  ok "CI/release: phony targets, a tag that means what it says, one parser"
+else
+  bad "CI/release: $OOUT"
+fi
+rm -f "$O_PY"
+
 
 # --- M: sync-agents, one rewrite and two-way reconciliation --------------
 M_PY="$(mktemp)"

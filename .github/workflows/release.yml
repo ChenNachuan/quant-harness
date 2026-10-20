@@ -38,6 +38,23 @@ jobs:
       - name: Unit tests
         run: python3 -I -m unittest discover tests -v
 
+      # A `v*` tag is whatever commit someone pushed it at. Publishing it as a
+      # release tells operators to pin `MULTICA_HARNESS_REF=$tag`, so a tag on
+      # a work-in-progress branch, or a re-tag of an older unreviewed commit,
+      # silently turns unreviewed code into a supported pin. The tag has to be
+      # reachable from the branch CI verifies.
+      - name: Refuse a tag that is not on main
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          git fetch origin main --quiet
+          if ! git merge-base --is-ancestor "$tag" origin/main; then
+            echo "::error::$tag is not an ancestor of origin/main -- a release pin must name a reviewed commit"
+            echo "  tag commits not on main:"
+            git log --oneline origin/main.."$tag" | sed 's/^/    /' || true
+            exit 1
+          fi
+
       - name: Create GitHub Release
         permissions:
           contents: write
@@ -46,6 +63,15 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
+
+          # Idempotent. The concurrency block above deliberately does NOT
+          # cancel in progress, because a tag that is deleted and re-pushed
+          # queues a second run -- and that run must not go red on a release
+          # that already exists. Same for a re-run of a partially completed one.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release for $tag already exists -- nothing to do"
+            exit 0
+          fi
 
           # Notes cover commits since the previous tag, first tag gets all of them.
           if prev="$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null)"; then
