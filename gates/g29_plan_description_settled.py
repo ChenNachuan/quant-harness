@@ -39,6 +39,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gates._lib import (  # noqa: E402
+    authored_value,
     Case,
     GateResult,
     ev,
@@ -69,18 +70,14 @@ def _backfill_value(events: list[dict]) -> str | None:
     the other -- a human who pasted nothing was recorded as having filled it,
     and a plan that never asked anyone declined on their behalf. Either is a
     settlement nobody made.
+
+    Which seat may write which value is declared once, in
+    `_lib.AUTHORITATIVE_PAIRS`, and read through `_lib.authored_value` -- the
+    same helper `_committed` uses. Two functions with two ideas of who is
+    allowed is how the two drift.
     """
-    value = None
-    for e in events_with(events, "writeback"):
-        d = e.get("data") or {}
-        if d.get("field") != META_DESCRIPTION_BACKFILL:
-            continue
-        actor = str(e.get("actor") or "")
-        raw = str(d.get("value") or "")
-        # Only the pairing that means something counts.
-        if (actor, raw) == ("plan", "filled") or (actor, raw) == ("human", "declined"):
-            value = d.get("value")
-    return None if value is None else str(value)
+    raw = authored_value(events, META_DESCRIPTION_BACKFILL)
+    return None if raw is None else str(raw)
 
 
 def _committed(events: list[dict]) -> list[str]:

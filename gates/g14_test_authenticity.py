@@ -34,6 +34,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import Case, GateResult, events_with, run_cli  # noqa: E402
 
 GATE_ID = "G14"
+
+#: Inflation-ceiling headroom. `def test_` count UNDERSTATES collection --
+#: `@pytest.mark.parametrize` with 10 rows is 10 cases from 1 function -- so
+#: the bound is a multiple, not an equality. The gate's job is to catch a
+#: count that is impossible for this workspace, not to reproduce pytest's
+#: collection algorithm. Anything within a large multiple of the function
+#: count is a real table; anything far past it is `echo test_count=999`.
+SANITY_MULTIPLE = 50
+SANITY_FLOOR = 100
 GATE_NAME = "unit_test_authenticity"
 GATE_OWNERS = ("dev", "dev-debug", "test")
 GATE_STOPS = "tests that cannot fail: no assert, no import of the code under test, or inflated case counts"
@@ -109,9 +118,19 @@ def _copy_pair(tree: ast.AST, path: Path) -> bool:
                 if any(isinstance(c, ast.FunctionDef) and c.name == base
                        for c in node.body):
                     return True
+    # PAS-849's tell is NOT the name pairing -- it is a PASTED implementation
+    # with nothing real imported. `def make_payload()` beside
+    # `def test_make_payload()` is the most ordinary test layout there is, and
+    # flagging it costs the gate its credibility with every dev who writes a
+    # helper. The class-body branch above keeps the in-class shape; this half
+    # additionally requires the file to import no real module (a copied test
+    # has nothing to import, which is why it was pasted).
     names = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-    return any(f"test_{n}" in names and n in names and n.startswith("test_") is False
-               for n in names)
+    if not any(f"test_{n}" in names and n in names and not n.startswith("test_")
+               for n in names):
+        return False
+    imported = _imports(tree)
+    return not (imported - STDLIBISH)
 
 
 def analyse_file(path: Path, root: Path) -> list[str]:
@@ -166,14 +185,33 @@ def check(events: list[dict], workspace=None) -> GateResult:
     declared: list[tuple[str, int]] = []
     for e in runs:
         d = e.get("data") or {}
-        try:
-            declared.append((str(d.get("log_path", "")), int(d.get("test_count") or 0)))
-        except (TypeError, ValueError):
-            problems.append(f"test_run#seq={e.get('seq')} has a non-integer test_count")
+        raw_count = d.get("test_count")
+        # An integer, not "whatever int() accepts". `int(True or 0)` is 1, so
+        # `test_count: true` read as one collected test; `int("3")` is 3, so a
+        # string passed as a count. Same predicate `trace_writer` applies at
+        # emit -- one payload must not be refused on the way in and accepted
+        # on the way out.
+        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+            problems.append(
+                f"test_run#seq={e.get('seq')} has a non-integer test_count "
+                f"({raw_count!r})"
+            )
+            continue
+        declared.append((str(d.get("log_path", "")), int(raw_count)))
 
     def _is_test_file(name: str) -> bool:
-        return (name.startswith("test_") or "/test" in name
-                or name.endswith("_test.py") or "tests/" in name)
+        """A file pytest would collect, by NAME -- not "anything under tests/".
+
+        `tests/conftest.py`, `tests/__init__.py`, `tests/helpers.py` and
+        `tests/fixtures.py` are test *infrastructure*: they define no cases and
+        are not supposed to. Counting them as test modules made `analyse_file`
+        refuse a perfectly good diff for "no def test_ functions". pytest
+        itself collects `test_*` / `*_test`; this matcher is the same
+        convention, and both call sites (the diff filter and the suite
+        counter) share it.
+        """
+        base = name.rsplit("/", 1)[-1]
+        return base.startswith("test_") or base.endswith("_test.py")
 
     def _suite_funcs(base: Path) -> int:
         """Every `def test_` the workspace could run, not just this diff's.
@@ -239,32 +277,36 @@ def check(events: list[dict], workspace=None) -> GateResult:
                 f"static checks as code_compiled, not test_run"
             )
 
-    if declared and total_funcs == 0:
-        # No test file that exists backs the count: the diff named none, or
-        # every file it named is gone. Either way a count with nothing behind
-        # it is a claim, not evidence — and dropping the missing-file refusal
-        # must not hand back the forgery it was reaching for.
-        for log_path, count in declared:
-            if count > 0:
-                problems.append(
-                    f"test_run reports {count} cases but no existing test "
-                    f"file corroborates them"
-                    + (f" (log {log_path})" if log_path else "")
-                )
-    elif declared and total_funcs:
-        # The bound is the suite, not the diff. A run may execute a subset of
-        # what the trace touched (one file of 24 cases) and it may execute a
-        # superset (all of tests/unit/ while the diff touched one file).
-        # Neither is inflation. Inflation is claiming more cases than the
-        # workspace can run at all.
+    if declared:
+        # ONE bound, and it is the suite's. The old shape split on
+        # `total_funcs` -- the `def test_` count in the files the DIFF named
+        # -- so a source-only fix that reuses the existing suite (the most
+        # ordinary regression run there is) fell into "no test file
+        # corroborates them" and read as a forgery. The bound is what the
+        # workspace can run, not what this diff touched.
         suite_funcs = _suite_funcs(root)
         for log_path, count in declared:
             if count <= 0:
                 continue  # already reported above
-            if suite_funcs and count > suite_funcs:
+            if suite_funcs == 0:
+                problems.append(
+                    f"test_run reports {count} cases but no test file in "
+                    f"the workspace corroborates them"
+                    + (f" (log {log_path})" if log_path else "")
+                )
+                continue
+            # `def test_` count is a floor on collection, not the count:
+            # `@pytest.mark.parametrize` turns one function into N cases and
+            # unittest's subTest does the same. A precise ceiling would mean
+            # reproducing pytest's collection; this gate is a sanity check, so
+            # the ceiling is a generous multiple -- headroom for any real
+            # table, still far below `echo test_count=999`.
+            ceiling = max(suite_funcs * SANITY_MULTIPLE, suite_funcs + SANITY_FLOOR)
+            if count > ceiling:
                 problems.append(
                     f"test_run reports {count} cases but the workspace "
-                    f"defines only {suite_funcs} def test_ functions"
+                    f"defines only {suite_funcs} def test_ functions "
+                    f"(sanity ceiling {ceiling})"
                 )
 
     if problems:
@@ -331,6 +373,56 @@ def self_test() -> list[Case]:
         "def test_c():\n    assert mod.add(-1, 1) == 0\n",
         encoding="utf-8")
 
+    # Each of these shapes needs a root of its own. The shared fixture root
+    # already holds half a dozen test files, so a suite-wide bound would be
+    # satisfied by them and the case would pass for the wrong reason.
+    def raw_run(**data) -> dict:
+        return {"action": "test_run", "actor": "dev", "phase": "P3",
+                "data": dict({"cmd": "pytest", "exit_code": 0,
+                              "log_path": "t.log", "failed_count": 0}, **data)}
+
+    def isolated(files: dict[str, str]) -> Path:
+        r = Path(tempfile.mkdtemp(prefix="g14-iso-"))
+        (r / "mod.py").write_text("def add(a, b):\n    return a + b\n",
+                                  encoding="utf-8")
+        for rel, body in files.items():
+            dest = r / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(body, encoding="utf-8")
+        return r
+
+    skip_root = isolated({"build/test_many.py":
+                          "import mod\ndef test_x():\n    assert mod.add(1, 2) == 3\n"})
+    param_root = isolated({
+        "test_param.py":
+        "import mod\nimport pytest\n"
+        "@pytest.mark.parametrize('a,b,expected', [(1, 2, 3), (2, 2, 4), (0, 0, 0)])\n"
+        "def test_add(a, b, expected):\n    assert mod.add(a, b) == expected\n",
+    })
+    suite_root = isolated({
+        "test_real.py": "import mod\ndef test_add():\n    assert mod.add(1, 2) == 3\n",
+    })
+    # No test file AT ALL. The suite fallback is what stops a source-only fix
+    # being read as a forgery -- but a count with an empty workspace still has
+    # nothing behind it, and that refusal has to survive.
+    barren_root = isolated({})
+    # One test file, one function. `count-inflated` must land far past any
+    # real parametrize table, not just past the function count.
+    one_root = isolated({
+        "test_one.py": "import mod\ndef test_add():\n    assert mod.add(1, 2) == 3\n",
+    })
+    helper_root = isolated({
+        "tests/conftest.py": "import mod\n\ndef pytest_collection_modifyitems(items):\n    return items\n",
+        "tests/helpers.py": "import mod\n\ndef make_payload():\n    return mod.add(1, 2)\n",
+        "test_make_payload.py":
+        "import mod\nimport tests.helpers as h\n"
+        "def make_payload():\n    return 42\n"
+        "def test_make_payload():\n    assert h.make_payload() == 3\n",
+        "test_pasted.py":
+        "def make_payload():\n    return 42\n"
+        "def test_make_payload():\n    assert make_payload() == 42\n",
+    })
+
     return [
         Case("real-test", [code("test_good.py"), run(1)], True, workspace=root),
         Case("no-assert", [code("test_noassert.py")], False, workspace=root),
@@ -344,10 +436,14 @@ def self_test() -> list[Case]:
         # But a count with nothing existing behind it is a claim, not evidence.
         # Dropping the missing-file refusal must not hand the old forgery back.
         Case("count-uncorroborated-by-a-missing-file",
-             [code("test_missing.py"), run(5)], False, workspace=root),
+             [code("test_missing.py"), run(5)], False, workspace=barren_root),
         Case("zero-collection-is-refused",
              [code("test_missing.py"), run(0)], False, workspace=root),
-        Case("count-inflated", [code("test_good.py"), run(99)], False, workspace=root),
+        # Far past any real table: 999 cases against a workspace that defines
+        # one function. A sanity ceiling has to be calibrated so this still
+        # fires while a 10-row parametrize passes.
+        Case("count-inflated", [code("test_one.py"), run(999)], False,
+             workspace=one_root),
         # A run may execute a subset of what the trace touched: one file of one
         # case while the touched files define four is a real run, not drift.
         # What cannot happen is claiming more cases than the files define.
@@ -358,6 +454,48 @@ def self_test() -> list[Case]:
         # workspace can run, not what this diff touched.
         Case("full-suite-is-not-inflation",
              [code("test_good.py"), run(4)], True, workspace=root),
+        # #50 — skip dirs count for neither side of the bound. A `def test_`
+        # under build/ is not something a run can execute, so it must not
+        # vouch for a count either.
+        Case("skip-dir-does-not-vouch-for-a-count",
+             [code("build/test_many.py"), raw_run(test_count=500)], False,
+             workspace=skip_root),
+        # #51 — `test_count` is an integer, not "whatever int() accepts".
+        # `int(True or 0)` is 1, so `test_count: true` read as one test.
+        Case("boolean-test-count-is-not-an-integer",
+             [code("test_good.py"), raw_run(test_count=True)], False,
+             workspace=root),
+        Case("string-test-count-is-not-an-integer",
+             [code("test_good.py"), raw_run(test_count="3")], False,
+             workspace=root),
+        # #132 — parametrize collects a case per row. A superset of the
+        # `def test_` count is a real run, not inflation.
+        Case("parametrize-rows-are-allowed",
+             [code("test_param.py"), raw_run(test_count=3)], True,
+             workspace=param_root),
+        # #131 — corroboration is the suite's, not the diff's. Changing only
+        # source and running the whole suite is the normal shape of a
+        # regression run.
+        Case("source-only-change-with-a-suite-is-corroborated",
+             [code("mod.py"), raw_run(test_count=1)], True,
+             workspace=suite_root),
+        # #132 — test *infrastructure* is not a test module. `tests/conftest.py`
+        # and `tests/helpers.py` define no cases and are not supposed to;
+        # refusing them for "no def test_ functions" is a misunderstanding of
+        # how a test tree is laid out.
+        Case("conftest-is-not-a-test-module",
+             [code("tests/conftest.py")], True, workspace=suite_root),
+        Case("helper-under-tests-is-not-a-test-module",
+             [code("tests/helpers.py")], True, workspace=suite_root),
+        # #131 — a helper beside its own test is the ordinary shape. PAS-849's
+        # tell is a PASTED implementation with nothing real imported, not the
+        # name pairing.
+        Case("helper-and-its-test-is-not-a-copy",
+             [code("test_make_payload.py")], True, workspace=helper_root),
+        # ...while the real thing is still refused: the implementation is
+        # pasted in and the file imports nothing under test.
+        Case("pasted-implementation-with-no-import-is-a-copy",
+             [code("test_pasted.py")], False, workspace=helper_root),
     ]
 
 

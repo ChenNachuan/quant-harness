@@ -262,6 +262,59 @@ def apply_bypass(payload: dict, events: list[dict], gate_id: str,
     return payload
 
 
+#: Who may write each authoritative field. Trace is append-only and the
+#: reader cannot know whether the writer was trustworthy, so a claim is only
+#: as good as the seat that made it. Each of these has exactly one meaning
+#: whose owner is named by the field's semantics — not by whoever got there
+#: first.
+#:
+#: `description_backfill` is keyed by (actor, value) rather than actor alone,
+#: because the two values answer to two different authorities: `filled` is
+#: plan reporting that it filled the gaps in, `declined` is a person choosing
+#: not to. Accepting one actor for both let one seat answer for the other.
+AUTHORITATIVE_WRITERS: dict = {
+    "assignment": ("plan",),
+    "plan_finalized": ("plan",),
+    "gate_bypass_set": ("human",),
+    "gate_bypass_cleared": ("human",),
+}
+
+#: Value-keyed fields: field -> {(actor, value): ...}. Anything not listed is
+#: not a settlement this gate will accept.
+AUTHORITATIVE_PAIRS: dict = {
+    "description_backfill": {("plan", "filled"), ("human", "declined")},
+}
+
+
+def authored_value(events: list[dict], field: str):
+    """The last value written for `field` by whoever is allowed to write it.
+
+    One filter for every gate that reads an authoritative field. They used to
+    each decide for themselves — some filtered, some did not — so an
+    orchestrator could re-derive the allocation and have it enforced, or
+    settle a description on plan's behalf.
+    """
+    allowed = AUTHORITATIVE_WRITERS.get(field)
+    pairs = AUTHORITATIVE_PAIRS.get(field)
+    value = None
+    for e in events:
+        if e.get("action") != "writeback":
+            continue
+        d = e.get("data") or {}
+        if d.get("field") != field:
+            continue
+        actor = str(e.get("actor") or "")
+        raw = d.get("value")
+        if pairs is not None:
+            if (actor, str(raw or "")) in pairs:
+                value = raw
+            continue
+        if allowed is not None and actor not in allowed:
+            continue
+        value = raw
+    return value
+
+
 def live_bypass(events: list[dict], gate_id: str, now=None):
     """The bypass in force for `gate_id`, or None.
 
