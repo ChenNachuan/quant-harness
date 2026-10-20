@@ -427,9 +427,17 @@ def main(argv: list[str] | None = None) -> int:
     # parse_known_args hands back everything it did not recognize. The point of
     # this file is that such a thing is a refusal, not a passthrough — that is
     # how `--allow-duplicate` or a `create` verb stays unreachable.
-    for raw in extra:
-        if raw.startswith("-"):
-            refuse(f"{verb} does not take {raw!r} (allowed: {sorted(spec['flags'])})")
+    #
+    # Unconditional. The old form only refused `-`-prefixed leftovers, so a
+    # non-flag token — `bin/mc assign <key> --to Dev Team` with the name
+    # unquoted — was forwarded to the real CLI as `Team` and quietly landed on
+    # whatever it happened to name. Positionals come from
+    # `spec["positionals"]`; anything else here is neither a flag nor a
+    # positional, and there is nowhere else for it to go.
+    if extra:
+        refuse(f"{verb} does not take extra arguments {extra!r} "
+               f"(allowed flags: {sorted(spec['flags'])}; "
+               f"positionals: {spec['positionals']})")
     for pos in spec["positionals"]:
         if getattr(ns, pos.replace("-", "_"), None) in (None, ""):
             refuse(f"{verb} needs <{pos}>")

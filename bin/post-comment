@@ -422,7 +422,12 @@ if [ -f "$TW" ] && [ "$DELIVERS" -eq 1 ]; then
     orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
     *) ACTOR="human" ;;
   esac
-  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+  # Every distinct PR link, not just the first. `head -1` picked whichever the
+  # author happened to write first -- and "which one is first" is a writing
+  # habit, not a statement about which PR this comment is for. A comment that
+  # mentions the old PR and then the new one wrote back the old URL, and
+  # G3/H3's containment check never saw the PR that was actually created.
+  # Write them all and let the consumer match.
   WB_VALUE="${COMMENT_ID:-}"
   if [ -n "$WB_VALUE" ]; then
     python3 -I "$TW" writeback \
@@ -431,26 +436,39 @@ if [ -f "$TW" ] && [ "$DELIVERS" -eq 1 ]; then
       --issue-id "${ISSUE_KEY:-$ISSUE}" \
       >/dev/null 2>&1 || true
   fi
-  if [ -n "$PR_URL" ]; then
+  # `|| true` on the grep: under `set -euo pipefail` a body with NO pr link
+  # made grep exit 1 and aborted the whole script -- so a plain delegation
+  # comment stopped reaching the handoff emit below. "No PR in this comment"
+  # is an ordinary case, not a failure.
+  printf '%s' "$BODY" \
+    | { grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' || true; } \
+    | sort -u \
+    | while IFS= read -r PR_URL; do
+        [ -n "$PR_URL" ] || continue
+        python3 -I "$TW" writeback \
+          --workspace "$WORKSPACE" --actor "$ACTOR" \
+          --field "pr_url" --value "$PR_URL" \
+          --issue-id "${ISSUE_KEY:-$ISSUE}" \
+          >/dev/null 2>&1 || true
+      done
+  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+
+  # A --force override of the length or structure gate is a decision, and
+  # decisions leave a record. Silent overrides are how a gate becomes
+  # decoration.
+  #
+  # Keyed on FORCE alone. It used to sit inside `if comment_id or pr_url`, so
+  # a forced comment that happened to fetch no comment id and name no PR
+  # recorded nothing -- exactly the run whose override most needed to leave a
+  # mark. The audit record covers the decision itself, independent of whether
+  # the comment landed cleanly.
+  if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
     python3 -I "$TW" writeback \
       --workspace "$WORKSPACE" --actor "$ACTOR" \
-      --field "pr_url" --value "$PR_URL" \
+      --field "comment_gate_override" \
+      --value "${ROLE:-dev}:${SIZE:-0}B" \
       --issue-id "${ISSUE_KEY:-$ISSUE}" \
       >/dev/null 2>&1 || true
-  fi
-  if [ -n "$WB_VALUE" ] || [ -n "$PR_URL" ]; then
-
-    # A --force override of the length or structure gate is a decision, and
-    # decisions leave a record. Silent overrides are how a gate becomes
-    # decoration.
-    if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
-      python3 -I "$TW" writeback \
-        --workspace "$WORKSPACE" --actor "$ACTOR" \
-        --field "comment_gate_override" \
-        --value "${ROLE:-dev}:${SIZE:-0}B" \
-        --issue-id "${ISSUE_KEY:-$ISSUE}" \
-        >/dev/null 2>&1 || true
-    fi
   fi
 fi
 
