@@ -123,6 +123,71 @@ def _as_date(raw):
         return None
 
 
+#: Writeback fields that carry a PR URL. One list: g03 and finalize H3 asked
+#: the same question with two answers (g03 also accepted `comment`, which
+#: holds a comment id, never a URL), and two copies of one rule drift.
+PR_URL_FIELDS = ("pr_url", "url")
+
+
+def pr_url_written_back(prs: list[dict], writes: list[dict]) -> bool:
+    """Did some PR's URL get written back, exactly?
+
+    Exact values, never a substring of a concatenation. PR URLs are
+    hierarchical paths with a shared prefix — `.../pull/1` is a prefix of
+    `.../pull/10`, `/pull/19`, `/pull/100` — so a blob match let one PR's
+    URL vouch for another's and a run that never wrote its URL back passed.
+    A URL is a whole value; "was this URL written back" is set membership.
+
+    One definition for g03 and finalize H3. A hard gate and its twin that
+    disagree is a gate that can be talked out of its own verdict.
+    """
+    want = {str((e.get("data") or {}).get("url", "")) for e in prs}
+    written = {
+        str((e.get("data") or {}).get("value", ""))
+        for e in writes
+        if str((e.get("data") or {}).get("field", "")) in PR_URL_FIELDS
+    }
+    return any(u and u in written for u in want)
+
+
+def live_allowance(entries: list[dict], today) -> tuple[list[dict], list[str]]:
+    """Split a time-boxed whitelist into what is still in force and what is not.
+
+    `(live, problems)`. `live` holds the entry dicts within their window;
+    `problems` names every entry that is expired or cannot be dated. The
+    caller keeps its own keying — g11 on `(gate, owner)`, g22 on `target` —
+    so this owns only the date question.
+
+    The whole value of a whitelist is that it is time-boxed, so an
+    `expires_at` that is missing or unparsable is a **finding**, not a
+    permanent pass. `str(x) < today` sorted `"zzz"` and `"9999-99-99"` after
+    the present and made a malformed waiver immortal.
+
+    `today` is a `datetime.date`. Callers holding an isoformat string parse
+    it first — one comparison, one type, no lexicographic accident.
+    """
+    live: list[dict] = []
+    problems: list[str] = []
+    for w in entries or []:
+        if not isinstance(w, dict):
+            problems.append(f"allowance entry is not a map: {w!r}")
+            continue
+        exp = _as_date(w.get("expires_at"))
+        who = w.get("target", (w.get("gate"), w.get("owner")))
+        if exp is None:
+            problems.append(
+                f"allowance for {who!r} has no usable expires_at "
+                f"({w.get('expires_at')!r}) — a whitelist entry that cannot "
+                f"expire is not a time-box"
+            )
+            continue
+        if exp >= today:
+            live.append(w)
+        else:
+            problems.append(f"allowance for {who!r} expired {exp.isoformat()}")
+    return live, problems
+
+
 def live_bypass(events: list[dict], gate_id: str, now=None):
     """The bypass in force for `gate_id`, or None.
 

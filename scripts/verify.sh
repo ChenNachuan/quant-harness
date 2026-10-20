@@ -4128,6 +4128,66 @@ else
 fi
 rm -f "$EXT_PY"
 
+# Twin-capsule guard. g03 and finalize H3 asked "was this PR's URL written
+# back?" in two places with two answers — g03 also accepted `comment` (which
+# holds a comment id, never a URL) — and the substring form of both let
+# /pr/10 vouch for /pr/1. One predicate in `_lib` now; this asserts the two
+# call sites still agree, so fixing one cannot silently leave the other.
+TWIN_PY="/tmp/quant-twin-capsule.$$.py"
+cat > "$TWIN_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+g03 = importlib.import_module("gates.g03_metadata_writeback")
+fx  = importlib.import_module("gates.finalize")
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+cases = {
+    "exact":     ([ev("pr_created", "dev", 1, url="https://x/pr/1")],
+                  [ev("writeback", "dev", 2, field="pr_url", value="https://x/pr/1")]),
+    "collision": ([ev("pr_created", "dev", 1, url="https://x/pr/1")],
+                  [ev("writeback", "dev", 2, field="pr_url", value="https://x/pr/10")]),
+    "none":      ([ev("pr_created", "dev", 1, url="https://x/pr/1")], []),
+}
+for label, (prs, writes) in cases.items():
+    a = g03.pr_url_written_back(prs, writes)
+    b = fx._lib.pr_url_written_back(prs, writes)
+    assert a == b, f"{label}: g03={a} H3={b} — the twins drifted"
+print("twin-ok")
+PY
+if TWIN_OUT="$(python3 -I "$TWIN_PY" 2>&1)" && printf '%s' "$TWIN_OUT" | grep -q 'twin-ok'; then
+  ok "g03 and finalize H3 answer the PR-url question identically"
+else
+  bad "g03 and H3 disagreed: $TWIN_OUT"
+fi
+rm -f "$TWIN_PY"
+
+# One predicate for whitelist expiry. g11's orphan allowances and g22's
+# planned hand-offs share `_lib.live_allowance`, so a malformed `expires_at`
+# can no longer be admitted by one and refused by the other.
+LIVE_PY="/tmp/quant-live-allowance.$$.py"
+cat > "$LIVE_PY" <<'PY'
+import datetime, importlib, sys
+sys.path.insert(0, ".")
+lib = importlib.import_module("gates._lib")
+today = datetime.date(2026, 10, 20)
+for raw, want_live in [("2026-10-21", True), ("2020-01-01", False),
+                       ("", False), (None, False), ("9999-99-99", False),
+                       ("zzz", False)]:
+    live, problems = lib.live_allowance([{"target": "ghost", "expires_at": raw}], today)
+    assert bool(live) is want_live, f"{raw!r}: live={bool(live)}"
+    if not want_live:
+        assert problems, f"{raw!r}: refused but not reported"
+print("live-ok")
+PY
+if LIVE_OUT="$(python3 -I "$LIVE_PY" 2>&1)" && printf '%s' "$LIVE_OUT" | grep -q 'live-ok'; then
+  ok "whitelist expiry is one rule: malformed or missing is a finding, never immortal"
+else
+  bad "whitelist expiry handling drifted: $LIVE_OUT"
+fi
+rm -f "$LIVE_PY"
+
 # ── plan intake ──────────────────────────────────────────────────────────────
 # Reads a description against the section-name contract and reports gaps. Two
 # properties are load-bearing:

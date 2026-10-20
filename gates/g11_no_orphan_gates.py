@@ -35,7 +35,7 @@ from gates._lib import (  # noqa: E402
     BOUNCE_TARGETS,
     Case,
     GateResult,
-    _as_date,
+    live_allowance,
     assemble_prompt_owner_layers,
     gate_mentioned,
     iter_agent_dirs,
@@ -70,16 +70,14 @@ def find_orphans(gate_specs: list[dict], prompts: dict[str, str],
                  whitelist: list[dict], today: str) -> list[dict]:
     """Pure: which (gate, owner) pairs are unwired?"""
     out: list[dict] = []
-    # The whole value of a whitelist is that it is time-boxed. A malformed
-    # expiry used to fall through the `not _DATE_RE.match(...)` half of an `or`
-    # and be admitted forever -- a typo turned an allowance into a permanent
-    # free pass. A missing or malformed expiry is simply not admitted.
+    # The date question is `_lib.live_allowance`, shared with g22's planned
+    # hand-offs -- the same rule, one place. A malformed expiry used to fall
+    # through `not _DATE_RE.match(...)` and be admitted forever; a missing one
+    # sorted lexicographically as "still valid". Neither is admitted now, and
+    # both are reported rather than dropped in silence.
     today_d = _dt.date.fromisoformat(today) if _DATE_RE.match(today) else _dt.date.today()
-    allowed = {}
-    for w in whitelist:
-        exp = _as_date(w.get("expires_at"))
-        if exp is not None and exp >= today_d:
-            allowed[(w.get("gate"), w.get("owner"))] = w
+    live, _expiry_problems = live_allowance(whitelist, today_d)
+    allowed = {(w.get("gate"), w.get("owner")): w for w in live}
     for spec in gate_specs:
         gid = spec["gate_id"]
         mod = spec["module"]
@@ -142,13 +140,11 @@ def check(events: list[dict], workspace=None) -> GateResult:
     for o in orphans:
         problems.append(f"{o['gate']} is not wired into owner {o['owner']!r}: {o['why']}")
 
-    for w in _ALLOWED_ORPHAN_OWNERS:
-        exp = str(w.get("expires_at", ""))
-        if _DATE_RE.match(exp) and exp < today:
-            problems.append(
-                f"orphan allowance for {w.get('gate')}/{w.get('owner')} expired on {exp} "
-                f"(issue {w.get('issue_id')}) — wire it or renew it explicitly"
-            )
+    _live, expiry_problems = live_allowance(
+        _ALLOWED_ORPHAN_OWNERS,
+        _dt.date.fromisoformat(today) if _DATE_RE.match(today) else _dt.date.today(),
+    )
+    problems.extend(expiry_problems)
 
     if problems:
         return GateResult(

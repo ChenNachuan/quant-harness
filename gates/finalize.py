@@ -343,16 +343,10 @@ def check_metadata_complete(events: list[dict], use_gh: bool = True) -> dict:
                 "evidence": "development run wrote nothing back to the issue"}
     prs = _lib.events_with(events, "pr_created")
     if prs:
-        urls = {str((e.get("data") or {}).get("url", "")) for e in prs}
-        # Exact values. A writeback carrying .../pull/12 used to satisfy the
-        # check for a created .../pull/1 -- substring matching on a blob is
-        # how one PR's URL vouched for another's.
-        written_values = {
-            str((e.get("data") or {}).get("value", ""))
-            for e in writes
-            if str((e.get("data") or {}).get("field", "")) in ("pr_url", "url")
-        }
-        if not any(u and u in written_values for u in urls):
+        # One predicate with g03, not two copies of the same rule. H3 is a
+        # hard gate: a false green here is a close-out that leaves through the
+        # last gate with its PR URL never on the issue record.
+        if not _lib.pr_url_written_back(prs, writes):
             return {"name": "H3", "passed": False,
                     "evidence": "PR opened but no writeback carries its URL"}
     return {"name": "H3", "passed": True,
