@@ -390,6 +390,10 @@ print(d.get("id") or "")
 # Mention delivery is an admission decision, not a given: a target without
 # invoke permission, or one whose runtime is offline, is recorded and dropped.
 # Purely informational — a failure here must never abort the log write below.
+# Two things from the same read: the human-readable line, and a single answer
+# to "did anything actually fire". A mention Multica recorded and dropped is
+# not a delivery, and the delivery writeback is the evidence G20 accepts as
+# proof a dispatch woke its target.
 OUTCOMES="$(printf '%s' "$RESP" | python3 -I -c '
 import json, sys
 try:
@@ -401,6 +405,25 @@ for r in rows:
     code = r.get("reason_code") or "ok"
     print("  mention {}: {}".format(r.get("target_id", "?"), code))
 ' 2>/dev/null || true)"
+# "fired" means: the response carries outcomes and at least one is not a
+# recorded drop. When the response carries no `trigger_outcomes` at all there
+# is nothing to contradict the body, so the body is the evidence.
+FIRED="$(printf '%s' "$RESP" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("yes"); raise SystemExit(0)
+rows = d.get("trigger_outcomes")
+if rows is None:
+    print("yes"); raise SystemExit(0)
+for r in rows:
+    # An absent reason_code is the same fact as "ok" -- this is the shape the
+    # printer above already reads. Anything else is a recorded drop.
+    if (r.get("reason_code") or "ok") == "ok":
+        print("yes"); raise SystemExit(0)
+print("no")
+' 2>/dev/null || echo yes)"
 
 if [ "$NOTE" -eq 1 ]; then
   echo "posted note ${COMMENT_ID:-<id unavailable>} (triggers nobody)"
@@ -432,7 +455,7 @@ TW="$HERE/../tools/trace_writer.py"
 # nothing. Neither is a delivery writeback.
 DELIVERS=0
 if [ "$NOTE" -eq 0 ]; then
-  if [ -n "${NT:-0}" ] && [ "${NT:-0}" -gt 0 ]; then
+  if [ -n "${NT:-0}" ] && [ "${NT:-0}" -gt 0 ] && [ "${FIRED:-yes}" = "yes" ]; then
     DELIVERS=1
   fi
 fi

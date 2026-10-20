@@ -177,6 +177,125 @@ else
 fi
 rm -f "$SHORT_TMP"
 
+# --- #25: a dropped mention is not a delivery --------------------------------
+# post-comment already reads `trigger_outcomes` -- it prints each target's
+# reason_code -- and then ignores that fact when deciding whether to write the
+# delivery writeback G20 accepts as proof the dispatch woke someone. A note and
+# a no-mention body are already excluded; a mention Multica recorded and
+# dropped still produces `field=comment`.
+J25_PY="$(mktemp)"
+cat > "$J25_PY" <<'J25PY'
+import json, os, subprocess, sys, tempfile, shutil
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+ROOT = Path(".").resolve()
+PC = ROOT / "bin" / "post-comment"
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"; ws.mkdir()
+repo = td / "repo"; repo.mkdir()
+fakebin = td / "bin"; fakebin.mkdir()
+ctxdir = td / "ctx"; ctxdir.mkdir()
+(ctxdir / "roster.json").write_text(json.dumps({
+    "fetched_at": 1,
+    "agents": [{"name": "Dev", "id": "11111111-1111-1111-1111-111111111111",
+                "archived": False}],
+    "squads": [],
+}), encoding="utf-8")
+
+# The multica stub answers with whatever trigger_outcomes the case wants.
+(fakebin / "multica").write_text("""#!/usr/bin/env bash
+if [ "$1" = "issue" ] && [ "$2" = "comment" ] && [ "$3" = "add" ]; then
+  cat "$FAKE_OUTCOMES"; exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "get" ]; then
+  echo '{"identifier":"QUANT-901","key":"QUANT-901","id":"QUANT-901","title":"t"}'; exit 0
+fi
+exit 0
+""", encoding="utf-8")
+(fakebin / "multica").chmod(0o755)
+(fakebin / "ctx").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+(fakebin / "ctx").chmod(0o755)
+
+outcomes_file = td / "outcomes.json"
+
+def run(body, outcomes):
+    outcomes_file.write_text(json.dumps(outcomes), encoding="utf-8")
+    bodyf = td / "body.md"
+    bodyf.write_text(body, encoding="utf-8")
+    tr = ws / "task" / "execution_trace.jsonl"
+    if tr.is_file():
+        tr.unlink()
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["QUANT_CONTEXT_DIR"] = str(ctxdir)
+    e["FAKE_OUTCOMES"] = str(outcomes_file)
+    subprocess.run(["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
+                    "--agent", "dev"], capture_output=True, text=True,
+                   env=e, cwd=str(repo))
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def wrote_delivery(events):
+    return any(
+        e.get("action") == "writeback"
+        and str((e.get("data") or {}).get("field", "")) in ("comment", "pr_url")
+        for e in events
+    )
+
+BODY = "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n"
+
+# A mention Multica recorded and dropped is not a delivery. The response says
+# so; the writeback used to be written anyway, and G20 accepts any later write
+# as proof the handoff reached its target.
+ev = run(BODY, {"id": "c1", "trigger_outcomes": [
+    {"target_id": "11111111-1111-1111-1111-111111111111",
+     "reason_code": "no_invoke_permission"}]})
+want("a dropped mention writes no delivery writeback",
+     not wrote_delivery(ev),
+     "actions=%s" % [e.get("action") for e in ev])
+
+# Positive control: one that fired IS a delivery.
+ev = run(BODY, {"id": "c2", "trigger_outcomes": [
+    {"target_id": "11111111-1111-1111-1111-111111111111"}]})
+want("a fired mention does write a delivery writeback",
+     wrote_delivery(ev),
+     "actions=%s" % [e.get("action") for e in ev])
+
+# And every mention dropped is still not a delivery, even with several.
+ev = run(BODY, {"id": "c3", "trigger_outcomes": [
+    {"target_id": "11111111-1111-1111-1111-111111111111", "reason_code": "offline"},
+    {"target_id": "22222222-2222-2222-2222-222222222222", "reason_code": "denied"}]})
+want("all-dropped outcomes write no delivery writeback",
+     not wrote_delivery(ev),
+     "actions=%s" % [e.get("action") for e in ev])
+
+shutil.rmtree(td, ignore_errors=True)
+print("J#25 problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+J25PY
+if J25OUT="$(python3 -I "$J25_PY" 2>&1)"; then
+  ok "a dropped mention is not a delivery"
+else
+  bad "delivery evidence: $J25OUT"
+fi
+rm -f "$J25_PY"
+
 # --- O: CI and release say things the tree does not honour ------------------
 O_PY="$(mktemp)"
 cat > "$O_PY" <<'OPY'
