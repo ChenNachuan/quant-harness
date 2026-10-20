@@ -38,7 +38,6 @@ import json
 import os
 import re
 import sys
-import time
 from pathlib import Path
 
 # ── closed enums ─────────────────────────────────────────────────────────────
@@ -314,10 +313,13 @@ def _next_seq(path: Path) -> int:
 
 
 def _now_iso() -> str:
-    # Local offset, second precision. Monotonicity of `seq` is what orders
-    # events; ts is for humans and tolerates clock drift (see check()).
-    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()) or time.strftime(
-        "%Y-%m-%dT%H:%M:%S%z"
+    # UTC, second precision. Monotonicity of `seq` is what orders events; ts
+    # is for humans and for `check`'s regression look-back. Emitting local
+    # time with a %z offset made that look-back a lexicographic compare of
+    # strings that only agreed when every writer shared one timezone -- a
+    # trace produced across hosts read as a regression when it was not.
+    return datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
     )
 
 

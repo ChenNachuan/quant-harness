@@ -4053,6 +4053,81 @@ else
   bad "bin/orch-reconcile --self-test failed through the trampoline"
 fi
 
+# G28's producer and G28's consumer must agree on one shape. A feed that
+# writes something the gate cannot judge is worse than no feed: it looks
+# wired and is dead. QUANT-3 was this failure live — stages 1-3 complete,
+# the roadmap defined 13, nothing opened stage 4, every check green.
+RM_PY="/tmp/quant-roadmap-shape.$$.py"
+cat > "$RM_PY" <<'PY'
+import importlib, json, sys
+sys.path.insert(0, ".")
+sys.path.insert(0, "bin")
+orch = importlib.import_module("orch_reconcile")
+g28 = importlib.import_module("gates.g28_roadmap_advanced")
+
+def kids(stage, *statuses):
+    return {"stage": stage, "total": len(statuses), "done": 0,
+            "issues": [{"identifier": f"K-{stage}-{i}", "status": s}
+                       for i, s in enumerate(statuses)]}
+
+# 1. The producer's snapshot must round-trip through the gate's own decoder.
+children = {"stages": [kids(1, "done", "done"), kids(2, "done"),
+                       kids(3, "done", "done", "done")],
+            "total": 6, "unstaged": []}
+snap, skip = orch.roadmap_snapshot(children, 13)
+assert skip is None, skip
+assert snap == {"stages": {1: ["done", "done"], 2: ["done"],
+                           3: ["done", "done", "done"]},
+                "known_stages": 13}, snap
+assert g28.parse_snapshot(json.dumps(snap)) is not None, "gate cannot decode it"
+
+# 2. QUANT-3's shape must be a gap, not a rest state.
+gaps = g28.stage_gaps(snap["stages"], snap["known_stages"])
+assert gaps, "a finished stage with no successor was not a gap"
+
+# 3. The extent is not guessable. max(observed) would call stage 3 the end.
+snap, skip = orch.roadmap_snapshot(children, None)
+assert snap is None and skip, "an unknown extent was invented"
+
+# 4. One shape, not two. The hand-written form the tracker used to carry
+#    (identifiers in a flat map, key `known`) is not what the gate reads —
+#    which is the point: there is one producer shape and one consumer shape.
+legacy = {"1": [["QUANT-4", "done"]], "known": 13}
+assert g28.parse_snapshot(json.dumps(legacy)) is None, "legacy shape leaked in"
+
+# 5. The last stage completing is a legitimate end.
+snap, _ = orch.roadmap_snapshot(children, 3)
+assert g28.stage_gaps(snap["stages"], snap["known_stages"]) == []
+print("shape-ok")
+PY
+if RM_OUT="$(python3 -I "$RM_PY" 2>&1)" && printf '%s' "$RM_OUT" | grep -q 'shape-ok'; then
+  ok "roadmap-scan's snapshot is the shape G28 judges (QUANT-3 stops, extent not guessed)"
+else
+  bad "roadmap snapshot shape disagreed with G28: $RM_OUT"
+fi
+rm -f "$RM_PY"
+
+# A snapshot written with no recorded extent is not written at all. Guessing
+# max(observed stages) is how a roadmap that stopped early looks finished.
+EXT_PY="/tmp/quant-roadmap-extent.$$.py"
+cat > "$EXT_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+sys.path.insert(0, "bin")
+orch = importlib.import_module("orch_reconcile")
+assert orch._extent_for({}, None) is None
+assert orch._extent_for({"metadata": {"roadmap_stages": "13"}}, None) == 13
+assert orch._extent_for({"metadata": {"roadmap_stages": "zzz"}}, None) is None
+assert orch._extent_for({}, 7) == 7
+print("extent-ok")
+PY
+if EXT_OUT="$(python3 -I "$EXT_PY" 2>&1)" && printf '%s' "$EXT_OUT" | grep -q 'extent-ok'; then
+  ok "roadmap_stages is read, never inferred"
+else
+  bad "roadmap_stages resolution guessed an extent: $EXT_OUT"
+fi
+rm -f "$EXT_PY"
+
 # ── plan intake ──────────────────────────────────────────────────────────────
 # Reads a description against the section-name contract and reports gaps. Two
 # properties are load-bearing:

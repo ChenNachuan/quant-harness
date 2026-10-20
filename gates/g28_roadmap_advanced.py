@@ -25,12 +25,15 @@ Refuses: a fully-`done` stage whose successor stage has no sub-issues.
 **Data source (cross-issue).** Like the other 28 gates, G28 reads the local
 `execution_trace.jsonl`; unlike them it keys off a `writeback` event with field
 `roadmap_children` — a snapshot of the tracker's sub-issue stages written by
-the orchestrator on a tracker wake. This is a cross-issue judgement: a single
+`bin/orch-reconcile roadmap-scan`. This is a cross-issue judgement: a single
 run's trace cannot see the parent roadmap's children.
 
-**Known gap.** No producer writes `roadmap_children` today. Until the
-orchestrator's tracker-branch instructions wire it, G28 always passes (the
-"no snapshot on record" path). The gate is correct; the data feed is missing.
+The producer needs the roadmap's **extent** — how many stages the table
+defines — and takes it from the tracker's `roadmap_stages` metadata (or
+`--known-stages`). It will not invent one: `max(observed stages)` would call
+the highest stage the legitimate end, which is exactly the shape that hid
+QUANT-3. Without a recorded extent it writes nothing and says so, and this
+gate honestly reports "no roadmap snapshot on record".
 """
 
 from __future__ import annotations
@@ -116,6 +119,8 @@ def check(events: list[dict], workspace=None) -> GateResult:
     del workspace  # the snapshot rides in the trace like every other fact
     problems: list[str] = []
     snapshot = None
+    seen_field = False
+    unreadable = False
 
     for e in events:
         if e.get("action") != "writeback":
@@ -123,7 +128,31 @@ def check(events: list[dict], workspace=None) -> GateResult:
         d = e.get("data") or {}
         if str(d.get("field") or "") != SNAPSHOT_FIELD:
             continue
-        snapshot = parse_snapshot(d.get("value"))
+        # "The feed wrote something" and "what it wrote decodes" are two
+        # facts. Collapsing them into one `snapshot is None` let a truncated
+        # JSON or a `stages` that is not a dict walk the same branch as
+        # "this run is not driving a roadmap" -- a gate that is supposed to
+        # catch a stage that never opened the next one, silently passing on a
+        # feed it could not read.
+        seen_field = True
+        parsed = parse_snapshot(d.get("value"))
+        if parsed is None:
+            unreadable = True
+        else:
+            snapshot = parsed
+            unreadable = False
+
+    if seen_field and (snapshot is None or unreadable):
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence=f"{SNAPSHOT_FIELD} is on record but unreadable — the "
+                     f"roadmap feed is wired and broken, not absent",
+            hint="re-emit the snapshot as "
+                 '{"stages": {"1": ["done", "todo"]}, "known_stages": 2} — '
+                 "the values are child STATUS strings; a feed that cannot be "
+                 "read is a finding, not a silence",
+            detail={"snapshot": None, "unreadable": True, "bounce_to": "orchestrator"},
+        )
 
     if snapshot is None:
         # Nothing on record about the roadmap: this run is not driving one.
@@ -185,10 +214,18 @@ def self_test() -> list[Case]:
              [wb({1: ["done", "cancelled"], 2: []}, 3)], False),
         make("an-empty-stage-is-not-complete",
              [wb({1: [], 2: []}, 4)], True),
-        make("unreadable-snapshot-is-not-a-gap",
+        # A feed that is wired and cannot be read is a finding. It used to
+        # share the "no snapshot at all" branch and pass, which meant the
+        # first data fault after the feed went live was swallowed whole.
+        make("unreadable-snapshot-is-a-broken-feed",
              [{"action": "writeback", "actor": "orchestrator", "phase": "P0",
                "seq": 1, "data": {"field": SNAPSHOT_FIELD, "target": "ctx",
-                                  "issue_id": "K", "value": "not json"}}], True),
+                                  "issue_id": "K", "value": "not json"}}], False),
+        # Never written at all is the honest "this run is not driving one".
+        make("no-snapshot-is-not-a-finding",
+             [{"action": "writeback", "actor": "orchestrator", "phase": "P0",
+               "seq": 1, "data": {"field": "note", "target": "ctx",
+                                  "issue_id": "K", "value": "hi"}}], True),
     ]
 
 

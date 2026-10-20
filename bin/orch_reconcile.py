@@ -835,6 +835,173 @@ def action_finalize_stale_scan(dry: bool) -> dict:
     return report
 
 
+SNAPSHOT_FIELD = "roadmap_children"
+TRACKER_TYPE_FIELD = "task_type"
+TRACKER_TYPE = "roadmap"
+EXTENT_FIELD = "roadmap_stages"
+
+
+def g28_stage_gaps(stages: dict, known: int) -> list[str]:
+    """G28's own gap rule, not a second copy of it.
+
+    A snapshot producer that re-implements the consumer's predicate is how
+    the two drift: the feed starts writing something the gate cannot judge,
+    and both sides stay green. Borrow the predicate; there is one.
+    """
+    root = Path(__file__).resolve().parent.parent
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from gates.g28_roadmap_advanced import stage_gaps  # noqa: PLC0415
+    return stage_gaps(stages, known)
+
+
+def roadmap_snapshot(children: dict, known: int | None) -> tuple[dict | None, str | None]:
+    """Pure: `multica issue children` JSON -> the one shape G28 reads.
+
+    Returns `(snapshot, skip_reason)`; exactly one of the two is None.
+
+    The snapshot is `{"stages": {n: [status, ...]}, "known_stages": N}` --
+    the values are child **status** strings, because `stage_gaps` compares
+    them against `DONE_STATUSES`. A snapshot carrying identifiers cannot be
+    judged complete, and the tracker's old hand-written metadata did exactly
+    that (`{"1": [["QUANT-4","done"]], ..., "known": 13}`), which is why the
+    feed could be alive and still unreadable.
+
+    `known` is the highest stage the roadmap defines. It is **not** guessable:
+    `max(observed stages)` would call the highest stage the legitimate end,
+    which is the precise shape that hid QUANT-3 (roadmap defined 13 stages,
+    the chain stopped after S3, nothing looked wrong). An unknown extent is
+    therefore a reason to write nothing, not a number to invent.
+    """
+    if not isinstance(children, dict):
+        return None, "children payload is not an object"
+    if not isinstance(known, int) or isinstance(known, bool) or known < 1:
+        return None, (
+            f"{EXTENT_FIELD} is not a positive integer — the roadmap's extent "
+            f"is a recorded fact, not a guess"
+        )
+    rows = children.get("stages")
+    if not isinstance(rows, list):
+        return None, "children payload has no stages list"
+    stages: dict[int, list[str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            n = int(row.get("stage"))
+        except (TypeError, ValueError):
+            continue
+        statuses: list[str] = []
+        for iss in row.get("issues") or []:
+            if isinstance(iss, dict):
+                statuses.append(str(iss.get("status") or "unknown"))
+        stages[n] = statuses
+    return {"stages": stages, "known_stages": known}, None
+
+
+def _trackers(limit_to: str | None) -> list[dict]:
+    """Roadmap trackers: a parent with `task_type=roadmap`, or one named key."""
+    if limit_to:
+        return [{"id": limit_to, "identifier": limit_to}]
+    found: list[dict] = []
+    for state in ("in_progress", "in_review", "todo", "backlog", "open", "done"):
+        try:
+            found.extend(list_issues(state))
+        except ReconcileError:
+            continue
+    out = []
+    for iss in found:
+        meta = iss.get("metadata") or {}
+        if str(meta.get(TRACKER_TYPE_FIELD) or "") == TRACKER_TYPE:
+            out.append(iss)
+    return out
+
+
+def _extent_for(iss: dict, override: int | None) -> int | None:
+    """Where the roadmap's stage count comes from. Never inferred."""
+    if isinstance(override, int) and not isinstance(override, bool) and override >= 1:
+        return override
+    meta = iss.get("metadata") or {}
+    raw = meta.get(EXTENT_FIELD)
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
+
+def action_roadmap_scan(dry: bool, tracker: str | None = None,
+                        known_stages: int | None = None) -> dict:
+    """Emit a `roadmap_children` snapshot so G28 has something to read.
+
+    G28 was a dead gate: its docstring admitted no producer wrote
+    `roadmap_children`, so every real run took "no snapshot on record" and
+    passed. A gate that can never fail gives "all green" false confidence.
+
+    The write goes through `bin/mc metadata set`, the one path that lands the
+    fact in both layers at once -- the tracker record and the trace the gates
+    read. Calling `multica issue metadata set` directly, the way this file's
+    other `set_metadata` does, would store the value where G28 never looks.
+    """
+    report = {"action": "roadmap-scan", "trackers": 0, "snapshots": 0,
+              "skipped": 0, "errors": []}
+    for iss in _trackers(tracker):
+        ident = str(iss.get("identifier") or iss.get("id") or "")
+        iid = str(iss.get("id") or ident)
+        known = _extent_for(iss, known_stages)
+        if known is None:
+            report["skipped"] += 1
+            report["errors"].append(
+                f"{ident}: no {EXTENT_FIELD} on record — write "
+                f"`bin/mc metadata set {ident} --key {EXTENT_FIELD} "
+                f"--value <N>` from docs/ROADMAP.md's stage table first"
+            )
+            continue
+        report["trackers"] += 1
+        try:
+            rc, data = run_json([find_multica(), "issue", "children", iid,
+                                 "--output", "json"])
+        except ReconcileError as exc:
+            report["errors"].append(f"{ident}: {exc}")
+            continue
+        if rc != 0 or not isinstance(data, dict):
+            report["errors"].append(f"{ident}: issue children failed rc={rc}")
+            continue
+        snap, skip = roadmap_snapshot(data, known)
+        if snap is None:
+            report["skipped"] += 1
+            report["errors"].append(f"{ident}: {skip}")
+            continue
+        payload = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+        if dry:
+            report["snapshots"] += 1
+            continue
+        if not _mc_metadata_set(iid, SNAPSHOT_FIELD, payload):
+            report["errors"].append(f"{ident}: snapshot write failed")
+            continue
+        report["snapshots"] += 1
+    return report
+
+
+def _mc_metadata_set(issue_id: str, key: str, value: str) -> bool:
+    """Write through bin/mc, so the dual-write sees it. False when it did not land."""
+    for cand in (Path(__file__).resolve().parent / "mc",
+                 Path(__file__).resolve().parent.parent / "bin" / "mc"):
+        if not cand.is_file():
+            continue
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", str(cand), "metadata", issue_id,
+                 "set", key, value],
+                capture_output=True, text=True, timeout=_MULTICA_TIMEOUT,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
+
+
 def action_maybe_dispatch_finalize(dry: bool) -> dict:
     """Everything that should be closed out, on whichever track applies."""
     report: dict = {"action": "maybe-dispatch-finalize", "scanned": 0,
@@ -1064,6 +1231,50 @@ def self_test() -> int:
           bool(validate_dispatch_mention(
               "[@X](mention://agent/bbbbbbbb-2222-2222-2222-222222222222)", allowed)), True)
 
+    # roadmap snapshot — the one shape G28 reads. The values are child
+    # STATUS strings (what `stage_gaps` compares against DONE_STATUSES), not
+    # identifiers; a snapshot that carries keys can never be judged complete.
+    def _kids(stage, *statuses):
+        return {"stage": stage, "total": len(statuses), "done": 0,
+                "issues": [{"identifier": f"K-{stage}-{i}", "status": s}
+                           for i, s in enumerate(statuses)]}
+
+    real_children = {
+        "stages": [_kids(1, "done", "done"), _kids(2, "done"),
+                   _kids(3, "done", "done", "done")],
+        "total": 6, "unstaged": [],
+    }
+    snap, skip = roadmap_snapshot(real_children, 13)
+    check("snapshot is emitted when the extent is known", skip is None, True)
+    check("values are statuses, not identifiers",
+          (snap or {}).get("stages"),
+          {1: ["done", "done"], 2: ["done"], 3: ["done", "done", "done"]})
+    check("known_stages rides through",
+          (snap or {}).get("known_stages"), 13)
+
+    # The extent is not guessable. `known_stages = max(observed)` would make
+    # `stage_gaps` treat the highest observed stage as the legitimate end --
+    # the exact shape that hid QUANT-3, where the roadmap defined 13 stages
+    # and the chain stopped dead after S3.
+    snap, skip = roadmap_snapshot(real_children, None)
+    check("an unknown extent is not guessed",
+          snap is None and bool(skip), True)
+
+    # QUANT-3's failure shape must land as a gap once the feed is live.
+    qu3 = {"stages": [_kids(1, "done", "done", "done"), _kids(2, "done"),
+                      _kids(3, "done", "done", "done")],
+           "total": 6, "unstaged": []}
+    snap, skip = roadmap_snapshot(qu3, 13)
+    gaps = g28_stage_gaps((snap or {}).get("stages") or {},
+                          (snap or {}).get("known_stages") or 0)
+    check("a finished stage with no successor is a gap", bool(gaps), True)
+
+    # The last stage completing is a legitimate end, not a gap.
+    snap, _ = roadmap_snapshot(real_children, 3)
+    check("the last stage is a legitimate end",
+          g28_stage_gaps((snap or {}).get("stages") or {},
+                         (snap or {}).get("known_stages") or 0), [])
+
     # merged PR picker keys on state, not on a sha being present
     check("picks the merged one regardless of sha",
           (pick_merged_pull_request([
@@ -1177,9 +1388,13 @@ def main(argv: list[str] | None = None) -> int:
         choices=[
             "reconcile-mr-merged", "maybe-dispatch-next-dev", "maybe-dispatch-finalize",
             "stuck-scan", "finalize-stale-scan", "compute-next-iteration",
+            "roadmap-scan",
         ],
     )
     p.add_argument("--issue", help="issue id or key (required for compute-next-iteration)")
+    p.add_argument("--known-stages", type=int, dest="known_stages",
+                   help="how many stages docs/ROADMAP.md defines (roadmap-scan; "
+                        "otherwise read from the tracker's roadmap_stages)")
     p.add_argument("--dry-run", action="store_true", help="print what would happen, touch nothing")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.add_argument("--self-test", action="store_true", help="run the pure-function fixtures")
@@ -1210,6 +1425,8 @@ def main(argv: list[str] | None = None) -> int:
             if not a.issue:
                 raise ReconcileError("compute-next-iteration needs --issue")
             rep = action_compute_next(a.issue)
+        elif a.command == "roadmap-scan":
+            rep = action_roadmap_scan(a.dry_run, a.issue, a.known_stages)
         elif a.command == "stuck-scan":
             rep = action_stuck_scan(a.dry_run)
         elif a.command == "finalize-stale-scan":

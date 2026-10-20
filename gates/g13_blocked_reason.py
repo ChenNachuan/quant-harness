@@ -17,7 +17,6 @@ Refuses: off-whitelist reason_code · evidence shorter than 20 characters ·
 
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 

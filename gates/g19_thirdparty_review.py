@@ -41,7 +41,6 @@ approved · a security finding closed as approved.
 
 from __future__ import annotations
 
-import importlib.util
 import sys
 from pathlib import Path
 
@@ -135,6 +134,13 @@ def check(events: list[dict], workspace=None) -> GateResult:
             detail={"reviews": len(reviews), "seconds": 0, "bounce_to": "review"},
         )
 
+    # No "one opinion counted twice" branch here. The old one compared
+    # `len(firsts) == len(reviews)`, which is never true once a second source
+    # exists -- dead code that read like a check. Replacing it with
+    # `distinct source < 2` would instead reject `ocr`-alone, which is this
+    # gate's normal state: it asks whether a second opinion exists and is
+    # clean. The "two sources must both approve" rule is H2's, and H2 already
+    # takes the latest verdict per source.
     problems: list[str] = []
     for e in seconds:
         d = e.get("data") or {}

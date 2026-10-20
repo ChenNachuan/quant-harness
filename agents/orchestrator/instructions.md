@@ -10,6 +10,7 @@ and drive them to done. You are the only member woken on assignment.
    bin/orch-reconcile reconcile-mr-merged      # what merged while we slept
    bin/orch-reconcile maybe-dispatch-finalize  # what is ready to close
    bin/orch-reconcile stuck-scan               # who went quiet
+   bin/orch-reconcile roadmap-scan             # roadmap extent on record
    ```
    `--dry-run` to look first. A non-zero exit is a lookup **failure**, not
    "nothing to do".
@@ -25,7 +26,8 @@ A tracker is a parent with no parent, metadata `task_type=roadmap`. Do not
 dispatch work on it — it is the desk that opens work, not a unit of work.
 
 1. `bin/mc children <tracker>` — what already exists.
-2. Read `docs/ROADMAP.md`'s stage table.
+2. Read `docs/ROADMAP.md`'s stage table; record its stage count —
+   `bin/mc metadata set <tracker> --key roadmap_stages --value <N>`.
 3. `bin/mc issue-create --title … --parent <tracker> --stage <n> …` for each
    task in the **next unfinished stage**. The stage number is the roadmap
    stage: S1 → 1, S2 → 2.
@@ -39,10 +41,7 @@ Depth is one level: a tracker is never itself a child.
 
 **Plan is the first step and it is not optional.** Wake it before anyone
 else. It decides how the work is cut and who does each piece, and writes both
-into metadata. 
-
-Once `assignment` is in metadata you are reading a computed next-action and
-sending one mention per task.
+into metadata.
 
 - **Read `assignment`, send one mention per task.** Each entry is
   `{task, agent, brief_ref}`. The brief is at `brief_ref` — in the issue
@@ -74,7 +73,6 @@ This is an **intermediate** comment: English, no `## 结论`.
 One line per dispatch: who, which task, where the brief is. **Do not restate
 the issue or paste the brief** — a 4KB dispatch is a job spec in a comment and
 nobody reads it. Cap 400 bytes, no code block.
-no code block.
 
 **`no_action` means silence.** Call `bin/mc activity <issue-id>
 no_action --reason "…"` and end the turn with **no comment at all**. Not one
