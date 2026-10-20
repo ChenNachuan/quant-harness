@@ -195,6 +195,128 @@ else
   bad "a two-field _COMPONENTS row still parses as having a ref '$_SHORT_REF'"
 fi
 
+# --- M: sync-agents, one rewrite and two-way reconciliation --------------
+M_PY="$(mktemp)"
+cat > "$M_PY" <<'MPY'
+import sys, json, copy, inspect, importlib.util
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+spec = importlib.util.spec_from_file_location("sync", "scripts/sync-agents.py")
+sync = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sync)
+
+# #67 The agent path rewrites harness paths and refuses a leftover; the squad
+# path pushes the file verbatim. squads/dev-team.md tells the leader to use
+# bin/ctx, bin/post-comment and bin/mention -- left relative, those resolve
+# against the per-run workdir, which contains no bin/, and a run invents its
+# own. This is the failure the rewrite exists to prevent, in the one path that
+# never got it.
+squads = sync.load_squads()
+sq = squads[0]
+instr = sq["instructions"] or ""
+bare = [d for d in ("bin/", "gates/", "tools/", "rules/")
+        if d in instr and f"$HARNESS_ROOT/{d}" not in instr.replace(f"$HARNESS_ROOT/{d}", "")]
+import re
+leftover = re.findall(r"(?<!HARNESS_ROOT/)\b(bin|gates|tools|rules)/", instr)
+want("squad instructions have no relative harness path",
+     not leftover, "found %r" % leftover[:5])
+want("squad instructions carry $HARNESS_ROOT",
+     "$HARNESS_ROOT" in instr,
+     "squad prompt was pushed raw")
+
+# One helper, both paths. A second copy of the rewrite is the drift the review
+# is about; the agent path must go through the same function.
+if hasattr(sync, "postprocess_instructions"):
+    psrc = inspect.getsource(sync.postprocess_instructions)
+    want("postprocess_instructions rewrites paths",
+         "rewrite_harness_paths" in psrc)
+    want("postprocess_instructions substitutes @HARNESS_ROOT@",
+         "@HARNESS_ROOT@" in psrc)
+    want("postprocess_instructions refuses a leftover",
+         "leftover" in psrc.lower() or "LEFTOVER" in psrc)
+    asrc = inspect.getsource(sync.assemble_prompt)
+    want("assemble_prompt goes through the shared helper",
+         "postprocess_instructions" in asrc)
+else:
+    want("postprocess_instructions exists as one shared helper", False)
+
+# #171 A squad whose `instructions:` key was removed makes the value empty,
+# which short-circuits to `keep instructions` -- a claim of equality nobody
+# checked, while the old unreviewed prompt stays live.
+msrc = inspect.getsource(sync.main)
+shortcircuit = re.search(
+    r'if sq\["instructions"\]\s+and\s+\(live\.get\("instructions"\)', msrc)
+want("empty squad instructions are not reported as 'keep'",
+     shortcircuit is None,
+     "the empty case still short-circuits past the comparison")
+
+# #172 Membership reconciliation is add/update-only. A member removed from
+# squads/dev-team.yaml stays on the server and the run prints success.
+want("membership reconciliation reports drift for removed members",
+     any(k in msrc for k in
+         ("not in the template", "no longer", "removed member", "extra member",
+          "member remove", "member delete", "drift")),
+     "extras are never compared")
+
+# #169 resolve_ids collapses duplicates silently and keeps archived records.
+# bin/mention excludes archived; this script can resolve to an archived id and
+# then update a record no agent runs, printing success.
+# The rules live in the shared indexer; resolve_ids is now three calls.
+rsrc = inspect.getsource(sync.resolve_ids)
+isrc = inspect.getsource(sync._index) if hasattr(sync, "_index") else ""
+want("resolve_ids skips archived records",
+     "archived" in rsrc or "archived_at" in isrc)
+want("resolve_ids refuses a duplicated live name",
+     "SyncError" in isrc and "duplicate" in isrc.lower())
+
+# #170 Uniqueness is checked on the harness `name` only, while every lookup is
+# keyed on `server_name`. Two templates sharing a server_name (copy-paste of an
+# agent dir where only `name:` was edited) both resolve to one live record and
+# the last silently wins.
+want("server_name uniqueness is validated",
+     bool(re.search(r"server_name[^\n]{0,80}duplicat|duplicat[^\n]{0,80}server_name",
+                    msrc, re.I)),
+     "only the harness name is checked")
+
+# #168 multica.squad is required and then never read. A typo passes
+# --check-only and the agent is silently left unmanaged.
+want("multica.squad is cross-checked against the squad templates",
+     "claims squad" in msrc or "neither its" in msrc or "not a squad template" in msrc,
+     "the field is required and then never used")
+
+# #218 (remainder) --only filtered squads already, but load_agents() is still
+# called a second time to rebuild a list that already existed.
+# Count calls, not the word. The `def`, the comment and the call all spell
+# `load_agents()`, and a fixture that counts the word proves nothing.
+# Count calls, not the word. The `def`, the comment and the call all spell
+# `load_agents()`, and a fixture that counts the word proves nothing.
+code_only = "\n".join(
+    ln for ln in msrc.splitlines() if not ln.lstrip().startswith("#")
+)
+calls = len(re.findall(r"(?<!def )\bload_agents\(\)", code_only))
+want("agent templates are loaded once",
+     calls <= 1,
+     "load_agents() called %d times" % calls)
+
+print("M problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+MPY
+if MOUT="$(python3 -I "$M_PY" 2>&1)"; then
+  ok "sync-agents: one rewrite, and a roster that reconciles both ways"
+else
+  bad "sync-agents: $MOUT"
+fi
+rm -f "$M_PY"
+
+
 # ── 6. No committed secrets ─────────────────────────────────────────
 echo "secrets"
 if [ "$HAVE_GIT" = 1 ]; then
