@@ -63,20 +63,23 @@ def _backfill_value(events: list[dict]) -> str | None:
     """Last `description_backfill` written back, or None. Mirrors the
     "last writeback wins" rule the other gates read metadata with.
 
-    An actor cut, but a looser one than `_committed`'s. The allocation is
-    plan's alone -- an orchestrator that writes `assignment` has re-derived
-    the cut. The description is different: "filled" is plan's, and "declined"
-    is a person choosing not to fill it, which is a settlement either way.
-    What is *not* allowed is another agent's seat writing either.
+    The actor has to match the value's meaning, not just sit on a two-name
+    allowlist. "filled" is plan's settlement; "declined" is a person choosing
+    not to fill it. Accepting `plan|human` for both let one seat settle for
+    the other -- a human who pasted nothing was recorded as having filled it,
+    and a plan that never asked anyone declined on their behalf. Either is a
+    settlement nobody made.
     """
     value = None
     for e in events_with(events, "writeback"):
         d = e.get("data") or {}
         if d.get("field") != META_DESCRIPTION_BACKFILL:
             continue
-        if e.get("actor") not in ("plan", "human"):
-            continue
-        value = d.get("value")
+        actor = str(e.get("actor") or "")
+        raw = str(d.get("value") or "")
+        # Only the pairing that means something counts.
+        if (actor, raw) == ("plan", "filled") or (actor, raw) == ("human", "declined"):
+            value = d.get("value")
     return None if value is None else str(value)
 
 
@@ -160,6 +163,21 @@ def self_test() -> list[Case]:
                  field=META_DESCRIPTION_BACKFILL, value="filled")],
              False,
              note="anyone could settle the description otherwise"),
+        # The actor has to match the value's meaning. "filled" is plan's
+        # settlement; "declined" is a person choosing not to fill it. Allowing
+        # `plan|human` for both let one seat settle for the other -- a human
+        # pasting nothing and a plan declining on their behalf are neither the
+        # settlement this gate is waiting for.
+        Case("human-filled-is-not-a-settlement",
+             [ev("plan_finalized", actor="plan"), ev("writeback", actor="human",
+                 field=META_DESCRIPTION_BACKFILL, value="filled")],
+             False,
+             note="'filled' is plan's to write; a human does not settle by saying so"),
+        Case("plan-declined-is-not-a-settlement",
+             [ev("plan_finalized", actor="plan"), ev("writeback", actor="plan",
+                 field=META_DESCRIPTION_BACKFILL, value="declined")],
+             False,
+             note="'declined' is a person's call; plan cannot choose not to fill on their behalf"),
         Case("plan-finalized-description-stale",
              [ev("plan_finalized", actor="plan")],
              False,

@@ -134,7 +134,34 @@ def _events(workspace) -> list[dict]:
         return []
 
 
-def _ctx_doc(workspace) -> dict | None:
+def _issue_key_of(events: list[dict]) -> str | None:
+    """Which issue this run is on, said by the run itself.
+
+    `task_started.issue_key` is the authoritative statement; a writeback's
+    `issue_id` is the fallback. Never inferred from filenames or ordering.
+    """
+    key = None
+    for e in events:
+        d = e.get("data") or {}
+        if e.get("action") == "task_started" and d.get("issue_key"):
+            key = str(d["issue_key"])
+        elif e.get("action") == "writeback" and d.get("issue_id") and key is None:
+            key = str(d["issue_id"])
+    return key
+
+
+def _ctx_doc(workspace, events=None) -> dict | None:
+    """This run's context document — never "the first one alphabetically".
+
+    A workspace holds one context per issue. Returning the first `*.json` with
+    an `issue` key meant a run on ZZZ-2 could be graded against AAA-1's
+    acceptance criteria: the check read the wrong issue's answer sheet and
+    passed on someone else's work.
+
+    With no issue key on the trace and more than one document, there is no
+    honest way to pick — so nothing is returned and `ctx_field` rows report
+    the context as missing. A wrong context is worse than no context.
+    """
     env = os.environ.get("QUANT_CONTEXT_DIR")
     roots = []
     if env:
@@ -142,9 +169,18 @@ def _ctx_doc(workspace) -> dict | None:
     if workspace:
         ws = Path(workspace)
         roots += [ws / "issue-context", ws.parent / "issue-context"]
+    # The env root and the workspace root are usually the same directory.
+    # Counting the same document twice made "exactly one" unreachable and the
+    # single-document case fell through to "cannot pick" every time.
+    seen_roots: set = set()
+    want = _issue_key_of(list(events or []))
+    docs: list[dict] = []
+    seen_docs: set = set()
     for root in roots:
-        if not root.is_dir():
+        key_root = str(root)
+        if key_root in seen_roots or not root.is_dir():
             continue
+        seen_roots.add(key_root)
         for p in sorted(root.glob("*.json")):
             if p.name in ("index.json", "roster.json"):
                 continue
@@ -153,8 +189,24 @@ def _ctx_doc(workspace) -> dict | None:
             except (OSError, json.JSONDecodeError):
                 continue
             if isinstance(doc, dict) and "issue" in doc:
+                ident = doc.get("issue")
+                ident = (str(ident.get("key") or ident.get("id") or "")
+                         if isinstance(ident, dict) else str(ident or ""))
+                if ident in seen_docs:
+                    continue
+                seen_docs.add(ident)
+                docs.append(doc)
+    if not docs:
+        return None
+    if want:
+        for doc in docs:
+            iss = doc.get("issue")
+            ident = str((iss or {}).get("key") or (iss or {}).get("id") or "") \
+                if isinstance(iss, dict) else str(iss or "")
+            if ident == want:
                 return doc
-    return None
+        return None
+    return docs[0] if len(docs) == 1 else None
 
 
 def _metadata_map(events: list[dict]) -> dict:
@@ -365,7 +417,7 @@ def check_contract(agent: str, phase: str, workspace=None) -> dict:
     doc = load_contract(agent)
     events = _events(workspace)
     meta = _metadata_map(events)
-    ctx = _ctx_doc(workspace)
+    ctx = _ctx_doc(workspace, events)
 
     if phase == "pre":
         rows = doc["inputs_required"]

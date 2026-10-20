@@ -59,6 +59,11 @@ def _assignments(events: list[dict]):
     for e in events:
         if e.get("action") != "writeback":
             continue
+        # `assignment` is the cut, and only plan makes it. Reading any seat's
+        # writeback let an orchestrator re-derive the allocation and have this
+        # gate enforce it -- the same refusal G25 and G29 already make.
+        if str(e.get("actor") or "") != "plan":
+            continue
         d = e.get("data") or {}
         if str(d.get("field") or "") != "assignment":
             continue
@@ -211,6 +216,34 @@ def self_test() -> list[Case]:
              [alloc(ok_task, {"task": "S3-T4", "agent": "test",
                               "brief_ref": "ac#3"}),
               hand("dev", 2), hand("test", 3)], True),
+        # `assignment` is the cut, and only plan makes it. Reading any seat's
+        # writeback let an orchestrator re-derive the allocation and have this
+        # gate enforce it -- the same refusal G25/G29 make, missing here.
+        # `assignment` is the cut, and only plan makes it. An orchestrator's
+        # writeback is not the allocation -- and it must not *replace* one
+        # either. Last-write-wins across actors let a later orchestrator write
+        # stand in for plan's cut and have this gate enforce a re-derived one,
+        # the same refusal G25 and G29 already make.
+        make("another-seat-cannot-vouch-for-a-cut",
+             [ev("writeback", "orchestrator", 1, field="assignment",
+                 value=json.dumps([{"task": "t", "agent": "dev",
+                                    "brief_ref": "ac#1"}]),
+                 target="K", issue_id="K"),
+              hand("dev")], True),
+        make("another-seat-cannot-replace-the-cut",
+             [alloc(ok_task),
+              ev("writeback", "orchestrator", 2, field="assignment",
+                 value=json.dumps([{"task": "t", "agent": "dev",
+                                    "brief_ref": "ac#1"}]),
+                 target="K", issue_id="K"),
+              hand("dev")], True),
+        make("another-seat-cannot-rescue-an-undispatched-cut",
+             [alloc({"task": "S3-T3", "agent": "test", "brief_ref": "ac#2"}),
+              ev("writeback", "orchestrator", 2, field="assignment",
+                 value=json.dumps([{"task": "t", "agent": "dev",
+                                    "brief_ref": "ac#1"}]),
+                 target="K", issue_id="K"),
+              hand("dev")], False),
     ]
 
 

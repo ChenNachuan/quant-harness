@@ -1953,6 +1953,27 @@ else
   ok "G13 accepts the reason codes the harness emits"
 fi
 
+# #32 — a workspace can hold several issues' contexts. Reading the first one
+# alphabetically meant a run on ZZZ-2 passed its contract on AAA-1's acceptance
+# criteria: the check looked at the wrong issue's answer sheet.
+CTX2="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CTX2/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init AAA-1 --id a --title "decoy" --agent orchestrator >/dev/null 2>&1
+bash bin/ctx set  AAA-1 --key acceptance --value "the decoy's criteria" >/dev/null 2>&1
+bash bin/ctx init ZZZ-2 --id z --title "the real one" --agent orchestrator >/dev/null 2>&1
+# The trace says this run is on ZZZ-2. ZZZ-2 has no acceptance on record.
+python3 -I tools/trace_writer.py emit --workspace "$CTX2" --phase P0 \
+  --actor plan --action task_started \
+  --data '{"issue_key":"ZZZ-2","agent":"plan","role":"plan"}' >/dev/null 2>&1 || true
+if python3 -I gates/contract.py --agent dev --phase pre \
+     --workspace "$CTX2" --no-escalate >/dev/null 2>&1; then
+  bad "contract pre passed on another issue's context"
+else
+  ok "contract reads this run's context, not the first alphabetically"
+fi
+unset QUANT_CONTEXT_DIR
+
 # cross-field constraints only fire when their premise holds. The plan facts
 # are on the `plan_finalized` event, so that is where the constraint points.
 # Assert on the *constraint name*, not on the exit code: dev's post phase also
