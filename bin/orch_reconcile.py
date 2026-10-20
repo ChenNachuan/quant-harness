@@ -1164,12 +1164,27 @@ def self_test() -> int:
           (compute_next_iteration(plan, [
               {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": "s"}
           ]) or {}).get("iteration"), 2)
-    check("blocked dependency -> None, not an error",
+    # `check(..., compute_next_iteration(plan, X), compute_next_iteration(plan, X))`
+    # compared a call to itself and could not fail. It also tested the wrong
+    # thing: the label said "blocked dependency" but iteration 1 has
+    # `depends_on_mr: None`, so it is never blocked and IS the answer.
+    # Expectations are hand-written literals -- if the implementation drifts,
+    # these go red.
+    check("approved-but-unmerged is still the next thing",
           compute_next_iteration(plan, [
               {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""},
-          ]), compute_next_iteration(plan, [
-              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""},
-          ]))
+          ]),
+          {"iteration": 1, "depends_on_mr": None})
+    # A dependency that never completes blocks its successor.
+    check("blocked dependency -> None, not an error",
+          compute_next_iteration([{"iteration": 1, "depends_on_mr": 99}], []), None)
+    check("a completed dependency unblocks its successor",
+          compute_next_iteration(
+              [{"iteration": 1, "depends_on_mr": None},
+               {"iteration": 2, "depends_on_mr": 1}],
+              [{"iteration": 1, "review_verdict": "APPROVED",
+                "merge_commit_sha": "s"}]),
+          {"iteration": 2, "depends_on_mr": 1})
     check("all done -> None",
           compute_next_iteration(plan, [
               {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": "a"},
