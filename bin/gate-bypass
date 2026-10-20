@@ -67,14 +67,20 @@ EXPIRES=""
 WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
 METADATA=1
 
+# `shift 2` under `set -e` exits 1 when the value is missing. 1 is a verdict
+# here (not granted / not approved), so a usage error read as "refused". Check
+# in the current shell -- `die` inside a command substitution only exits the
+# subshell.
+need_value() { [ $# -ge 2 ] || die "$1 needs a value"; }
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --gate)        GATE="${2:-}"; shift 2 ;;
-    --reason)      REASON="${2:-}"; shift 2 ;;
-    --by)          BY="${2:-}"; shift 2 ;;
-    --evidence)    EVIDENCE="${2:-}"; shift 2 ;;
-    --expires-at)  EXPIRES="${2:-}"; shift 2 ;;
-    --workspace)   WORKSPACE="${2:-}"; shift 2 ;;
+    --gate)        need_value "$@"; GATE="$2"; shift 2 ;;
+    --reason)      need_value "$@"; REASON="$2"; shift 2 ;;
+    --by)          need_value "$@"; BY="$2"; shift 2 ;;
+    --evidence)    need_value "$@"; EVIDENCE="$2"; shift 2 ;;
+    --expires-at)  need_value "$@"; EXPIRES="$2"; shift 2 ;;
+    --workspace)   need_value "$@"; WORKSPACE="$2"; shift 2 ;;
     --no-metadata) METADATA=0; shift ;;
     -h|--help)     usage ;;
     -*)            die "unknown flag: $1" ;;

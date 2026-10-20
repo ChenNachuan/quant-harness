@@ -145,8 +145,10 @@ def check(events: list[dict], workspace=None) -> GateResult:
             gate=GATE_ID, passed=False,
             evidence="; ".join(problems),
             hint="read docs/ROADMAP.md's stage table and open the next stage's "
-                 "sub-issues with bin/mc issue-create --parent <tracker> "
-                 "--stage <n>. A finished stage with no successor is how a "
+                 "sub-issues with bin/mc issue-create --title \"...\" "
+                 "--parent <tracker> --stage <n>. --title is required; "
+                 "without it issue-create refuses before it talks to the "
+                 "tracker. A finished stage with no successor is how a "
                  "roadmap stops looking alive",
             detail={"problems": problems, "stages": sorted(stages),
                     "known_stages": known, "bounce_to": "orchestrator"},

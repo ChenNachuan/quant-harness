@@ -3491,6 +3491,95 @@ else
   bad "post-comment evidence (batch 5c): $PCB"
 fi
 
+# --- batch 7 · 药方要能抄 ------------------------------------------------------
+# 提示就是给 agent 抄的。少一个必填 flag、尖括号带空格，抄了就炸。
+RX_PY="$(mktemp)"
+cat > "$RX_PY" <<'PY'
+
+import sys, re, subprocess, tempfile, shutil
+sys.path.insert(0, ".")
+from pathlib import Path
+
+bad = []
+td = Path(tempfile.mkdtemp())
+
+# A remedy that cannot be copied is not a remedy. These three used to carry
+# commands that failed on the first flag -- a required one missing, or a bare
+# <placeholder with spaces> that bash reads as a redirection. Copy each one
+# and run it: the failure must not be a usage error.
+
+def hint_of(gate_mod, events):
+    import importlib
+    m = importlib.import_module(f"gates.{gate_mod}")
+    r = m.check(events, [])
+    return r.hint or ""
+
+# G18 -- prod-approve grant needs --expires-at; the hint omitted it.
+import importlib
+g18 = importlib.import_module("gates.g18_prod_op_approval")
+h = hint_of("g18_prod_op_approval", [
+    {"action": "prod_op_executed", "actor": "dev", "phase": "P7", "seq": 1,
+     "data": {"operation": "backfill", "by": "dev"}},
+])
+for flag in ("--operation", "--by", "--reason", "--ticket", "--expires-at"):
+    if flag not in h:
+        bad.append(f"G18 hint omits {flag}")
+else:
+    # copy it: fill the placeholders and run. A usage error is the failure
+    # this fixture is for.
+    cmd = re.search(r"`(bin/prod-approve grant[^`]*)`", h)
+    if not cmd:
+        bad.append("G18 hint carries no runnable prod-approve grant")
+    else:
+        filled = (cmd.group(1)
+                  .replace("<issue>", "K")
+                  .replace("<op>", "backfill")
+                  .replace("<you>", "human")
+                  .replace("…", "because")
+                  .replace("<ref>", "T-1")
+                  .replace("YYYY-MM-DD", "2099-12-31"))
+        r = subprocess.run(["bash", "-c", f"cd {td} && QUANT_WORKSPACE={td} "
+                            f"bash {Path('bin/prod-approve').resolve()} "
+                            + filled.split("prod-approve", 1)[1]],
+                           capture_output=True, text=True)
+        if r.returncode == 2 and "unrecognized" in (r.stderr + r.stdout):
+            bad.append("G18's remedy is not copyable: " + (r.stderr or r.stdout).strip()[:110])
+
+# G24 -- `--actor <the seat that closed: finalize or human>` is a redirection.
+g24 = importlib.import_module("gates.g24_finalize_monopoly")
+h24 = hint_of("g24_finalize_monopoly", [
+    {"action": "pr_merged", "actor": "finalize", "phase": "P7", "seq": 1,
+     "data": {"url": "https://x/pull/1", "merge_commit_sha": "abc"}},
+])
+if re.search(r"<[^>]* [^>]*>", h24):
+    bad.append("G24 hint has a bare <placeholder with spaces> bash will read as a redirect")
+if "tools/trace_writer.py" not in h24:
+    bad.append("G24 hint lost the writeback command")
+
+# G28 -- bin/mc issue-create requires --title; the hint omitted it.
+g28 = importlib.import_module("gates.g28_roadmap_advanced")
+h28 = getattr(g28, "GATE_STOPS", "")
+# pull the hint off a failing check
+r = g28.check([
+    {"action": "writeback", "actor": "orchestrator", "phase": "P7", "seq": 1,
+     "data": {"field": "stage", "value": "1", "target": "K", "issue_id": "K"}},
+], [])
+h28 = r.hint or ""
+if "issue-create" in h28 and "--title" not in h28:
+    bad.append("G28 hint omits --title, which issue-create requires")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+RX="$(python3 -I "$RX_PY")"
+rm -f "$RX_PY"
+if [ "$RX" = "ok" ]; then
+  ok "gate remedies are copyable: G18 flags, G24 placeholders, G28 --title"
+else
+  bad "gate remedies (batch 7): $RX"
+fi
+
 # End to end: a close-out that claims no code delivery while a merge landed is
 # a wash-trade, and it bounces to the orchestrator — not to whoever happens to
 # be next in the list.

@@ -129,8 +129,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
             gate=GATE_ID, passed=False,
             evidence="; ".join(problems),
             hint="`bin/prod-approve grant <issue> --operation <op> --by <you> "
-                 "--reason \"…\" --ticket <ref>` — and run it before the "
-                 "operation, not after",
+                 "--reason \"…\" --ticket <ref> --expires-at YYYY-MM-DD` — "
+                 "every flag is required, and run it before the operation, "
+                 "not after",
             detail={"problems": problems, "executed": len(executed),
                     "approved_ops": sorted(approved_ops), "bounce_to": "human"},
         )
