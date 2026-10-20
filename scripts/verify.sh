@@ -4392,6 +4392,27 @@ else
 fi
 rm -f "$HND_PY"
 
+# #161 — the circuit breaker must open even when it cannot count. The counter
+# write used to end `|| true`, so a read-only or full block directory meant
+# `already_blocked` never tripped and EVERY later Stop was blocked with no way
+# out — the exact wedge the breaker exists to prevent. A Stop hook's trade-off
+# is fail-open.
+BRK="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$BRK"
+mkdir -p "$BRK/.stop-blocks"
+printf '4\n' > "$BRK/.stop-blocks/${MULTICA_TASK_ID:-probe}"
+chmod 500 "$BRK/.stop-blocks"
+BRK_OUT="$(printf '{"hook_event_name":"Stop"}' \
+  | MULTICA_TASK_ID=probe-task MULTICA_AGENT_NAME=dev bash hooks/require-context.sh 2>&1)"
+BRK_RC=$?
+chmod 700 "$BRK/.stop-blocks"
+if [ "$BRK_RC" -eq 0 ]; then
+  ok "an unwritable block counter opens the circuit rather than wedging"
+else
+  bad "require-context blocked with an unwritable counter (rc=$BRK_RC): $BRK_OUT"
+fi
+unset QUANT_CONTEXT_DIR
+
 # ── plan intake ──────────────────────────────────────────────────────────────
 # Reads a description against the section-name contract and reports gaps. Two
 # properties are load-bearing:

@@ -57,18 +57,19 @@ CTX="$(cd "$HERE/../bin" 2>/dev/null && pwd)/ctx"
 MAX_BLOCKS=5
 
 # Bounded read: a plain `cat` waits for EOF and would hang the Stop hook on an
-# open stdin. See the same block in guard-mention.sh. The value is discarded
-# on purpose: draining stdin is what stops the Stop hook hanging, so the read
-# is the point and the variable is not.
-INPUT="$(python3 -I -c '
-import os, select, sys, time
-buf = b""
+# open stdin. See the same block in guard-mention.sh.
+#
+# Drained to /dev/null, not captured. The value is discarded on purpose -- the
+# drain is the point -- and capturing it ran a subshell plus a shell-string copy
+# of up to 1MB on every single Stop to build a variable nobody reads. This
+# still spawns python: it is the only reliable bounded read that survives a
+# non-EOF-ing stdin, and the alternatives (`head`, `dd`) have no timeout.
+python3 -I -c '
+import os, select, time
 end = time.time() + 2.5
 while time.time() < end:
     r, _, _ = select.select([0], [], [], 0.2)
     if not r:
-        if buf:
-            break
         continue
     try:
         chunk = os.read(0, 65536)
@@ -76,11 +77,9 @@ while time.time() < end:
         break
     if not chunk:
         break
-    buf += chunk
-    if len(buf) > 1048576:
+    if time.time() > end:
         break
-sys.stdout.buffer.write(buf)
-' 2>/dev/null || true)"
+' >/dev/null 2>&1 || true
 
 # ── find the issue this run belongs to ──────────────────────────────────────
 # Multica plants .multica/daemon_task_context.json in the task workdir and
@@ -149,11 +148,21 @@ already_blocked() {
   [ -f "$BLOCK_FILE" ] && [ "$(cat "$BLOCK_FILE" 2>/dev/null || echo 0)" -ge "$MAX_BLOCKS" ]
 }
 
+# Returns 0 when the count advanced, 1 when it could not be recorded.
+#
+# The old form ended `printf ... > "$BLOCK_FILE" || true`, which swallowed the
+# one failure that matters: if the counter cannot be written (read-only dir,
+# full disk), `already_blocked` never trips and EVERY subsequent Stop is
+# blocked forever, with no way out -- the exact wedge the breaker exists to
+# prevent. A Stop hook's trade-off is fail-open; when we cannot count, we
+# cannot promise a way out, so the caller must allow.
 record_block() {
   local n
   n="$(cat "$BLOCK_FILE" 2>/dev/null || echo 0)"
+  case "$n" in (''|*[!0-9]*) n=0 ;; esac
   n=$((n + 1))
-  printf '%s\n' "$n" > "$BLOCK_FILE" 2>/dev/null || true
+  printf '%s\n' "$n" > "$BLOCK_FILE" 2>/dev/null || return 1
+  return 0
 }
 
 # ── is there a log entry for this run? ──────────────────────────────────────
@@ -172,7 +181,12 @@ if already_blocked; then
   exit 0
 fi
 
-record_block
+if ! record_block; then
+  # The counter could not advance. Blocking again would have no ceiling.
+  trace allow "counter-unwritable"
+  echo "require-context: cannot record the block count -- allowing rather than wedging." >&2
+  exit 0
+fi
 trace block "no-ctx-log"
 
 AGENT="${MULTICA_AGENT_NAME:-${AGENT_ID:-unknown}}"
@@ -182,6 +196,10 @@ This run has not left a trace. Multica started you on issue $ISSUE_ID
 
 Write one before stopping — it is what the next agent reads:
 
+  # If the context for this issue does not exist yet, `ctx log` has nowhere
+  # to write -- so the remedy has to include the step that creates it. A
+  # command the model cannot copy and run is not a remedy.
+  bin/ctx init <issue-key> --id <issue-id> --title "<title>" --agent $AGENT
   bin/ctx log <issue-key> --agent $AGENT --action <one of> \\
       created|routed|delegated|started|updated|completed|blocked|escalated \\
       --summary "<what you actually did>"
