@@ -85,6 +85,8 @@ META_MERGE_SHA = "merge_commit_sha"
 META_MR_ENTRIES = "mr_entries"
 META_ITER_PLAN = "mr_iteration_plan"
 META_FINALIZE_DISPATCH_SHA = "finalize_dispatch_sha"
+#: What the latch holds when the dispatch had no merge sha to name.
+NO_SHA_SENTINEL = "(no-sha)"
 META_FINALIZE_ATTEMPTS = "finalize_dispatch_attempts"
 META_FINALIZE_STALE_LATCH = "finalize_stale_escalated_attempts"
 META_TASK_TYPE = "task_type"
@@ -130,9 +132,13 @@ def finalize_already_dispatched(meta: dict, sha: str) -> bool:
     merged, amended, and merged again, the new sha is a new merge and must be
     dispatched again. A boolean latch would swallow that.
     """
-    if not sha:
-        return False
-    return str(meta.get(META_FINALIZE_DISPATCH_SHA) or "") == str(sha)
+    # An empty sha is a real case, not an absent one: the `terminal_intent`
+    # track (analysis/operation, no merge) and a legacy issue whose sha never
+    # came back both dispatch with nothing to name. Returning False there --
+    # and writing the latch only `if sha:` -- meant that track re-dispatched
+    # finalize on every pass forever. Sentinel it.
+    key = str(sha) if sha else NO_SHA_SENTINEL
+    return str(meta.get(META_FINALIZE_DISPATCH_SHA) or "") == key
 
 
 def compute_next_iteration(iter_plan: list[dict], mr_entries: list[dict]) -> dict | None:
@@ -584,6 +590,11 @@ def action_reconcile_mr_merged(dry: bool) -> dict:
             report["errors"].append(
                 f"{ident}: PR {url} was merged into {base!r} — main is not a "
                 "delivery route; no merge_commit_sha recorded")
+            # Every other write in this path checks `dry` first. This one did
+            # not, so `reconcile-mr-merged --dry-run` still posted a real
+            # Chinese escalation and woke a human to look at a rehearsal.
+            if dry:
+                continue
             add_escalation(
                 iss["id"],
                 "## 结论\n"
@@ -665,12 +676,12 @@ def dispatch_finalize(iid: str, sha: str, metadata: dict, reason: str,
 
     ok = _dispatch_finalize_by_id(iid, sha, reason)
     if ok:
-        if sha:
-            try:
-                set_metadata(iid, META_FINALIZE_DISPATCH_SHA, sha)
-            except ReconcileError as exc:
-                print(f"[dispatch-finalize] sha latch write failed for {iid}: {exc}",
-                      file=sys.stderr)
+        try:
+            set_metadata(iid, META_FINALIZE_DISPATCH_SHA,
+                         str(sha) if sha else NO_SHA_SENTINEL)
+        except ReconcileError as exc:
+            print(f"[dispatch-finalize] sha latch write failed for {iid}: {exc}",
+                  file=sys.stderr)
         # del 清零而非 set 0 —— 让 find_finalize_stale 的 _as_int 直接拿到 0,
         # 也使 metadata 不残留历史噪声。闩和 counter 一起清,
         # 否则残留的 latch 会推迟下一轮升人一个周期。
@@ -760,12 +771,19 @@ def action_stuck_scan(dry: bool, now: float | None = None) -> dict:
             report.setdefault("skipped", []).append(
                 f"{iss.get('identifier') or iss['id']}: no agent uuid for {target!r}")
             continue
-        add_comment(
+        # A poke that did not land is not a poke. `add_comment` returning
+        # False was ignored and the counter went up anyway -- the very
+        # "looked like it ran, did nothing" failure this module exists to
+        # prevent.
+        if add_comment(
             iss.get("id", ""),
             f"Reconcile: no progress for over {STUCK_AFTER_SEC // 60} minutes. "
             f"[@{target}](mention://agent/{uuid}) please report status or hand off.",
-        )
-        report["poked"] += 1
+        ):
+            report["poked"] += 1
+        else:
+            report.setdefault("errors", []).append(
+                f"{iss.get('identifier') or iss['id']}: poke did not land")
     return report
 
 
@@ -836,8 +854,14 @@ def action_maybe_dispatch_finalize(dry: bool) -> dict:
             continue
         report["ready"] += 1
         report["tracks"][reason] = report["tracks"].get(reason, 0) + 1
+        # The per-pass cap the reconcile path already honours. Without it one
+        # pass over a large `in_review` backlog started an unbounded number of
+        # finalize runs.
+        if report["dispatched"] >= MAX_FINALIZE_DISPATCH:
+            report.setdefault("deferred", []).append(iss.get("identifier") or iss["id"])
+            continue
         sha = meta.get(META_MERGE_SHA) or ""
-        if finalize_already_dispatched(meta, sha) and sha:
+        if finalize_already_dispatched(meta, sha):
             continue
         # 与 reconcile-mr-merged 共用同一派单单点,幂等/累加/清零逻辑只有一处
         outcome = dispatch_finalize(iss["id"], str(sha), meta,

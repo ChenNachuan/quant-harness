@@ -669,6 +669,15 @@ def cmd_distill(args: argparse.Namespace) -> int:
     the trace the gates actually use.
     """
     key = resolve_key(args.key)
+    # Read-modify-write under the lock, like every other writer. `atomic_write`
+    # prevents a torn file; it does not prevent a lost update -- two writers
+    # reading before either saves is how a `ctx log` entry vanished under a
+    # concurrent `distill`.
+    with IssueLock(key):
+        return _distill_into(key, args)
+
+
+def _distill_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
 
     events: list[dict] = []
@@ -744,6 +753,11 @@ def cmd_distill(args: argparse.Namespace) -> int:
 def cmd_summary(args: argparse.Namespace) -> int:
     """Write one summary slot. Facts are `distill`; this is judgement."""
     key = resolve_key(args.key)
+    with IssueLock(key):
+        return _summary_into(key, args)
+
+
+def _summary_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
     block = doc.setdefault("summary", {})
 
@@ -757,7 +771,12 @@ def cmd_summary(args: argparse.Namespace) -> int:
         entry: dict[str, Any] = {"at": now_iso(), "text": args.human_decision}
         if args.comment:
             entry["comment"] = args.comment
-        block.setdefault("human_decisions", []).append(entry)
+        # `enforce_caps` bounds `global` and `per_agent`; this list was the one
+        # value appended with no cap at all, and `cmd_brief` renders every
+        # entry. Keep the most recent, the same window `recent_comments` uses.
+        hist = block.setdefault("human_decisions", [])
+        hist.append(entry)
+        del hist[:-MAX_RECENT_HUMAN]
 
     write_doc(key, doc)
     return 0
@@ -766,6 +785,11 @@ def cmd_summary(args: argparse.Namespace) -> int:
 def cmd_recent(args: argparse.Namespace) -> int:
     """Record a comment into the bounded window, not the full history."""
     key = resolve_key(args.key)
+    with IssueLock(key):
+        return _recent_into(key, args)
+
+
+def _recent_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
     block = doc.setdefault("recent_comments", {})
     rows = block.setdefault("comments", [])
