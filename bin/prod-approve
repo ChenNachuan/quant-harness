@@ -154,11 +154,28 @@ if trace.is_file():
             except json.JSONDecodeError:
                 continue
 
-spec = importlib.util.spec_from_file_location("g18", root / "gates" / "g18_prod_op_approval.py")
-g18 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(g18)
+# A tool failure must not read as a policy refusal. `int(before)` on a
+# non-numeric `--before-seq` and a failed `exec_module` both used to raise
+# out as a traceback with exit 1 -- the same code this script returns for
+# "no approval", so an operator could not tell "you are not allowed" from
+# "the tool broke". Exit 2 is the interpreter's; 1 is the policy's.
+try:
+    spec = importlib.util.spec_from_file_location("g18", root / "gates" / "g18_prod_op_approval.py")
+    g18 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g18)
+except Exception as exc:  # noqa: BLE001
+    print(f"prod-approve: cannot load gates/g18_prod_op_approval.py: {exc!r}",
+          file=sys.stderr)
+    sys.exit(2)
 
-a = g18.approval_for(events, op, before_seq=int(before) if before else None)
+try:
+    before_seq = int(before) if before else None
+except (TypeError, ValueError):
+    print(f"prod-approve: --before-seq must be an integer, got {before!r}",
+          file=sys.stderr)
+    sys.exit(2)
+
+a = g18.approval_for(events, op, before_seq=before_seq)
 if a is None:
     print(f"prod-approve: no live human approval for {op!r}", file=sys.stderr)
     print("              grant one with:", file=sys.stderr)
