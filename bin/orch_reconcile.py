@@ -24,7 +24,7 @@ Subcommands map to the orchestrator's wake checklist:
 
     reconcile-mr-merged      an MR merged out there -> write the sha back,
                              dispatch finalize. The workhorse.
-    maybe-dispatch-next-dev  dependency topology -> the next dev to wake
+    compute-next-iteration    dependency topology -> the next iteration to wake
     maybe-dispatch-finalize  everything merged -> dispatch finalize
     stuck-scan               an in-flight run went quiet -> poke it
     finalize-stale-scan      finalize kept failing -> make it visible
@@ -704,16 +704,40 @@ def dispatch_finalize(iid: str, sha: str, metadata: dict, reason: str,
     return "failed"
 
 
-def _dispatch_finalize_by_id(iid: str, sha: str, reason: str) -> bool:
-    """发 mention 派 finalize。True = 派成功。"""
+def build_finalize_dispatch(sha: str, reason: str, uuid: str) -> tuple[str, list[str]]:
+    """The close-out dispatch body, and what is wrong with its mention.
+
+    Pure, so the shape can be tested without a roster. `_dispatch_finalize_by_id`
+    used to build the body and probe it with `MENTION_RE.search`, which only
+    answers "is there a mention" — it would happily post a comment carrying
+    TWO mentions (waking two agents in parallel off one dispatch) or one
+    naming a squad (waking nobody a dispatch can talk to). The body goes
+    through `validate_dispatch_mention`, the function written for exactly this
+    and previously called from nowhere but its own self-test.
+    """
     body = (
         f"Merge recorded (`{sha[:12] or 'N/A'}`). Ready for close-out.\n\n"
         f"Reason: {reason}\n\n"
-        "[@Finalize](mention://agent/__FINALIZE_UUID__) please run the hard gates "
+        f"[@Finalize](mention://agent/{uuid}) please run the hard gates "
         "and the AC judgement."
     )
-    body = body.replace("__FINALIZE_UUID__", _resolve_agent_uuid("Finalize") or "")
-    if not MENTION_RE.search(body):
+    return body, validate_dispatch_mention(body, set())
+
+
+def _dispatch_finalize_by_id(iid: str, sha: str, reason: str) -> bool:
+    """发 mention 派 finalize。True = 派成功。"""
+    body, problems = build_finalize_dispatch(sha, reason,
+                                             _resolve_agent_uuid("Finalize") or "")
+    if problems:
+        add_escalation(
+            iid,
+            "## 结论\n"
+            "收口派单失败：mention 形状不对，发出去也叫不醒人。\n\n"
+            f"**问题**：{'; '.join(problems)}\n\n"
+            "**需要你决定**：手工收口，或修正 roster 后重跑 reconcile。",
+            "finalize dispatch mention is unusable: " + "; ".join(problems),
+        )
+        return False
         add_escalation(
             iid,
             "## 结论\n"
@@ -1231,6 +1255,21 @@ def self_test() -> int:
           bool(validate_dispatch_mention(
               "[@X](mention://agent/bbbbbbbb-2222-2222-2222-222222222222)", allowed)), True)
 
+    # #88 — the dispatch path must use the same validator. `MENTION_RE.search`
+    # only asks "is there a mention", so a body with two of them (waking two
+    # agents in parallel) or one naming nobody went out.
+    ok_body, ok_probs = build_finalize_dispatch(
+        "deadbeefcafe", "all merged", "aaaaaaaa-1111-1111-1111-111111111111")
+    check("a well-formed close-out dispatch is accepted", ok_probs, [])
+    check("it carries exactly one agent mention", len(MENTION_RE.findall(ok_body)), 1)
+    _, two_probs = build_finalize_dispatch(
+        "deadbeefcafe",
+        "go [@A](mention://agent/aaaaaaaa-1111-1111-1111-111111111111)",
+        "bbbbbbbb-2222-2222-2222-222222222222")
+    check("a second mention in the reason is refused", bool(two_probs), True)
+    _, none_probs = build_finalize_dispatch("deadbeefcafe", "all merged", "")
+    check("a dispatch with no resolvable uuid is refused", bool(none_probs), True)
+
     # roadmap snapshot — the one shape G28 reads. The values are child
     # STATUS strings (what `stage_gaps` compares against DONE_STATUSES), not
     # identifiers; a snapshot that carries keys can never be judged complete.
@@ -1368,8 +1407,12 @@ def self_test() -> int:
         collect_pages(explode, page_size=2)
         check("a failed later page raises", "no exception", "ReconcileError")
     except ReconcileError as exc:
-        check("a failed later page raises", "ReconcileError", "ReconcileError")
+        # `check(..., "ReconcileError", "ReconcileError")` compared a literal
+        # to itself and could not fail. The `except` clause already proves the
+        # type; what is worth asserting is the message.
         check("and says which offset died", "offset 2" in str(exc), True)
+    except Exception as exc:  # noqa: BLE001
+        check("a failed later page raises", type(exc).__name__, "ReconcileError")
 
     print(f"\n{'ok' if failed == 0 else 'FAIL'}: {failed} failing fixture(s)")
     return 1 if failed else 0
@@ -1386,7 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         nargs="?",
         choices=[
-            "reconcile-mr-merged", "maybe-dispatch-next-dev", "maybe-dispatch-finalize",
+            "reconcile-mr-merged", "maybe-dispatch-finalize",
             "stuck-scan", "finalize-stale-scan", "compute-next-iteration",
             "roadmap-scan",
         ],
@@ -1412,15 +1455,6 @@ def main(argv: list[str] | None = None) -> int:
             rep = action_reconcile_mr_merged(a.dry_run)
         elif a.command == "maybe-dispatch-finalize":
             rep = action_maybe_dispatch_finalize(a.dry_run)
-        elif a.command == "maybe-dispatch-next-dev":
-            if not a.issue:
-                raise ReconcileError("maybe-dispatch-next-dev needs --issue")
-            rep = action_compute_next(a.issue)
-            if not a.dry_run and rep.get("next"):
-                # Dispatch is a write; without an explicit next this is a
-                # no-op and that is the correct outcome for a blocked chain.
-                rep["dispatched"] = 0
-                rep["note"] = "next iteration computed; dispatch is done by the caller"
         elif a.command == "compute-next-iteration":
             if not a.issue:
                 raise ReconcileError("compute-next-iteration needs --issue")

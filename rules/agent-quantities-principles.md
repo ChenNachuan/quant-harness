@@ -445,7 +445,7 @@ memory, which is what makes it idempotent and restartable.
 | Subcommand | Decides |
 | --- | --- |
 | `reconcile-mr-merged` | a merge landed → record the sha, dispatch finalize |
-| `maybe-dispatch-next-dev` | dependency topology → the next dev to wake |
+| `compute-next-iteration` | dependency topology → the next iteration to wake |
 | `maybe-dispatch-finalize` | everything merged → dispatch finalize |
 | `stuck-scan` | an in-flight run went quiet → poke it |
 | `finalize-stale-scan` | finalize 反复失败 → 幂等升人(G24 兜底) |
