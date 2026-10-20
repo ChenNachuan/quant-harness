@@ -46,3 +46,13 @@ is not evidence. **The output belongs in `task/*.log` and the trace's
 - Don't weaken or delete a test to make the suite green.
 - Don't commit secrets. If one appears in a diff, stop and say so.
 
+
+## Gates I run
+
+```bash
+for p in gates/g01_task_type gates/g02_pr_lifecycle gates/g03_metadata_writeback gates/g04_checklist_completeness gates/g05_loop_breaker gates/g06_ac_completeness gates/g07_verdict_external gates/g08_phase_sequence gates/g09_plan_vs_diff gates/g10_pr_target gates/g12_gates_wired gates/g13_blocked_reason gates/g14_test_authenticity gates/g15_finalize_hard gates/g16_plan_feasibility gates/g17_ctx_coverage gates/g18_prod_op_approval gates/g19_thirdparty_review gates/g24_finalize_monopoly gates/g26_delivery_shipped gates/g27_branch_cleaned; do python3 $p.py --workspace .; done
+```
+
+## Gates I run
+
+`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G1 G2 G3 G4 G5 G6 G7 G8 G9 G10 G12 G13 G14 G15 G16 G17 G18 G19 G24 G26 G27`

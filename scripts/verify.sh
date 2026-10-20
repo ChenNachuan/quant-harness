@@ -3595,7 +3595,7 @@ sys.path.insert(0, ".")
 from pathlib import Path
 from gates import g11_no_orphan_gates as g11
 from gates import g12_gates_wired as g12
-from gates._lib import owner_gate_claim, owner_brief
+from gates._lib import owner_gate_claim
 
 bad = []
 td = Path(tempfile.mkdtemp())
@@ -3615,13 +3615,13 @@ if g11._cited(claim, "G1", "gates.g01_task_type"):
 if g11._cited("the shared prefix says run G10 and G11", "G1", "gates.g01_task_type"):
     bad.append("G1 is cited by the text G10 — a whole-token match must not see it")
 
-# A seat that claims its gates in agent.yaml is cited.
+# The judge object is the seat's own prompt layers, not a claim in
+# agent.yaml. A `gates:` key there is documentation; wiring lives in the
+# text the seat actually ships.
 (role / "agent.yaml").write_text("name: dev\ngates: [G1, G2, G3]\n", encoding="utf-8")
 claim = owner_gate_claim(role)
-if not g11._cited(claim, "G1", "gates.g01_task_type"):
-    bad.append("a structured gates: claim is not read as a citation")
-if not g11._cited(claim, "G3", "gates.g03_metadata_writeback"):
-    bad.append("G3 in a gates: claim is not read as a citation")
+if g11._cited(claim, "G1", "gates.g01_task_type"):
+    bad.append("a gates: key in agent.yaml counts as wiring")
 
 # G12: naming a gate in prose is not invoking it. That division is the point —
 # G11 owns "is it mentioned", G12 owns "is there a command you can copy".
@@ -3641,6 +3641,94 @@ if [ "$GW" = "ok" ]; then
   ok "G11/G12 grade the seat's own claim, not the shared prefix"
 else
   bad "G11/G12 wiring (structural): $GW"
+fi
+
+# --- 反向断言：core 齐全也不得替 owner 背书 --------------------------------
+# core 前缀末尾的 bash 块把 29 道门全列成可抄命令，装配进每个 agent。判
+# assembled 就人人已接线。语料是 owner 自有层；self_test 走纯函数绕过了装配。
+GA_PY="$(mktemp)"
+cat > "$GA_PY" <<'PY'
+
+import sys, tempfile, shutil
+sys.path.insert(0, ".")
+from pathlib import Path
+from gates import g11_no_orphan_gates as g11
+from gates import g12_gates_wired as g12
+from gates._lib import (assemble_prompt, assemble_prompt_owner_layers,
+                        gate_mentioned)
+
+bad = []
+td = Path(tempfile.mkdtemp())
+
+# The regression this whole group is about: `prompts/_prefix.core.md` ends
+# with a bash block listing all 29 gates as copyable `python3 gates/gNN_*.py`
+# lines, and `assemble_prompt` puts that file in front of every agent. G11's
+# `_cited` and G12's `_invoked` graded that assembled text and answered yes
+# for every owner, for every gate -- both permanently green while nobody
+# wired anything. The self-tests could not see it because they feed the pure
+# matchers and never walk the assembly path.
+role = td / "agents" / "dev"
+role.mkdir(parents=True)
+(role / "agent.yaml").write_text(
+    "name: dev\nmultica:\n  AGENT_PREFIX_TIERS: [core]\n", encoding="utf-8")
+(role / "instructions.md").write_text("Just do the work.\n", encoding="utf-8")
+
+assembled = assemble_prompt(role)
+owners = assemble_prompt_owner_layers(role)
+
+# core's runbook is a glob over gates/*.py: it says "run them all" and names
+# no individual gate. That is deliberate -- a per-gate list in a file every
+# agent gets is what made every owner read as wired for every gate.
+if "gates/g*.py" not in assembled:
+    bad.append("core's close-out runbook is gone from the assembled prompt")
+if gate_mentioned(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("a brief that says nothing counts as citing G9")
+
+# The reverse assertion: this seat's own layer deliberately omits G9. G11
+# and G12 must FAIL, even though core's runbook is right there.
+if g11._cited(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G11 counted the shared runbook as the seat's citation of G9")
+if g12._invoked(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G12 counted the shared runbook as the seat's invocation of G9")
+
+# And when the seat does carry its own command line naming G9, both pass.
+(role / "instructions.md").write_text(
+    "Do the work.\n\n`for p in gates/g*.py; do python3 $p.py --workspace .;"
+    " done  # mine: G9 G12`\n", encoding="utf-8")
+owners = assemble_prompt_owner_layers(role)
+if not g11._cited(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G11 did not count the seat's own command line as citing G9")
+if not g12._invoked(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G12 did not count the seat's own command line as invoking G9")
+if g12._invoked(owners, "G3", "gates.g03_metadata_writeback"):
+    bad.append("G12 counted a command naming G9 as invoking G3")
+
+# #203 / #48: one shape set. `G1` must not be cited by `G12`; a path mention
+# must count as a mention even with no command.
+if gate_mentioned("see G12 for details", "G1", "gates.g01_task_type"):
+    bad.append("G1 is cited by the text G12")
+if not gate_mentioned("gates/g09_plan_vs_diff without a command", "G9",
+                      "gates.g09_plan_vs_diff"):
+    bad.append("a path mention is not recognised as a mention")
+if g12._invoked("we push the diff in `code` and name G9", "G9",
+                "gates.g09_plan_vs_diff"):
+    bad.append("G12 counted prose with a stray backtick as a command")
+if g12._invoked("run python3 gates/g09_plan_vs_diff.py --workspace .", "G9",
+                "gates.g09_plan_vs_diff"):
+    pass
+else:
+    bad.append("G12 did not count a real command as an invocation")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+GA="$(python3 -I "$GA_PY")"
+rm -f "$GA_PY"
+if [ "$GA" = "ok" ]; then
+  ok "G11/G12 ignore the shared core list; owner layers are the corpus"
+else
+  bad "G11/G12 corpus (root A): $GA"
 fi
 
 # End to end: a close-out that claims no code delivery while a merge landed is

@@ -32,6 +32,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import re
 import pkgutil
 import sys
 from dataclasses import dataclass, field
@@ -423,31 +424,44 @@ def prompt_tiers(agent_dir: Path) -> list[str]:
     return [str(t) for t in tiers]
 
 
-def owner_gate_claim(agent_dir: Path) -> str:
-    """The seat's own `gates:` claim from agent.yaml, plus its brief.
+def gate_mentioned(text: str, gate_id: str, module: str) -> bool:
+    """Does the text name this gate at all? One shape set for both readers.
 
-    The shared prefix lists all 29 gates for everybody, so grading the
-    assembled prompt made every owner read as wired. This is the per-role
-    claim: a structured list in the role's own agent.yaml, and whatever the
-    brief says on top.
+    Three forms, and only three: the id as a whole token (`G9`, never `G1`
+    inside `G12`), the dotted module path, and the filesystem path form.
+    `G12._invoked` recognises exactly this set and additionally requires a
+    command shape -- the two predicates are cut from one definition on purpose,
+    because a "mentioned" set wider than the "invoked" set silently swallows
+    the prose-claims-it cases G12 exists to catch.
     """
-    parts: list[str] = []
-    y = agent_dir / "agent.yaml"
-    if y.is_file():
-        text = y.read_text(encoding="utf-8")
-        grab = False
-        for line in text.splitlines():
-            if line.startswith("gates:"):
-                parts.append(line)
-                grab = line.rstrip().endswith("[") or line.rstrip().endswith(":")
-                continue
-            if grab:
-                if line.startswith((" ", "\t", "-", "#")):
-                    parts.append(line)
-                    continue
-                grab = False
-    parts.append(owner_brief(agent_dir))
-    return "\n".join(parts)
+    if re.search(rf"(?<![A-Za-z0-9_]){re.escape(gate_id)}(?![A-Za-z0-9_])", text):
+        return True
+    dotted = module.replace(".", "/")
+    return dotted in text or f"{dotted}.py" in text
+
+
+def assemble_prompt_owner_layers(agent_dir: Path) -> str:
+    """The seat's own layers of the prompt: non-core prefixes + its brief.
+
+    `assemble_prompt` puts `_prefix.core.md` in front of every agent, and that
+    file's tail lists all 29 gates as copyable `python3 gates/gNN_*.py` lines.
+    Grading that assembled text asked "does this owner wire its gates?" against
+    a document that answers yes for everyone, for every gate -- so G11's
+    `_cited` and G12's `_invoked` returned true for all 29 and both gates were
+    permanently green while nobody wired anything.
+
+    The core layer is the runbook for running the whole set. It is not evidence
+    that a *seat* wired the gates it owns. What is evidence is the layers that
+    belong to that seat: the worker/dev tier prefixes and its own instructions.
+    """
+    mod = _sync_agents()
+    tiers = [t for t in prompt_tiers(agent_dir) if t != "core"]
+    return mod.assemble_prompt(agent_dir, tiers)
+
+
+def owner_gate_claim(agent_dir: Path) -> str:
+    """Alias kept for the callers; the judge object is the seat's own layers."""
+    return assemble_prompt_owner_layers(agent_dir)
 
 
 def owner_brief(agent_dir: Path) -> str:
