@@ -4188,6 +4188,189 @@ else
 fi
 rm -f "$LIVE_PY"
 
+# ── bypass semantics: one rule, three consumers ────────────────────────────
+# A human override is a second fact about what to DO, never a rewrite of what
+# the gate DECIDED. `passed` stays the gate's verdict; `effective` is the
+# runner's signal. Three places answered "did this gate pass?" and, with a
+# bypass in force, gave three answers: run_cli said effective=pass, finalize
+# let the close-out through, and G15/verdict still failed and vetoed.
+BYP_PY="/tmp/quant-bypass-semantics.$$.py"
+cat > "$BYP_PY" <<'PY'
+import datetime, importlib, sys
+sys.path.insert(0, ".")
+lib = importlib.import_module("gates._lib")
+g15 = importlib.import_module("gates.g15_finalize_hard")
+vd  = importlib.import_module("gates.verdict")
+fx  = importlib.import_module("gates.finalize")
+
+NOW = "2026-10-20T00:00:00Z"
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+def bypass(gate="H1", expires_at="2099-01-01"):
+    return ev("gate_bypass_set", "human", 1, gate=gate, expires_at=expires_at,
+              reason="human decided", evidence="signed off")
+
+# A development run with an unmerged PR: H1 fails, and the only thing that
+# keeps it open is a handoff.
+# H1 checks the URL against PR_URL_RE; a shapeless stub like https://x/pr/1
+# fails on the URL and never reaches the rule under test. Every other hard
+# check is satisfied so H1 is the ONLY failure -- otherwise the fixture goes
+# red on H2 and the bypass rule under test is never what decided it.
+import json as _json
+prs = [ev("pr_created", "dev", 1, url="https://github.com/o/r/pull/1",
+          target_branch="develop", source_branch="agent/x", sha="abc")]
+wb  = [ev("writeback", "dev", 2, field="pr_url",
+          value="https://github.com/o/r/pull/1",
+          target="multica", issue_id="QUANT-1")]
+code = [ev("code_changed", "dev", 3, files=["a.py"], diff_stat={"additions": 1, "deletions": 0})]
+failing = code + prs + wb + [
+    ev("review_verdict", "ocr", 4, verdict="approved", reviewer="ocr",
+       findings_count=0, must_fix_count=0, severity_counts={}, category_counts={}),
+    ev("review_verdict", "review", 5, verdict="approved", reviewer="review",
+       findings_count=0, must_fix_count=0),
+    ev("writeback", "test", 6, field="ac_judgements",
+       value=_json.dumps([{"ac_id": "A1", "verdict": "pass", "reason": "ok",
+                           "evidence_ref": "task/proof.txt"}]),
+       target="multica", issue_id="QUANT-1"),
+]
+
+# ── #133: G15 must not fail a check a human overrode ──────────────────────
+res15 = g15.check(failing + [bypass("H1")])
+assert res15.passed, f"G15 still failed a bypassed H1: {res15.evidence}"
+detail = res15.detail or {}
+h1 = next((r for r in detail.get("checks", []) if r.get("name") == "H1"), None)
+assert h1 and h1.get("bypassed"), "G15 swallowed the override -- it must be visible"
+# The check's own verdict is not rewritten. `passed` is what H1 decided;
+# `effective` is what a runner acts on. Collapsing the two is how an audit
+# trail stops showing what the gate actually found.
+assert h1.get("passed") is False, "H1's own verdict was rewritten by the override"
+assert h1.get("effective") == "pass", f"H1 bypassed but effective={h1.get('effective')!r}"
+
+# ── #148: verdict must act on `effective`, not raw `passed` ───────────────
+payloads = vd.run_gates(failing + [bypass("H1")], ".")
+by_id = {g["gate"]: g for g in payloads}
+h15 = by_id.get("G15") or {}
+assert h15.get("effective") == "pass", \
+    f"verdict did not compute effective for a bypassed gate: {h15}"
+comp = vd.compute(failing + [bypass("H1")], ".")
+# Derived from the events, not from gate payloads: the override is on H1,
+# *inside* G15, and never sets `bypassed` on the gate itself.
+assert comp.get("live_bypasses"), \
+    f"verdict hid the override from its report: {sorted(comp)}"
+assert any(str(b.get("gate")) == "H1" for b in comp["live_bypasses"]), \
+    f"the H1 override is missing from the list: {comp['live_bypasses']}"
+# ...and without the override the same run must fail. A bypass that turns
+# every gate green is not an escape hatch, it is a delete key.
+res_no = g15.check(failing)
+assert not res_no.passed, f"G15 passed with no bypass on a failing run: {res_no.evidence}"
+
+print("bypass-ok")
+PY
+if BYP_OUT="$(python3 -I "$BYP_PY" 2>&1)" && printf '%s' "$BYP_OUT" | grep -q 'bypass-ok'; then
+  ok "a bypass is one rule: gate keeps its verdict, runners act on effective"
+else
+  bad "bypass semantics disagreed across consumers: $BYP_OUT"
+fi
+rm -f "$BYP_PY"
+
+# #40 — Layer 2 must not be skipped in silence. `ac = ... if ac_items else None`
+# meant a development close-out with no ac_judgements at all got `ac_failed =
+# False`: the AC layer was never asked and looked like it passed.
+AC_PY="/tmp/quant-ac-layer2.$$.py"
+cat > "$AC_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+fx = importlib.import_module("gates.finalize")
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+# A development run that wrote its metadata back and never judged an AC.
+dev = [
+    ev("code_changed", "dev", 1, files=["a.py"], diff_stat={"additions": 1, "deletions": 0}),
+    ev("pr_created", "dev", 2, url="https://github.com/o/r/pull/1",
+       target_branch="develop", source_branch="agent/x", sha="abc"),
+    ev("pr_merged", "finalize", 3, url="https://github.com/o/r/pull/1",
+       merge_commit_sha="deadbeef"),
+    ev("branch_deleted", "finalize", 4, branch="agent/x",
+       url="https://github.com/o/r/pull/1"),
+    ev("writeback", "dev", 5, field="pr_url", value="https://github.com/o/r/pull/1",
+       target="multica", issue_id="QUANT-1"),
+    ev("writeback", "finalize", 6, field="status_done", value="done",
+       target="multica", issue_id="QUANT-1"),
+]
+ac = fx.layer2_verdict(dev)
+assert ac is not None, "no ac_judgements read as 'nothing to grade' -- Layer 2 vanished"
+assert not ac["passed"], f"a close-out that never judged its ACs passed Layer 2: {ac}"
+print("ac-ok")
+PY
+if AC_OUT="$(python3 -I "$AC_PY" 2>&1)" && printf '%s' "$AC_OUT" | grep -q 'ac-ok'; then
+  ok "Layer 2 is not skipped in silence: no AC judgements is a finding"
+else
+  bad "Layer 2 vanished without ac_judgements: $AC_OUT"
+fi
+rm -f "$AC_PY"
+
+# #38 — `handed = has(events, "handoff_enqueued")` is a global boolean: one
+# handoff anywhere vouched for every unmerged PR. Without a correlation field
+# on the event (it carries only next_agent/reason) the honest rule is a count:
+# a handoff covers exactly one unmerged PR. Sixteen open PRs and one handoff
+# is not "everything was handed off".
+HND_PY="/tmp/quant-h1-handed.$$.py"
+cat > "$HND_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+fx = importlib.import_module("gates.finalize")
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+def pr(n):
+    return ev("pr_created", "dev", n, url=f"https://github.com/o/r/pull/{n}",
+              target_branch="develop", source_branch=f"agent/{n}", sha="a")
+
+def ho(n, who, pr_url=None, branch=None):
+    d = {"next_agent": who, "reason": "over"}
+    if pr_url:
+        d["pr_url"] = pr_url
+    if branch:
+        d["source_branch"] = branch
+    return ev("handoff_enqueued", "dev", n, **d)
+
+U1 = "https://github.com/o/r/pull/1"
+U2 = "https://github.com/o/r/pull/2"
+
+cases = [
+    # A handoff that NAMES the PR covers it.
+    ("named-by-url",   [pr(1), ho(2, "review", pr_url=U1)], True),
+    ("named-by-branch", [pr(1), ho(2, "review", branch="agent/1")], True),
+    # A routing handoff names nobody. It is not a statement about a PR, and
+    # treating it as one is what quietly closed H1: a dispatch fires on every
+    # hand-off, so almost any real trace exempted every unmerged PR.
+    ("unrelated-dispatch-does-not-exempt",
+     [pr(1), ho(2, "dev", pr_url="https://github.com/o/r/pull/99")], False),
+    ("bare-dispatch-does-not-exempt",
+     [pr(1), ho(2, "dev")], False),
+    ("one-handoff-does-not-exempt-two-prs",
+     [pr(1), pr(2), ho(3, "review", pr_url=U1)], False),
+    ("two-named-handoffs-cover-two-prs",
+     [pr(1), pr(2), ho(3, "review", pr_url=U1), ho(4, "review", pr_url=U2)], True),
+    ("no-handoff-no-merge", [pr(1)], False),
+]
+for label, events, want in cases:
+    got = fx.check_pr_status(events, use_gh=False)["passed"]
+    assert got is want, f"{label}: passed={got}, expected {want}"
+print("handed-ok")
+PY
+if HND_OUT="$(python3 -I "$HND_PY" 2>&1)" && printf '%s' "$HND_OUT" | grep -q 'handed-ok'; then
+  ok "H1: a handoff covers one unmerged PR, not every PR in the run"
+else
+  bad "H1 handed scoping wrong: $HND_OUT"
+fi
+rm -f "$HND_PY"
+
 # ── plan intake ──────────────────────────────────────────────────────────────
 # Reads a description against the section-name contract and reports gaps. Two
 # properties are load-bearing:

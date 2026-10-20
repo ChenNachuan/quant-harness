@@ -188,6 +188,80 @@ def live_allowance(entries: list[dict], today) -> tuple[list[dict], list[str]]:
     return live, problems
 
 
+def handoff_covers_pr(handoff: dict, pr: dict) -> bool:
+    """Does this handoff say *that* PR went somewhere?
+
+    A `handoff_enqueued` is a routing event: orchestrator dispatches, dev
+    hands to review, review hands to finalize. Only some of those are
+    statements about a PR, and the ones that are say which one. Matching on
+    that is exact (`pr_url`, or `source_branch`) — never "some handoff
+    happened somewhere in this run".
+
+    A handoff that names no PR covers no PR. That is not harshness: a routing
+    event was never a delivery statement, and treating it as one made every
+    unmerged PR in a run look handed-off the moment anyone dispatched
+    anything.
+    """
+    hd = handoff.get("data") or {}
+    pd = pr.get("data") or {}
+    url = str(hd.get("pr_url") or "").strip()
+    if url and url == str(pd.get("url") or "").strip():
+        return True
+    branch = str(hd.get("source_branch") or "").strip()
+    return bool(branch and branch == str(pd.get("source_branch") or "").strip())
+
+
+def live_bypasses_for(ids, events: list[dict]) -> list[dict]:
+    """Every override in force for any of `ids`, deduped.
+
+    Derived from the events, not from gate payloads. An override on a check
+    *inside* a gate (H1 under G15) never sets `bypassed` on the gate itself,
+    so collecting from payloads silently dropped exactly the ones a reader
+    most needs to see. "What has a person overruled" is a fact about the
+    trace; ask the trace.
+
+    One list, surfaced by finalize's close-out and by `gates/verdict` alike.
+    An override nobody sees is a hole.
+    """
+    found: dict[str, dict] = {}
+    for n in ids:
+        b = live_bypass(events, str(n))
+        if b:
+            found[str(n)] = b
+    return list(found.values())
+
+
+def apply_bypass(payload: dict, events: list[dict], gate_id: str,
+                 aliases: tuple = ()) -> dict:
+    """Fill `bypassed`/`effective` on a gate payload. One rule, every runner.
+
+    The human escape hatch is a second, separate fact about what to DO with a
+    failure — it never rewrites what the gate DECIDED. `passed` stays the
+    gate's verdict; `effective` is what a runner acts on.
+
+    This used to be computed in `run_cli` alone, while G15 graded on raw
+    `passed` and `verdict.compute` vetoed on raw `passed`. One human override
+    therefore produced three answers to "did this gate pass?" depending on
+    which tool asked. Every consumer calls this.
+    """
+    gid = payload.get("gate") or gate_id
+    if payload.get("passed"):
+        payload.setdefault("effective", "pass")
+        return payload
+    by = live_bypass(events, gid)
+    if by is None:
+        for alt in aliases:
+            by = live_bypass(events, alt)
+            if by is not None:
+                break
+    if by:
+        payload["bypassed"] = by
+        payload["effective"] = "pass"
+    else:
+        payload["effective"] = "fail"
+    return payload
+
+
 def live_bypass(events: list[dict], gate_id: str, now=None):
     """The bypass in force for `gate_id`, or None.
 
@@ -375,16 +449,10 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     # rather than setdefault: an off-enum override must not leak through.
     result.detail["bounce_to"] = resolve_bounce(module, result)
 
-    # The human escape hatch. The gate's own verdict is never rewritten — a
-    # bypass is a second, separate fact about what to do with it. `passed`
-    # stays what the gate decided; `effective` is what a runner should act on.
-    bypass = live_bypass(events, gid) if not result.passed else None
-    payload = result.to_json()
-    if bypass:
-        payload["bypassed"] = bypass
-        payload["effective"] = "pass"
-    else:
-        payload["effective"] = "pass" if result.passed else "fail"
+    # The human escape hatch, in `_lib.apply_bypass` where G15 and verdict
+    # see the same rule. `passed` stays what the gate decided.
+    payload = apply_bypass(result.to_json(), events, gid)
+    bypass = payload.get("bypassed")
 
     if a.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

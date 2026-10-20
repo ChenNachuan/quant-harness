@@ -191,7 +191,12 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
         return {"name": "H1", "passed": True,
                 "evidence": "no PR opened in this run"}
     merged = {str((e.get("data") or {}).get("url", "")) for e in _lib.events_with(events, "pr_merged")}
-    handed = _lib.has(events, "handoff_enqueued")
+    # A handoff covers a PR iff it *names* that PR. It used to be a global
+    # `has(events, "handoff_enqueued")` boolean, and since a routing event
+    # fires on every dispatch, almost any real trace made it True -- which
+    # exempted every unmerged PR in the run and quietly closed H1. See
+    # `_lib.handoff_covers_pr` for the matching rule.
+    handoffs = _lib.events_with(events, "handoff_enqueued")
     cleaned = {str((e.get("data") or {}).get("branch", "")).strip()
                for e in _lib.events_with(events, "branch_deleted")}
     cleaned.discard("")
@@ -209,6 +214,11 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
         if not _lib.base_is_deliverable(target):
             problems.append(f"PR {url} targets {target!r}")
 
+        # One decision per PR: merged, or handed off *by name*. Both the live
+        # cross-check and the trace check then read the same answer.
+        covered = url in merged or any(
+            _lib.handoff_covers_pr(h, e) for h in handoffs)
+
         live = _gh_pr(url) if use_gh else None
         if live is None:
             notes.append(f"{url}: UNVERIFIED (gh unavailable or unreachable)")
@@ -223,8 +233,9 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
                 problems.append(
                     f"PR {url} really targets {live.get('baseRefName')!r}, "
                     f"not {_lib.INTEGRATION_BRANCH} or a release/* branch")
-            if str(live.get("state", "")).lower() != "merged" and not handed:
-                problems.append(f"PR {url} is not merged and nothing was handed off")
+            if str(live.get("state", "")).lower() != "merged" and not covered:
+                problems.append(
+                    f"PR {url} is not merged and no handoff names it")
 
             # A merged PR's source branch should be gone. G27 checks the trace;
             # this is the live cross-check that the ref really disappeared.
@@ -241,8 +252,9 @@ def check_pr_status(events: list[dict], use_gh: bool = True) -> dict:
                                 f"PR {url} is merged but branch {ref!r} still "
                                 f"exists and no branch_deleted is on record")
 
-        if url not in merged and not handed:
-            problems.append(f"PR {url} has no pr_merged event and no handoff")
+        if url not in merged and not covered:
+            problems.append(
+                f"PR {url} has no pr_merged event and no handoff names it")
 
     return {"name": "H1", "passed": not problems,
             "evidence": "; ".join(problems) if problems else "; ".join(notes),
@@ -549,6 +561,37 @@ def verification_level(events: list[dict]) -> tuple[str, str]:
     return "description_only", "neither an approved review nor a passing test run"
 
 
+def layer2_needed(events: list[dict]) -> bool:
+    """Does this run have an AC layer to judge? Delivery work does."""
+    return bool(_lib.has(events, "code_changed") or _lib.has(events, "pr_created"))
+
+
+def layer2_verdict(events: list[dict]) -> dict | None:
+    """Layer 2's verdict, or None when this run has no AC layer to judge.
+
+    A development close-out is graded against its acceptance criteria. The
+    old shape was `ac = ac_rollup(ac_items) if ac_items else None`, so a run
+    that never judged a single AC got `ac_failed = False` and Layer 2 looked
+    like it had passed: the layer was never asked. Silence is not a pass.
+    `ac_rollup([])` already refuses ("no AC judgement on record"); the empty
+    case just never reached it.
+
+    Not development work — an operation, a pure doc change — has no AC layer
+    and is not held to one.
+    """
+    if not layer2_needed(events):
+        return None
+    items: list[dict] = []
+    for v in _writebacks(events, "ac_judgements"):
+        try:
+            parsed = json.loads(v) if isinstance(v, str) else v
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, list):
+            items.extend(i for i in parsed if isinstance(i, dict))
+    return ac_rollup(items)
+
+
 def ac_rollup(items: list[dict]) -> dict:
     """Roll a set of per-AC judgements into one verdict.
 
@@ -664,20 +707,14 @@ def live_bypasses(events: list[dict]) -> list[dict]:
     """Every override currently in force, however it was addressed.
 
     Bypasses may name a hard check (`H3`) or its route name
-    (`metadata_complete`); both are accepted, so both are searched. This is
-    the list a close-out has to surface — an override nobody sees is a hole.
+    (`metadata_complete`); both are accepted, so both are searched. The id
+    list is derived from `HARD_GATE_TO_BOUNCE` — hardcoding H1..H5 meant a
+    waiver set under `--gate H6` or `--gate H7` was honoured by run_all and
+    never surfaced here. `_lib.live_bypasses_for` owns the date/actor half.
     """
-    # Derive the ids from the table. Hardcoding H1..H5 meant a waiver set
-    # under `--gate H6` or `--gate H7` was honoured by run_all and never
-    # surfaced here -- an override nobody sees is a hole.
     names = list(HARD_GATE_TO_BOUNCE)
     names += [r["name"] for r in HARD_GATE_TO_BOUNCE.values()]
-    found: dict[str, dict] = {}
-    for n in names:
-        b = _lib.live_bypass(events, n)
-        if b:
-            found[n] = b
-    return list(found.values())
+    return _lib.live_bypasses_for(names, events)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -710,15 +747,9 @@ def main(argv: list[str] | None = None) -> int:
     mode = mode_of(events)
     level, level_note = verification_level(events)
 
-    ac_items = []
-    for v in _writebacks(events, "ac_judgements"):
-        try:
-            parsed = json.loads(v) if isinstance(v, str) else v
-        except (TypeError, json.JSONDecodeError):
-            continue
-        if isinstance(parsed, list):
-            ac_items.extend(i for i in parsed if isinstance(i, dict))
-    ac = ac_rollup(ac_items) if ac_items else None
+    # Layer 2 is asked every time it applies. It used to be skipped in
+    # silence when no ac_judgements were on record -- see layer2_verdict.
+    ac = layer2_verdict(events)
 
     # Layer 2 only counts once Layer 1 is clean. An AC pass cannot rescue a
     # hard-gate failure, and a clean hard-gate run does not excuse missing ACs.
@@ -734,6 +765,11 @@ def main(argv: list[str] | None = None) -> int:
             "verification_level": level,
             "verification_note": level_note,
             "ac": ac,
+            # A null `ac` means "this run has no AC layer"; a marker means
+            # "this run needed one and never ran it". Collapsing the two is
+            # how a close-out that never judged an AC looked like one that
+            # needed no AC.
+            "ac_missing": ac is None and layer2_needed(events),
             "first_fail": first.get("name") if first else None,
             "reject_reason": first.get("reject_reason") if first else None,
             "bounce_to": first.get("bounce_to") if first else None,

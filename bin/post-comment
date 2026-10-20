@@ -500,10 +500,22 @@ if [ -n "$DELEGATE" ] && [ -n "$ISSUE_KEY" ]; then
       orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
       *) H_ACTOR="human" ;;
     esac
+    # Name the PR this handoff covers, so H1 can tell "this PR went
+    # somewhere" from "someone dispatched something". A handoff that names
+    # no PR is a routing event and exempts nothing.
+    H_PR="${PR_URL:-}"
+    if [ -z "$H_PR" ]; then
+      H_PR="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+    fi
+    if [ -n "$H_PR" ]; then
+      H_DATA="{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\", \"pr_url\": \"$H_PR\"}"
+    else
+      H_DATA="{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\"}"
+    fi
     python3 -I "$TW" emit \
       --workspace "$WORKSPACE" --phase P6 --actor "$H_ACTOR" \
       --action handoff_enqueued \
-      --data "{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\"}" \
+      --data "$H_DATA" \
       >/dev/null 2>&1 || true
   fi
 fi
