@@ -1674,6 +1674,70 @@ else
   ok "post-comment refuses a delegation to an unresolvable name"
 fi
 
+# --- find_entry: a duplicated live name is ambiguous, not "whichever sorts first"
+FE_PY="$(mktemp)"
+cat > "$FE_PY" <<'FEPY'
+import sys
+sys.path.insert(0, ".")
+from bin import mention as M
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+dup = {"agents": [
+    {"name": "Dev", "id": "11111111-1111-4111-8111-111111111111", "archived": False},
+    {"name": "Dev", "id": "22222222-2222-4222-8222-222222222222", "archived": False},
+], "squads": []}
+
+# Two live records with one name is not a resolvable name. Taking the first
+# means `mention agent Dev` can hand out either UUID depending on list order,
+# and `post-comment --delegate Dev` then accepts a body naming the other one.
+try:
+    kind, entry = M.find_entry(dup, "agent", "Dev")
+    want("a duplicated live name is ambiguous", None, "raised")
+except M.MentionError as exc:
+    want("a duplicated live name is ambiguous",
+         "ambiguous" in str(exc), True)
+except Exception as exc:
+    want("a duplicated live name is ambiguous", None, f"MentionError, got {exc!r}")
+
+# A unique name still resolves, exactly and case-insensitively.
+one = {"agents": [
+    {"name": "Dev", "id": "11111111-1111-4111-8111-111111111111", "archived": False},
+], "squads": []}
+kind, entry = M.find_entry(one, "agent", "Dev")
+want("a unique name resolves", (kind, entry["id"]),
+     ("agent", "11111111-1111-4111-8111-111111111111"))
+kind, entry = M.find_entry(one, "agent", "dev")
+want("a unique name resolves case-insensitively", entry["id"],
+     "11111111-1111-4111-8111-111111111111")
+
+# Archived records are already excluded; one archived and one live is not a
+# duplicate, it is one live name.
+mixed = {"agents": [
+    {"name": "Dev", "id": "11111111-1111-4111-8111-111111111111", "archived": False},
+    {"name": "Dev", "id": "22222222-2222-4222-8222-222222222222", "archived": True},
+], "squads": []}
+kind, entry = M.find_entry(mixed, "agent", "Dev")
+want("archived plus live is one live name", entry["id"],
+     "11111111-1111-4111-8111-111111111111")
+
+print("find_entry problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+FEPY
+if FEOUT="$(python3 -I "$FE_PY" 2>&1)"; then
+  ok "a duplicated live roster name is ambiguous, not first-match"
+else
+  bad "mention find_entry: $FEOUT"
+fi
+rm -f "$FE_PY"
+
 # --- K: the mention regexes ---------------------------------------------
 # Two regexes, two notions of "this mention is real". `targets` hands the id
 # straight to Multica; `check` decides what to strip before bare-@ detection.

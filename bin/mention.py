@@ -262,21 +262,26 @@ def find_entry(roster: dict, kind: str | None, name: str) -> tuple[str, dict]:
     if kind in (None, "squad"):
         pools.append(("squad", list(roster.get("squads", []))))
 
+    # Collect every candidate before deciding, exact or not. Returning the
+    # first exact match meant two live records sharing a name resolved to
+    # whichever the server listed first: `mention agent Dev` handed out one
+    # UUID, `post-comment --delegate Dev` accepted a body naming the other,
+    # and nothing said the name was not unique. `scripts/sync-agents.py`
+    # refuses a duplicated live name for the same reason.
+    exact: list[tuple[str, dict]] = []
+    loose: list[tuple[str, dict]] = []
     for k, pool in pools:
         for e in pool:
             if e["name"] == want:
-                return k, e
+                exact.append((k, e))
+            elif e["name"].lower() == want.lower():
+                loose.append((k, e))
 
-    matches: list[tuple[str, dict]] = []
-    for k, pool in pools:
-        for e in pool:
-            if e["name"].lower() == want.lower():
-                matches.append((k, e))
-
+    matches = exact or loose
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        listing = ", ".join(f"{k}:{e['name']}" for k, e in matches)
+        listing = ", ".join(f"{k}:{e['name']}={e.get('id', '?')}" for k, e in matches)
         raise MentionError(f"name {want!r} is ambiguous ({listing})")
 
     known = ", ".join(all_names(roster)) or "(none)"
