@@ -744,6 +744,45 @@ else
   ok "assembled gates leave no __pycache__ behind"
 fi
 
+# agent.yaml and instructions.md are runtime state, not sync-agents-only
+# templates. `iter_agent_dirs()` requires `agent.yaml`, and without both files
+# the four prompt/contract gates see zero roles and report success while
+# measuring nothing: G21 "0B of prompt", G22 "0 role(s)", G11 "0 prompt(s)".
+# That shipped once. The gates must be run from the assembled root and made to
+# say a non-zero number -- a green run that measured the wrong tree is exactly
+# the failure this check exists to refuse.
+for f in "$WS/agents/dev/agent.yaml" "$WS/agents/dev/instructions.md"; do
+  [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
+done
+
+# Each gate reports its own count. Read that number rather than "any digit in
+# the output": G21's evidence also carries the budget ceiling (10240), and the
+# gate id itself is digits (`G21`), so both a bare digit test and a sloppy
+# "number before the label" pass through this file called a 0-role measurement
+# a pass. Match the phrase each gate actually prints.
+for pair in \
+  "g21_prompt_budget:largest assembled [0-9]+" \
+  "g22_contract_wired:[0-9]+ role" \
+  "g11_no_orphan_gates:[0-9]+ prompt" \
+  "g12_gates_wired:[0-9]+ owner/gate pair"; do
+  g="${pair%%:*}"; pat="${pair#*:}"
+  # `|| GRC=$?` -- a plain `GOUT="$(...)"` followed by `GRC=$?` aborts the
+  # whole run under `set -e` the moment the gate exits non-zero, which is
+  # exactly when this check has something to say.
+  GRC=0
+  GOUT="$(cd "$WS" && python3 -I -B "gates/$g.py" --workspace . 2>&1)" || GRC=$?
+  # `|| true` on both greps. Under `set -euo pipefail` a pattern that matches
+  # nothing exits 1 and takes the whole verify run with it -- the check that
+  # exists to report a vacuous green was aborting the suite instead.
+  N="$( { printf '%s\n' "$GOUT" | grep -oE "$pat" || true; } \
+        | { grep -oE '[0-9]+' || true; } | tail -1)"
+  if [ "$GRC" -eq 0 ] && [ -n "$N" ] && [ "$N" -gt 0 ] 2>/dev/null; then
+    ok "$g sees real roles in the assembled root (count=$N)"
+  else
+    bad "$g in the assembled root is a vacuous green: rc=$GRC count='$N' -- $(printf '%s' "$GOUT" | tail -1 | head -c 130)"
+  fi
+done
+
 # The smoke above ran `--help` and `--self-test`, neither of which touches a
 # real judgement — which is how the assembled root stayed green while being
 # unusable. These run the checks an agent actually runs, per
