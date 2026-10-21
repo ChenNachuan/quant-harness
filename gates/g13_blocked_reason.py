@@ -60,6 +60,11 @@ MOODS = ("环境不齐", "跑不动", "有问题", "不太行", "不清楚", "�
 def check(events: list[dict], workspace=None) -> GateResult:
     problems: list[str] = []
     seen = 0
+    # Whose claim failed. A single module-level BOUNCE_TARGET sends every
+    # seat's unsubstantiated block to `dev` -- a test engineer's claim lands on
+    # the implementer, who did not write it and cannot answer for it. G17
+    # already solves this with detail["bounce_to"]; this is the same fact.
+    bounce_to: str | None = None
 
     for e in events_with(events, "blocked_set") + events_with(events, "escalate_request"):
         seen += 1
@@ -70,24 +75,29 @@ def check(events: list[dict], workspace=None) -> GateResult:
 
         if reason not in BLOCKED_REASONS:
             problems.append(f"{where}: reason_code {reason!r} is not on the whitelist")
+            bounce_to = bounce_to or str(e.get("actor") or "") or None
             continue
         if len(evidence.strip()) < MIN_EVIDENCE:
             problems.append(
                 f"{where}: evidence is {len(evidence.strip())} chars "
                 f"(needs >= {MIN_EVIDENCE})"
             )
+            bounce_to = bounce_to or str(e.get("actor") or "") or None
             continue
         if evidence.strip().lower() in {m.lower() for m in MOODS}:
             problems.append(f"{where}: evidence {evidence!r} is a mood, not a failure")
+            bounce_to = bounce_to or str(e.get("actor") or "") or None
             continue
         if any(m in evidence for m in MOODS) and len(evidence.strip()) < 40:
             problems.append(f"{where}: evidence {evidence!r} is a mood, not a failure")
+            bounce_to = bounce_to or str(e.get("actor") or "") or None
             continue
         if reason in INFRA_REASONS and not any(a in evidence for a in ANCHORS):
             problems.append(
                 f"{where}: {reason} needs an anchor in its evidence "
                 f"({'/'.join(ANCHORS)}), got {evidence[:60]!r}"
             )
+            bounce_to = bounce_to or str(e.get("actor") or "") or None
 
     if problems:
         return GateResult(
@@ -95,7 +105,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
             evidence="; ".join(problems),
             hint="paste the failure you actually hit: the traceback, the exit "
                  "status, the permission error. A wall leaves a mark.",
-            detail={"problems": problems, "claims": seen},
+            detail={"problems": problems, "claims": seen,
+                    "bounce_to": bounce_to} if bounce_to
+                      else {"problems": problems, "claims": seen},
         )
     return GateResult(gate=GATE_ID, passed=True,
                       evidence=f"{seen} blocked/escalate claim(s) substantiated")

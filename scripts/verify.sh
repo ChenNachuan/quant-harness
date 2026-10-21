@@ -177,6 +177,59 @@ else
 fi
 rm -f "$SHORT_TMP"
 
+G13_PY="$(mktemp)"
+cat > "$G13_PY" <<'G13PY'
+import sys
+sys.path.insert(0, ".")
+from gates import _lib, g13_blocked_reason as g13
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+def claim(actor, reason, seq=1, with_evidence=None):
+    return {"action": "blocked_set", "actor": actor, "phase": "M-1", "seq": seq,
+            "data": {"reason_code": reason,
+                     "evidence": with_evidence if with_evidence is not None else "x" * 30}}
+
+# A rejected claim goes back to the seat that made it. A single module-level
+# BOUNCE_TARGET sends every seat's work to `dev` -- a test engineer's
+# unsubstantiated block lands on the implementer, who did not write it and
+# cannot answer for it. G17 already solves this with detail["bounce_to"].
+for seat in ("dev-debug", "test", "review", "plan", "orchestrator"):
+    r = g13.check([claim(seat, "not_a_real_reason")])
+    want("bounce goes back to %s" % seat,
+         _lib.resolve_bounce(g13, r), seat)
+
+# And a substantiated claim is not a bounce at all. `infra_unavailable` also
+# needs an anchor in its evidence -- this is the "a wall leaves a mark" rule.
+r = g13.check([claim("dev-debug", "infra_unavailable",
+                     with_evidence="uv sync failed with Connection refused "
+                                   "to pypi.org after 3 retries; exit status 1")])
+want("a substantiated claim passes", r.passed, True)
+
+# The override must still be honoured when the check knows better, and an
+# off-enum override must fall back rather than invent a role.
+r = g13.check([claim("dev", "bad")])
+r.detail["bounce_to"] = "nonexistent"
+want("an off-enum override falls back to the module default",
+     _lib.resolve_bounce(g13, r), "dev")
+
+print("G13 problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+G13PY
+if G13OUT="$(python3 -I "$G13_PY" 2>&1)"; then
+  ok "a rejected claim goes back to the seat that made it"
+else
+  bad "g13 bounce: $G13OUT"
+fi
+rm -f "$G13_PY"
+
 # --- #25: a dropped mention is not a delivery --------------------------------
 # post-comment already reads `trigger_outcomes` -- it prints each target's
 # reason_code -- and then ignores that fact when deciding whether to write the
