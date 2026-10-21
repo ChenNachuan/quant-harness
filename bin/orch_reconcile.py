@@ -765,10 +765,19 @@ def _resolve_agent_uuid(name: str) -> str | None:
         return None
     if rc != 0 or not isinstance(data, list):
         return None
-    for a in data:
-        if str(a.get("name") or "").lower() == name.lower():
-            return a.get("id")
-    return None
+    # Collect before deciding. Returning the first case-insensitive match woke
+    # whichever record happened to be listed first when a workspace held two
+    # agents under one name, and an archived record -- one no agent runs -- was
+    # a valid target. `bin/mention.find_entry` and `scripts/sync-agents.py`'s
+    # `_index` refuse the same two shapes for the same reason: a name that is
+    # not a name must not resolve.
+    hits = [
+        a for a in data
+        if str(a.get("name") or "").lower() == name.lower() and not a.get("archived_at")
+    ]
+    if len(hits) != 1:
+        return None
+    return hits[0].get("id")
 
 
 def action_stuck_scan(dry: bool, now: float | None = None) -> dict:

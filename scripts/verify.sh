@@ -1674,6 +1674,74 @@ else
   ok "post-comment refuses a delegation to an unresolvable name"
 fi
 
+# --- _resolve_agent_uuid: a duplicated or archived name is not a target ----
+RA_PY="$(mktemp)"
+cat > "$RA_PY" <<'RAPY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("or_", "bin/orch_reconcile.py")
+OR = importlib.util.module_from_spec(spec); spec.loader.exec_module(OR)
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+# Stub the roster so no CLI is needed.
+def with_roster(rows, fn, name):
+    old = (OR.find_multica, OR.run_json)
+    OR.find_multica = lambda: "multica"
+    OR.run_json = lambda args: (0, rows)
+    try:
+        return fn(name)
+    finally:
+        (OR.find_multica, OR.run_json) = old
+
+# Two live records with one name: picking the first wakes the wrong agent.
+dup = [
+    {"name": "Finalize", "id": "11111111-1111-4111-8111-111111111111"},
+    {"name": "Finalize", "id": "22222222-2222-4222-8222-222222222222"},
+]
+want("a duplicated live name resolves to nothing",
+     with_roster(dup, OR._resolve_agent_uuid, "Finalize"), None)
+
+# An archived record is a record no agent runs. Waking it is a no-op that
+# reads like a dispatch.
+arch = [
+    {"name": "Finalize", "id": "11111111-1111-4111-8111-111111111111",
+     "archived_at": "2026-01-01T00:00:00Z"},
+]
+want("an archived record resolves to nothing",
+     with_roster(arch, OR._resolve_agent_uuid, "Finalize"), None)
+
+# One live plus one archived is one live target, and it is the live one.
+mixed = [
+    {"name": "Finalize", "id": "11111111-1111-4111-8111-111111111111"},
+    {"name": "Finalize", "id": "22222222-2222-4222-8222-222222222222",
+     "archived_at": "2026-01-01T00:00:00Z"},
+]
+want("a unique live name resolves",
+     with_roster(mixed, OR._resolve_agent_uuid, "Finalize"),
+     "11111111-1111-4111-8111-111111111111")
+
+# An unknown name is still nothing.
+want("an unknown name resolves to nothing",
+     with_roster([{"name": "Dev", "id": "x"}], OR._resolve_agent_uuid, "Finalize"),
+     None)
+
+print("resolve_agent_uuid problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+RAPY
+if RAOUT="$(python3 -I "$RA_PY" 2>&1)"; then
+  ok "a duplicated or archived roster name resolves to no target"
+else
+  bad "orch-reconcile name resolution: $RAOUT"
+fi
+rm -f "$RA_PY"
+
 # --- find_entry: a duplicated live name is ambiguous, not "whichever sorts first"
 FE_PY="$(mktemp)"
 cat > "$FE_PY" <<'FEPY'
