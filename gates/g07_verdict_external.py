@@ -7,8 +7,19 @@ pass mean something: a real test run that exited 0, and an independent review
 that approved. An agent writing `verdict: pass` into its own trace carries no
 weight.
 
-Refuses: a pass verdict with no passing test_run · a pass verdict with no
-approved review_verdict · hard_gates_run(all_passed) with nothing run.
+The backing has to be *current*. A test that passed before the code changed is
+evidence about the old code; counting it for a claim made afterwards is how a
+stale green vouches for work nobody has run. Each claim is therefore judged
+against evidence in the window `(last code_changed before it, the claim]` --
+after the code it grades, and not from the future.
+
+`plan_reviewed` is not a work-pass claim. It is a review of a plan, at P2,
+before any code exists; folding it in here demanded a passing test and an
+approving review of work that has not been written yet.
+
+Refuses: a pass verdict with no passing test_run since the last code change ·
+a pass verdict with no approved review_verdict in that same window ·
+hard_gates_run(all_passed) with nothing run.
 """
 
 from __future__ import annotations
@@ -34,52 +45,74 @@ def _is_pass(value) -> bool:
     return str(value or "").strip().lower() in PASS_WORDS
 
 
-def _passing_tests(events: list[dict]) -> list[dict]:
-    out = []
-    for e in events_with(events, "test_run"):
-        d = e.get("data") or {}
-        try:
-            if int(d.get("exit_code", 1)) == 0 and int(d.get("failed_count", 1)) == 0:
-                out.append(e)
-        except (TypeError, ValueError):
-            continue
-    return out
+def _seq_of(e: dict):
+    s = e.get("seq")
+    return s if isinstance(s, int) and not isinstance(s, bool) else None
+
+
+def _is_passing_test(e: dict) -> bool:
+    d = e.get("data") or {}
+    try:
+        return int(d.get("exit_code", 1)) == 0 and int(d.get("failed_count", 1)) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _last_change_before(events: list[dict], claim_seq) -> int:
+    """The seq of the most recent code_changed at or before `claim_seq`.
+
+    Everything from there up to the claim is the window this claim is about:
+    evidence older than it grades code that no longer exists.
+    """
+    floor = 0
+    for e in events_with(events, "code_changed"):
+        s = _seq_of(e)
+        if s is not None and claim_seq is not None and s <= claim_seq and s > floor:
+            floor = s
+    return floor
+
+
+def _window(events: list[dict], claim_seq) -> list[dict]:
+    # No ordering, no window. A trace that carries no seq is a legacy shape and
+    # is judged the way it always was; one that does carry seq is cut strictly.
+    if claim_seq is None or not any(_seq_of(e) is not None for e in events):
+        return list(events)
+    floor = _last_change_before(events, claim_seq)
+    return [e for e in events
+            if (_seq_of(e) is not None) and floor < _seq_of(e) <= claim_seq]
 
 
 def check(events: list[dict], workspace=None) -> GateResult:
     problems: list[str] = []
 
-    claims: list[tuple[int, str]] = []
+    # A work-pass claim: this code passed. plan_reviewed is not one -- it is a
+    # plan review, emitted at P2 before any code exists.
+    claims: list[tuple[int | None, str]] = []
     for e in events_with(events, "iteration_completed"):
         d = e.get("data") or {}
         if _is_pass(d.get("verdict")):
-            claims.append((e.get("seq") or 0, f"iteration_completed#seq={e.get('seq')}"))
+            claims.append((_seq_of(e), f"iteration_completed#seq={e.get('seq')}"))
     for e in events_with(events, "hard_gates_run"):
         d = e.get("data") or {}
         if d.get("all_passed") is True:
-            claims.append((e.get("seq") or 0, f"hard_gates_run#seq={e.get('seq')}"))
-    for e in events_with(events, "plan_reviewed"):
-        d = e.get("data") or {}
-        if _is_pass(d.get("verdict")):
-            claims.append((e.get("seq") or 0, f"plan_reviewed#seq={e.get('seq')}"))
+            claims.append((_seq_of(e), f"hard_gates_run#seq={e.get('seq')}"))
 
-    if claims:
-        good_tests = _passing_tests(events)
-        approvals = [e for e in events_with(events, "review_verdict")
+    for seq, where in claims:
+        win = _window(events, seq)
+        good_tests = [e for e in events_with(win, "test_run") if _is_passing_test(e)]
+        approvals = [e for e in events_with(win, "review_verdict")
                      if str((e.get("data") or {}).get("verdict", "")).lower() in APPROVED]
-
-        for seq, where in claims:
-            if not good_tests:
-                problems.append(
-                    f"{where} claims a pass but no test_run exited 0 with failed_count 0"
-                )
-                break
-            if not approvals:
-                problems.append(
-                    f"{where} claims a pass but no review_verdict is "
-                    f"{sorted(APPROVED)}"
-                )
-                break
+        if not good_tests:
+            problems.append(
+                f"{where} claims a pass but no test_run exited 0 with failed_count 0 "
+                f"after the last code change"
+            )
+            continue
+        if not approvals:
+            problems.append(
+                f"{where} claims a pass but no review_verdict is {sorted(APPROVED)} "
+                f"after the last code change"
+            )
 
     for e in events_with(events, "hard_gates_run"):
         d = e.get("data") or {}

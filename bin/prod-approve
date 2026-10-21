@@ -41,7 +41,14 @@ fi
 die() { echo "prod-approve: $*" >&2; exit 2; }
 refuse() { echo "prod-approve: $*" >&2; exit 1; }
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() {
+  # Stop at the first line that is not a header comment. A hardcoded
+  # `sed -n '2,Np'` drifts: three of these printed `set -euo pipefail`,
+  # `HERE=` and `CTX=` as if they were documentation, and one truncated its
+  # own help before the usage block ended.
+  awk 'NR>1 && !/^#/ {exit} NR>1 {sub(/^# ?/,""); print}' "$0"
+  exit 2
+}
 
 PROD_OPS="backfill prod_ddl prod_merge recalc live_config prod_data_write"
 
@@ -82,15 +89,21 @@ WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
 METADATA=1
 BEFORE_SEQ=""
 
+# `shift 2` under `set -e` exits 1 when the value is missing. 1 is a verdict
+# here (not granted / not approved), so a usage error read as "refused". Check
+# in the current shell -- `die` inside a command substitution only exits the
+# subshell.
+need_value() { [ $# -ge 2 ] || die "$1 needs a value"; }
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --operation)   OPERATION="${2:-}"; shift 2 ;;
-    --by)          BY="${2:-}"; shift 2 ;;
-    --reason)      REASON="${2:-}"; shift 2 ;;
-    --ticket)      TICKET="${2:-}"; shift 2 ;;
-    --expires-at)  EXPIRES="${2:-}"; shift 2 ;;
-    --workspace)   WORKSPACE="${2:-}"; shift 2 ;;
-    --before-seq)  BEFORE_SEQ="${2:-}"; shift 2 ;;
+    --operation)   need_value "$@"; OPERATION="$2"; shift 2 ;;
+    --by)          need_value "$@"; BY="$2"; shift 2 ;;
+    --reason)      need_value "$@"; REASON="$2"; shift 2 ;;
+    --ticket)      need_value "$@"; TICKET="$2"; shift 2 ;;
+    --expires-at)  need_value "$@"; EXPIRES="$2"; shift 2 ;;
+    --workspace)   need_value "$@"; WORKSPACE="$2"; shift 2 ;;
+    --before-seq)  need_value "$@"; BEFORE_SEQ="$2"; shift 2 ;;
     --no-metadata) METADATA=0; shift ;;
     -h|--help)     usage ;;
     -*)            die "unknown flag: $1" ;;
@@ -141,11 +154,28 @@ if trace.is_file():
             except json.JSONDecodeError:
                 continue
 
-spec = importlib.util.spec_from_file_location("g18", root / "gates" / "g18_prod_op_approval.py")
-g18 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(g18)
+# A tool failure must not read as a policy refusal. `int(before)` on a
+# non-numeric `--before-seq` and a failed `exec_module` both used to raise
+# out as a traceback with exit 1 -- the same code this script returns for
+# "no approval", so an operator could not tell "you are not allowed" from
+# "the tool broke". Exit 2 is the interpreter's; 1 is the policy's.
+try:
+    spec = importlib.util.spec_from_file_location("g18", root / "gates" / "g18_prod_op_approval.py")
+    g18 = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(g18)
+except Exception as exc:  # noqa: BLE001
+    print(f"prod-approve: cannot load gates/g18_prod_op_approval.py: {exc!r}",
+          file=sys.stderr)
+    sys.exit(2)
 
-a = g18.approval_for(events, op, before_seq=int(before) if before else None)
+try:
+    before_seq = int(before) if before else None
+except (TypeError, ValueError):
+    print(f"prod-approve: --before-seq must be an integer, got {before!r}",
+          file=sys.stderr)
+    sys.exit(2)
+
+a = g18.approval_for(events, op, before_seq=before_seq)
 if a is None:
     print(f"prod-approve: no live human approval for {op!r}", file=sys.stderr)
     print("              grant one with:", file=sys.stderr)
@@ -187,17 +217,44 @@ fi
 if [ "$METADATA" -eq 1 ]; then
   MC="$(find_multica)"
   # `archery_approvals` is the key the issue record already uses for this
-  # class of sign-off, so keep one name rather than inventing a second.
-  MARK="$(python3 -I -c '
-import json, sys
-print(json.dumps({
-    "operation": sys.argv[1], "by": sys.argv[2], "reason": sys.argv[3],
-    "ticket": sys.argv[4], "expires_at": sys.argv[5],
-}, ensure_ascii=False))
-' "$OPERATION" "$BY" "$REASON" "$TICKET" "$EXPIRES")"
+  # class of sign-off, so keep one name rather than inventing a second. The
+  # *value* carries every approval now in force, not just this one: metadata
+  # is an upsert, and a single object made a second grant erase the first from
+  # the only place a person looks.
+  #
+  # `bin/mc metadata` exposes no read, so the value is projected back out of
+  # the trace this command has just appended to. The trace is the fact; this
+  # is its snapshot, which is what issue metadata is for.
+  MARK="$(python3 -I - "$WORKSPACE" "$HERE/.." <<'PY'
+import datetime, json, sys
+from pathlib import Path
+ws, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root / "tools"))
+import trace_writer as tw  # noqa: E402
+
+today = datetime.datetime.now(datetime.timezone.utc).date()
+live = {}
+for e in tw.read_trace(tw.trace_path(ws)):
+    if e.get("action") != "prod_op_approved" or e.get("actor") != tw.HUMAN_ACTOR:
+        continue
+    d = e.get("data") or {}
+    op = str(d.get("operation") or "")
+    if not op:
+        continue
+    try:
+        day = datetime.date.fromisoformat(str(d.get("expires_at")))
+    except (TypeError, ValueError):
+        continue
+    if day < today:
+        continue
+    live[op] = {"by": d.get("by"), "reason": d.get("reason"),
+                "ticket": d.get("ticket"), "expires_at": d.get("expires_at")}
+print(json.dumps(live, ensure_ascii=False, sort_keys=True))
+PY
+)" || die "could not project the live approvals out of the trace"
   if ! "$MC" issue metadata set "$ISSUE" --key archery_approvals --value "$MARK" >/dev/null 2>&1; then
     echo "prod-approve: recorded in the trace, but metadata write failed" >&2
-    echo "              run: $MC issue metadata set $ISSUE --key archery_approvals --value '<json>'" >&2
+    echo "              run: $MC issue metadata set $ISSUE --key archery_approvals --value $(printf '%q' "$MARK")" >&2
     exit 1
   fi
 fi

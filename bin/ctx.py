@@ -63,6 +63,42 @@ MAX_GLOBAL_SUMMARY_CHARS = 100
 MAX_NOTES_PER_AGENT = 10       # rolling, oldest dropped
 MAX_NOTE_CHARS = 400
 
+# The two lists `enforce_caps` used to skip entirely. A ceiling that exists in
+# only one place is not a ceiling -- `ctx validate` is the only check on a
+# hand-edited context, and it reads the schema, not this file -- so these three
+# are mirrored into schemas/issue-context.schema.json and verified to match.
+MAX_LOG_ENTRIES = 50           # rolling, oldest dropped
+MAX_LOG_SUMMARY_CHARS = 200    # per log entry
+MAX_HUMAN_DECISIONS = 5        # rolling, oldest dropped
+MAX_HUMAN_DECISION_CHARS = 500
+
+# The one place a timestamp shape is written. The schema carries the same
+# pattern; `format: date-time` is an annotation this validator does not read.
+TS_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+
+def roll_recent(rows: list) -> list:
+    """The recent window: at most MAX_RECENT_COMMENTS rows, humans kept longer.
+
+    One rule, one implementation. `_recent_into` used `humans[-5:] +
+    agents[-3:]`, which reserved five slots for humans whether or not any
+    human had spoken -- an all-agent conversation kept 3 of 8 and the other
+    five sat empty. `enforce_caps` used `rows[-8:]`, which let a crowd of
+    human rows fill all eight. Both were in this file, and neither is the
+    documented "≤ 8 rows, human rows kept longer".
+
+    Humans take their slots first (up to MAX_RECENT_HUMAN); whatever is left
+    goes to agents. The window is never over the ceiling and never throws
+    away a slot a human did not use.
+    """
+    humans = [r for r in rows if isinstance(r, dict) and r.get("human")]
+    agents = [r for r in rows if not (isinstance(r, dict) and r.get("human"))]
+    kept_humans = humans[-MAX_RECENT_HUMAN:]
+    slots_left = MAX_RECENT_COMMENTS - len(kept_humans)
+    kept = kept_humans + agents[-slots_left:] if slots_left > 0 else kept_humans
+    kept.sort(key=lambda r: (r.get("at") if isinstance(r, dict) else "") or "")
+    return kept
+
+
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$")
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -122,6 +158,13 @@ def _validate(value: Any, schema: dict, path: str, errors: list[str]) -> None:
     if isinstance(value, list):
         if "minItems" in schema and len(value) < schema["minItems"]:
             errors.append(f"{path}: needs at least {schema['minItems']} items")
+        # `minItems` was here and `maxItems` was not, which meant the schema
+        # could not express a ceiling at all. The writer truncated; the only
+        # check on a hand-edited file could not refuse. Same shape, other end.
+        if "maxItems" in schema and len(value) > schema["maxItems"]:
+            errors.append(
+                f"{path}: more than {schema['maxItems']} items (got {len(value)})"
+            )
         item_schema = schema.get("items")
         if isinstance(item_schema, dict):
             for i, item in enumerate(value):
@@ -292,9 +335,11 @@ def enforce_caps(doc: dict) -> dict:
                         lost = True
         else:
             rows = blk.get("comments")
-            if isinstance(rows, list) and len(rows) > MAX_RECENT_COMMENTS:
-                blk["comments"] = rows[-MAX_RECENT_COMMENTS:]
-                lost = True
+            if isinstance(rows, list):
+                rolled = roll_recent(rows)
+                if len(rolled) < len(rows):
+                    blk["comments"] = rolled
+                    lost = True
 
     recent = doc.get("recent_comments")
     if isinstance(recent, dict):
@@ -327,6 +372,35 @@ def enforce_caps(doc: dict) -> dict:
                     if len(t) > MAX_NOTE_CHARS:
                         n["text"] = t[:MAX_NOTE_CHARS]
                         lost = True
+
+    # The two lists this function used to skip. `log` was append-only with no
+    # ceiling at all -- post-comment writes one entry per comment -- so the
+    # "total ceiling is constant" claim above was false for it. `human_decisions`
+    # was rolled in the one command that appends it and nowhere else, so a
+    # hand-edited document carried the unbounded version past every check.
+    log = doc.get("log")
+    if isinstance(log, list) and len(log) > MAX_LOG_ENTRIES:
+        doc["log"] = log[-MAX_LOG_ENTRIES:]
+        lost = True
+    for e in (doc.get("log") or []):
+        if isinstance(e, dict):
+            sm = str(e.get("summary") or "")
+            if len(sm) > MAX_LOG_SUMMARY_CHARS:
+                e["summary"] = sm[:MAX_LOG_SUMMARY_CHARS]
+                lost = True
+
+    sm = doc.get("summary")
+    if isinstance(sm, dict):
+        hist = sm.get("human_decisions")
+        if isinstance(hist, list) and len(hist) > MAX_HUMAN_DECISIONS:
+            sm["human_decisions"] = hist[-MAX_HUMAN_DECISIONS:]
+            lost = True
+        for n in sm.get("human_decisions") or []:
+            if isinstance(n, dict):
+                t = str(n.get("text") or "")
+                if len(t) > MAX_HUMAN_DECISION_CHARS:
+                    n["text"] = t[:MAX_HUMAN_DECISION_CHARS]
+                    lost = True
 
     if lost:
         doc.setdefault("summary", {})["stale"] = True
@@ -669,6 +743,15 @@ def cmd_distill(args: argparse.Namespace) -> int:
     the trace the gates actually use.
     """
     key = resolve_key(args.key)
+    # Read-modify-write under the lock, like every other writer. `atomic_write`
+    # prevents a torn file; it does not prevent a lost update -- two writers
+    # reading before either saves is how a `ctx log` entry vanished under a
+    # concurrent `distill`.
+    with IssueLock(key):
+        return _distill_into(key, args)
+
+
+def _distill_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
 
     events: list[dict] = []
@@ -744,6 +827,11 @@ def cmd_distill(args: argparse.Namespace) -> int:
 def cmd_summary(args: argparse.Namespace) -> int:
     """Write one summary slot. Facts are `distill`; this is judgement."""
     key = resolve_key(args.key)
+    with IssueLock(key):
+        return _summary_into(key, args)
+
+
+def _summary_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
     block = doc.setdefault("summary", {})
 
@@ -752,12 +840,23 @@ def cmd_summary(args: argparse.Namespace) -> int:
     if args.agent:
         if args.text is None:
             raise CtxError("--agent needs --text")
+        # Same rule the schema states for the slot name. A malformed key used
+        # to be written, validate cleanly, and then be invisible to G17 (which
+        # looks up `summary.per_agent[actor]`) -- the agent wrote judgement and
+        # the gate reported it missing.
+        if not AGENT_NAME_RE.match(args.agent):
+            raise CtxError(f"--agent {args.agent!r} must match {AGENT_NAME_RE.pattern}")
         block.setdefault("per_agent", {})[args.agent] = args.text
     if args.human_decision is not None:
         entry: dict[str, Any] = {"at": now_iso(), "text": args.human_decision}
         if args.comment:
             entry["comment"] = args.comment
-        block.setdefault("human_decisions", []).append(entry)
+        # `enforce_caps` bounds `global` and `per_agent`; this list was the one
+        # value appended with no cap at all, and `cmd_brief` renders every
+        # entry. Keep the most recent, the same window `recent_comments` uses.
+        hist = block.setdefault("human_decisions", [])
+        hist.append(entry)
+        del hist[:-MAX_RECENT_HUMAN]
 
     write_doc(key, doc)
     return 0
@@ -766,6 +865,11 @@ def cmd_summary(args: argparse.Namespace) -> int:
 def cmd_recent(args: argparse.Namespace) -> int:
     """Record a comment into the bounded window, not the full history."""
     key = resolve_key(args.key)
+    with IssueLock(key):
+        return _recent_into(key, args)
+
+
+def _recent_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
     block = doc.setdefault("recent_comments", {})
     rows = block.setdefault("comments", [])
@@ -776,12 +880,8 @@ def cmd_recent(args: argparse.Namespace) -> int:
         "comment": args.comment,
         "content": args.text,
     })
-    # Human rows are kept longer than agent rows: a person's own words do not
-    # get evicted before an agent's status line.
-    humans = [r for r in rows if r.get("human")]
-    agents = [r for r in rows if not r.get("human")]
-    block["comments"] = (humans[-MAX_RECENT_HUMAN:] + agents[-(MAX_RECENT_COMMENTS - MAX_RECENT_HUMAN):])
-    block["comments"].sort(key=lambda r: r.get("at") or "")
+    # The same roll enforce_caps applies. One rule, one implementation.
+    block["comments"] = roll_recent(rows)
     write_doc(key, doc)
     return 0
 

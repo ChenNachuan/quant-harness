@@ -6,8 +6,16 @@ and opened a PR is a development run and must carry development evidence; a run
 that only wrote back to the issue is an analysis run and must not be shipping
 code. A self-declared type is ignored entirely.
 
+A run that stopped on a wall is not "unidentified work". `blocked_set` and
+`escalate_request` are conclusions — they name what stopped the run and route
+it — and a trace of `task_started` + `blocked_set` + `escalate_request` is the
+shape of a run that tried and hit something. Calling that `unknown` and then
+refusing it for "carries events but none that identify the work" punished the
+one outcome the blocked path exists for. It infers `blocked` now, and `blocked`
+demands no delivery, because it is not claiming one.
+
 Refuses: analysis declared while code changed · development with no delivery ·
-code changed with no test.
+code changed with no test · a trace with events that identify nothing at all.
 """
 
 from __future__ import annotations
@@ -27,13 +35,20 @@ BOUNCE_TARGET = "orchestrator"
 
 
 def infer_task_type(events: list[dict]) -> str:
-    """Derive the type from facts. There is no input field for it."""
+    """Derive the type from facts. There is no input field for it.
+
+    This is the one implementation; `gates/verdict.py` reads it from here. Two
+    copies of the same inference drift, and a verdict derived from one shape
+    while the gate graded another is a rule with two answers.
+    """
     if has(events, "code_changed"):
         return "development"
     if has(events, "pr_created"):
         return "development"
     if has(events, "writeback") or has(events, "handoff_enqueued"):
         return "analysis"
+    if has(events, "blocked_set") or has(events, "escalate_request"):
+        return "blocked"
     return "unknown"
 
 
@@ -47,10 +62,16 @@ def check(events: list[dict], workspace=None) -> GateResult:
         if not has(events, "test_run"):
             problems.append("development run emitted no test_run")
     elif task_type == "analysis":
-        if has(events, "code_changed"):
-            problems.append("analysis run emitted code_changed")
-        if has(events, "pr_created"):
-            problems.append("analysis run opened a PR")
+        # No branch here for code_changed / pr_created: `infer_task_type`
+        # returns `development` the moment either is present, so those two
+        # could never co-occur with `analysis`. They were dead code that read
+        # like a check.
+        pass
+    elif task_type == "blocked":
+        # A wall is a conclusion, not a blank. It claims no delivery, so it is
+        # owed none -- but it must be a wall and not a quiet walk-away.
+        if not has(events, "blocked_set") and not has(events, "escalate_request"):
+            problems.append("blocked run has neither blocked_set nor escalate_request")
     elif task_type == "unknown":
         if events:
             problems.append("trace carries events but none that identify the work")

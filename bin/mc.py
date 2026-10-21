@@ -125,7 +125,7 @@ ACTIVITY_VALUES = {"action", "no_action", "failed"}
 VALUE_FLAGS = {
     "--output", "--key", "--value", "--type", "--to", "--to-id",
     "--thread", "--tail", "--recent", "--since", "--before",
-    "--before-id", "--reason",
+    "--before-id", "--reason", "--status",
     "--title", "--description-file", "--parent", "--stage", "--priority",
 }
 META_OPS = {"set": "set", "del": "delete", "delete": "delete"}
@@ -317,6 +317,32 @@ def refuse(msg: str) -> "None":
     raise SystemExit(2)
 
 
+def forwarded_flags(spec: dict, args: argparse.Namespace,
+                    exclude: frozenset[str] = frozenset()) -> list[str]:
+    """The declared flags the caller actually passed.
+
+    `metadata` used to return before this loop, so `--output` and `--json` --
+    which its own VERBS entry declares -- were parsed and then dropped. A
+    caller asking for JSON got the default rendering. `exclude` keeps the
+    flags the verb has already placed itself: metadata writes `--key`/
+    `--value`/`--type` inline and must not emit them twice.
+    """
+    out: list[str] = []
+    for name in sorted(spec["flags"]):
+        if name in exclude:
+            continue
+        attr = name.lstrip("-").replace("-", "_")
+        if not hasattr(args, attr):
+            continue
+        val = getattr(args, attr)
+        if val is None or val is False:
+            continue
+        out.append(name)
+        if val is not True:
+            out.append(str(val))
+    return out
+
+
 def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str],
                 human_proxy: bool = False) -> list[str]:
     """Turn the closed shape into the underlying multica command."""
@@ -341,7 +367,8 @@ def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]
             if not args.key:
                 refuse("metadata delete needs --key")
             out += ["--key", args.key]
-        return out + extra
+        return out + forwarded_flags(
+            spec, args, frozenset({"--key", "--value", "--type"})) + extra
 
     out = list(spec["impl"])
 
@@ -365,16 +392,7 @@ def build_argv(verb: str, spec: dict, args: argparse.Namespace, extra: list[str]
     if verb == "assign" and not (args.to or args.to_id or args.unassign):
         refuse("assign needs --to, --to-id or --unassign")
 
-    for name in sorted(spec["flags"]):
-        attr = name.lstrip("-").replace("-", "_")
-        if not hasattr(args, attr):
-            continue
-        val = getattr(args, attr)
-        if val is None or val is False:
-            continue
-        out.append(name)
-        if val is not True:
-            out.append(str(val))
+    out += forwarded_flags(spec, args)
 
     # --start opts back into enqueuing a run. The default is --no-start,
     # because recording what is already happening must not spawn work.
@@ -409,9 +427,17 @@ def main(argv: list[str] | None = None) -> int:
     # parse_known_args hands back everything it did not recognize. The point of
     # this file is that such a thing is a refusal, not a passthrough — that is
     # how `--allow-duplicate` or a `create` verb stays unreachable.
-    for raw in extra:
-        if raw.startswith("-"):
-            refuse(f"{verb} does not take {raw!r} (allowed: {sorted(spec['flags'])})")
+    #
+    # Unconditional. The old form only refused `-`-prefixed leftovers, so a
+    # non-flag token — `bin/mc assign <key> --to Dev Team` with the name
+    # unquoted — was forwarded to the real CLI as `Team` and quietly landed on
+    # whatever it happened to name. Positionals come from
+    # `spec["positionals"]`; anything else here is neither a flag nor a
+    # positional, and there is nowhere else for it to go.
+    if extra:
+        refuse(f"{verb} does not take extra arguments {extra!r} "
+               f"(allowed flags: {sorted(spec['flags'])}; "
+               f"positionals: {spec['positionals']})")
     for pos in spec["positionals"]:
         if getattr(ns, pos.replace("-", "_"), None) in (None, ""):
             refuse(f"{verb} needs <{pos}>")
@@ -456,7 +482,55 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
 
-    return subprocess.run([mc, *argv_out], check=False).returncode
+    rc = subprocess.run([mc, *argv_out], check=False).returncode
+
+    # ── dual-write: a metadata write is a writeback ─────────────────────────
+    # Same rule as bin/post-comment's, and for the same reason: the two layers
+    # have to agree, and emitting the trace event from the path that does the
+    # write means one action rather than two steps someone can forget in
+    # between. Plan's six keys went into `bin/mc metadata` and never reached
+    # the trace, so `gates/contract.py --agent plan --phase post` -- which
+    # reads writebacks -- reported all six missing and bounced a compliant
+    # run back to Plan. The design calls for both layers; this is the half
+    # that was missing.
+    #
+    # Non-fatal: a writeback that fails must never undo a metadata write that
+    # landed.
+    if rc == 0 and verb == "metadata" and str(getattr(ns, "op", "")) == "set":
+        _emit_metadata_writeback(str(ns.key), str(ns.value), str(ns.issue))
+    return rc
+
+
+def _emit_metadata_writeback(key: str, value: str, issue: str) -> None:
+    """Record the metadata write on the trace, the layer the gates read."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    tools = os.path.join(root, "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    try:
+        import trace_writer  # noqa: PLC0415 - lazy so mc works without the tree
+        allowed = set(trace_writer.ALLOWED_ACTORS)
+    except Exception:  # noqa: BLE001 - the writeback is best-effort
+        allowed = {"human"}
+    actor = (os.environ.get("QUANT_AGENT")
+             or os.environ.get("MULTICA_AGENT_NAME") or "").strip().lower()
+    if actor not in allowed:
+        actor = "human"
+    ws = (os.environ.get("QUANT_WORKSPACE")
+          or os.environ.get("MULTICA_WORKSPACE") or ".")
+    tw = os.path.join(root, "tools", "trace_writer.py")
+    if not os.path.isfile(tw):
+        return
+    try:
+        subprocess.run(
+            [sys.executable, "-I", tw, "writeback",
+             "--workspace", ws, "--actor", actor,
+             "--field", key, "--value", value,
+             "--issue-id", issue, "--target", "multica"],
+            check=False, capture_output=True,
+        )
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

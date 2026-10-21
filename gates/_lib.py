@@ -32,6 +32,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import re
 import pkgutil
 import sys
 from dataclasses import dataclass, field
@@ -105,23 +106,253 @@ def resolve_bounce(module, result=None) -> str:
 # that is silent, or permanent, is worse than the deadlock it was meant to fix.
 
 
-def live_bypass(events: list[dict], gate_id: str, now=None):
-    """The bypass in force for `gate_id`, or None.
+def _as_date(raw):
+    """A `YYYY-MM-DD` string as a date, or None.
 
-    Live means: set for this gate, not cleared since, and not past its
-    `expires_at`. Newest wins. A cleared or expired entry is history, not
-    permission.
+    Not `str(x) < today`: that compares lexicographically, so `"zzz"` and
+    `"9999-99-99"` never sorted before the present and a malformed expiry made
+    the waiver immortal.
     """
     import datetime as _dt
 
-    today = now or _dt.datetime.now(_dt.timezone.utc).date().isoformat()
+    if isinstance(raw, bool) or not isinstance(raw, str):
+        return None
+    try:
+        return _dt.date.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
+#: Writeback fields that carry a PR URL. One list: g03 and finalize H3 asked
+#: the same question with two answers (g03 also accepted `comment`, which
+#: holds a comment id, never a URL), and two copies of one rule drift.
+PR_URL_FIELDS = ("pr_url", "url")
+
+
+def pr_url_written_back(prs: list[dict], writes: list[dict]) -> bool:
+    """Did some PR's URL get written back, exactly?
+
+    Exact values, never a substring of a concatenation. PR URLs are
+    hierarchical paths with a shared prefix — `.../pull/1` is a prefix of
+    `.../pull/10`, `/pull/19`, `/pull/100` — so a blob match let one PR's
+    URL vouch for another's and a run that never wrote its URL back passed.
+    A URL is a whole value; "was this URL written back" is set membership.
+
+    One definition for g03 and finalize H3. A hard gate and its twin that
+    disagree is a gate that can be talked out of its own verdict.
+    """
+    want = {str((e.get("data") or {}).get("url", "")) for e in prs}
+    written = {
+        str((e.get("data") or {}).get("value", ""))
+        for e in writes
+        if str((e.get("data") or {}).get("field", "")) in PR_URL_FIELDS
+    }
+    return any(u and u in written for u in want)
+
+
+def live_allowance(entries: list[dict], today) -> tuple[list[dict], list[str]]:
+    """Split a time-boxed whitelist into what is still in force and what is not.
+
+    `(live, problems)`. `live` holds the entry dicts within their window;
+    `problems` names every entry that is expired or cannot be dated. The
+    caller keeps its own keying — g11 on `(gate, owner)`, g22 on `target` —
+    so this owns only the date question.
+
+    The whole value of a whitelist is that it is time-boxed, so an
+    `expires_at` that is missing or unparsable is a **finding**, not a
+    permanent pass. `str(x) < today` sorted `"zzz"` and `"9999-99-99"` after
+    the present and made a malformed waiver immortal.
+
+    `today` is a `datetime.date`. Callers holding an isoformat string parse
+    it first — one comparison, one type, no lexicographic accident.
+    """
+    live: list[dict] = []
+    problems: list[str] = []
+    for w in entries or []:
+        if not isinstance(w, dict):
+            problems.append(f"allowance entry is not a map: {w!r}")
+            continue
+        exp = _as_date(w.get("expires_at"))
+        who = w.get("target", (w.get("gate"), w.get("owner")))
+        if exp is None:
+            problems.append(
+                f"allowance for {who!r} has no usable expires_at "
+                f"({w.get('expires_at')!r}) — a whitelist entry that cannot "
+                f"expire is not a time-box"
+            )
+            continue
+        if exp >= today:
+            live.append(w)
+        else:
+            problems.append(f"allowance for {who!r} expired {exp.isoformat()}")
+    return live, problems
+
+
+def handoff_covers_pr(handoff: dict, pr: dict) -> bool:
+    """Does this handoff say *that* PR went somewhere?
+
+    A `handoff_enqueued` is a routing event: orchestrator dispatches, dev
+    hands to review, review hands to finalize. Only some of those are
+    statements about a PR, and the ones that are say which one. Matching on
+    that is exact (`pr_url`, or `source_branch`) — never "some handoff
+    happened somewhere in this run".
+
+    A handoff that names no PR covers no PR. That is not harshness: a routing
+    event was never a delivery statement, and treating it as one made every
+    unmerged PR in a run look handed-off the moment anyone dispatched
+    anything.
+    """
+    hd = handoff.get("data") or {}
+    pd = pr.get("data") or {}
+    url = str(hd.get("pr_url") or "").strip()
+    if url and url == str(pd.get("url") or "").strip():
+        return True
+    branch = str(hd.get("source_branch") or "").strip()
+    return bool(branch and branch == str(pd.get("source_branch") or "").strip())
+
+
+def live_bypasses_for(ids, events: list[dict]) -> list[dict]:
+    """Every override in force for any of `ids`, deduped.
+
+    Derived from the events, not from gate payloads. An override on a check
+    *inside* a gate (H1 under G15) never sets `bypassed` on the gate itself,
+    so collecting from payloads silently dropped exactly the ones a reader
+    most needs to see. "What has a person overruled" is a fact about the
+    trace; ask the trace.
+
+    One list, surfaced by finalize's close-out and by `gates/verdict` alike.
+    An override nobody sees is a hole.
+    """
+    found: dict[str, dict] = {}
+    for n in ids:
+        b = live_bypass(events, str(n))
+        if b:
+            found[str(n)] = b
+    return list(found.values())
+
+
+def apply_bypass(payload: dict, events: list[dict], gate_id: str,
+                 aliases: tuple = ()) -> dict:
+    """Fill `bypassed`/`effective` on a gate payload. One rule, every runner.
+
+    The human escape hatch is a second, separate fact about what to DO with a
+    failure — it never rewrites what the gate DECIDED. `passed` stays the
+    gate's verdict; `effective` is what a runner acts on.
+
+    This used to be computed in `run_cli` alone, while G15 graded on raw
+    `passed` and `verdict.compute` vetoed on raw `passed`. One human override
+    therefore produced three answers to "did this gate pass?" depending on
+    which tool asked. Every consumer calls this.
+    """
+    gid = payload.get("gate") or gate_id
+    if payload.get("passed"):
+        payload.setdefault("effective", "pass")
+        return payload
+    by = live_bypass(events, gid)
+    if by is None:
+        for alt in aliases:
+            by = live_bypass(events, alt)
+            if by is not None:
+                break
+    if by:
+        payload["bypassed"] = by
+        payload["effective"] = "pass"
+    else:
+        payload["effective"] = "fail"
+    return payload
+
+
+#: Who may write each authoritative field. Trace is append-only and the
+#: reader cannot know whether the writer was trustworthy, so a claim is only
+#: as good as the seat that made it. Each of these has exactly one meaning
+#: whose owner is named by the field's semantics — not by whoever got there
+#: first.
+#:
+#: `description_backfill` is keyed by (actor, value) rather than actor alone,
+#: because the two values answer to two different authorities: `filled` is
+#: plan reporting that it filled the gaps in, `declined` is a person choosing
+#: not to. Accepting one actor for both let one seat answer for the other.
+AUTHORITATIVE_WRITERS: dict = {
+    "assignment": ("plan",),
+    "plan_finalized": ("plan",),
+    "gate_bypass_set": ("human",),
+    "gate_bypass_cleared": ("human",),
+}
+
+#: Value-keyed fields: field -> {(actor, value): ...}. Anything not listed is
+#: not a settlement this gate will accept.
+AUTHORITATIVE_PAIRS: dict = {
+    "description_backfill": {("plan", "filled"), ("human", "declined")},
+}
+
+
+def authored_value(events: list[dict], field: str):
+    """The last value written for `field` by whoever is allowed to write it.
+
+    One filter for every gate that reads an authoritative field. They used to
+    each decide for themselves — some filtered, some did not — so an
+    orchestrator could re-derive the allocation and have it enforced, or
+    settle a description on plan's behalf.
+    """
+    allowed = AUTHORITATIVE_WRITERS.get(field)
+    pairs = AUTHORITATIVE_PAIRS.get(field)
+    value = None
+    for e in events:
+        if e.get("action") != "writeback":
+            continue
+        d = e.get("data") or {}
+        if d.get("field") != field:
+            continue
+        actor = str(e.get("actor") or "")
+        raw = d.get("value")
+        if pairs is not None:
+            if (actor, str(raw or "")) in pairs:
+                value = raw
+            continue
+        if allowed is not None and actor not in allowed:
+            continue
+        value = raw
+    return value
+
+
+def live_bypass(events: list[dict], gate_id: str, now=None):
+    """The bypass in force for `gate_id`, or None.
+
+    Live means: **set by a person**, set for this gate, not cleared since, and
+    not past its `expires_at`. Newest wins. A cleared or expired entry is
+    history, not permission.
+
+    The actor is the whole point. An agent that can write `gate_bypass_set`
+    can turn any failing gate green without going near `bin/gate-bypass`, so
+    this checks who wrote it and not merely that someone did. `trace_writer`
+    refuses the action from a non-human at the door; this is the same rule on
+    the read side, because a trace is append-only and the reader cannot assume
+    the writer was this code.
+    """
+    w = load_writer()
+    human = w.HUMAN_ACTOR
+
+    if isinstance(now, str):
+        today = _as_date(now)
+    elif now is not None:
+        today = now
+    else:
+        import datetime as _dt
+        today = _dt.datetime.now(_dt.timezone.utc).date()
+    if today is None:
+        import datetime as _dt
+        today = _dt.datetime.now(_dt.timezone.utc).date()
+
     live = None
     for e in events:
+        if e.get("actor") != human:
+            continue
         if e.get("action") == "gate_bypass_set":
             d = e.get("data") or {}
             if d.get("gate") != gate_id:
                 continue
-            if str(d.get("expires_at", "")) < today:
+            expires = _as_date(d.get("expires_at"))
+            if expires is None or expires < today:
                 continue
             live = dict(d)
             live["set_by"] = e.get("actor")
@@ -271,16 +502,10 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     # rather than setdefault: an off-enum override must not leak through.
     result.detail["bounce_to"] = resolve_bounce(module, result)
 
-    # The human escape hatch. The gate's own verdict is never rewritten — a
-    # bypass is a second, separate fact about what to do with it. `passed`
-    # stays what the gate decided; `effective` is what a runner should act on.
-    bypass = live_bypass(events, gid) if not result.passed else None
-    payload = result.to_json()
-    if bypass:
-        payload["bypassed"] = bypass
-        payload["effective"] = "pass"
-    else:
-        payload["effective"] = "pass" if result.passed else "fail"
+    # The human escape hatch, in `_lib.apply_bypass` where G15 and verdict
+    # see the same rule. `passed` stays what the gate decided.
+    payload = apply_bypass(result.to_json(), events, gid)
+    bypass = payload.get("bypassed")
 
     if a.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -383,6 +608,61 @@ def prompt_tiers(agent_dir: Path) -> list[str]:
     mc = meta.get("multica") or {}
     tiers = mc.get("AGENT_PREFIX_TIERS") or []
     return [str(t) for t in tiers]
+
+
+def gate_mentioned(text: str, gate_id: str, module: str) -> bool:
+    """Does the text name this gate at all? One shape set for both readers.
+
+    Three forms, and only three: the id as a whole token (`G9`, never `G1`
+    inside `G12`), the dotted module path, and the filesystem path form.
+    `G12._invoked` recognises exactly this set and additionally requires a
+    command shape -- the two predicates are cut from one definition on purpose,
+    because a "mentioned" set wider than the "invoked" set silently swallows
+    the prose-claims-it cases G12 exists to catch.
+    """
+    if re.search(rf"(?<![A-Za-z0-9_]){re.escape(gate_id)}(?![A-Za-z0-9_])", text):
+        return True
+    dotted = module.replace(".", "/")
+    return dotted in text or f"{dotted}.py" in text
+
+
+def assemble_prompt_owner_layers(agent_dir: Path) -> str:
+    """The seat's own layers of the prompt: non-core prefixes + its brief.
+
+    `assemble_prompt` puts `_prefix.core.md` in front of every agent, and that
+    file's tail lists all 29 gates as copyable `python3 gates/gNN_*.py` lines.
+    Grading that assembled text asked "does this owner wire its gates?" against
+    a document that answers yes for everyone, for every gate -- so G11's
+    `_cited` and G12's `_invoked` returned true for all 29 and both gates were
+    permanently green while nobody wired anything.
+
+    The core layer is the runbook for running the whole set. It is not evidence
+    that a *seat* wired the gates it owns. What is evidence is the layers that
+    belong to that seat: the worker/dev tier prefixes and its own instructions.
+    """
+    mod = _sync_agents()
+    tiers = [t for t in prompt_tiers(agent_dir) if t != "core"]
+    return mod.assemble_prompt(agent_dir, tiers)
+
+
+def owner_gate_claim(agent_dir: Path) -> str:
+    """Alias kept for the callers; the judge object is the seat's own layers."""
+    return assemble_prompt_owner_layers(agent_dir)
+
+
+def owner_brief(agent_dir: Path) -> str:
+    """The role's own instructions, with no shared prefix.
+
+    `assemble_prompt` is prefixes + this file, and the prefixes are shared by
+    every role. G11/G12 grading the assembled result meant the bulk gate list
+    in `_prefix.core.md` cited all 29 gates for everybody, and every owner read
+    as wired. What those two gates own is what *this* role says about the
+    gates -- which is this file and nothing else.
+    """
+    p = agent_dir / "instructions.md"
+    if not p.is_file():
+        return ""
+    return p.read_text(encoding="utf-8")
 
 
 def assemble_prompt(agent_dir: Path) -> str:

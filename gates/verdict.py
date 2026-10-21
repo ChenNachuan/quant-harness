@@ -24,7 +24,6 @@ that claim is checked by G7, not consumed here.
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import sys
 from pathlib import Path
@@ -40,6 +39,10 @@ MUST_HAVE: dict[str, tuple[str, ...]] = {
     "development": ("task_started", "plan_drafted", "code_changed", "test_run",
                     "pr_created"),
     "analysis": ("task_started", "context_read", "writeback"),
+    # A run that stopped on a wall identifies its work and claims no delivery.
+    # Whether it really hit one (blocked_set or escalate_request) is G1's call
+    # -- one rule, one owner -- so the must-have here is just the identity.
+    "blocked": ("task_started",),
     "unknown": ("task_started",),
 }
 
@@ -69,24 +72,26 @@ def required_actions(task_type: str, events: list[dict]) -> tuple[str, ...]:
 VETO_GATES = ("G1", "G2", "G6", "G7", "G14")
 
 
-def infer_task_type(events: list[dict]) -> str:
-    if _lib.has(events, "code_changed") or _lib.has(events, "pr_created"):
-        return "development"
-    if _lib.has(events, "writeback") or _lib.has(events, "handoff_enqueued"):
-        return "analysis"
-    return "unknown"
+# One implementation of the inference, over in G1. Two copies of the same rule
+# drift, and a verdict derived from one shape while the gate graded another is
+# a rule with two answers.
+from gates.g01_task_type import infer_task_type  # noqa: E402
 
 
 def run_gates(events: list[dict], workspace) -> list[dict]:
     out = []
     for mod in sorted(_lib.iter_gate_modules(), key=lambda m: getattr(m, "GATE_ID", "")):
+        gid = getattr(mod, "GATE_ID", "?")
         try:
             res = mod.check(events, workspace)
         except Exception as exc:  # noqa: BLE001
-            out.append({"gate": getattr(mod, "GATE_ID", "?"), "passed": False,
-                        "error": repr(exc)})
+            out.append(_lib.apply_bypass(
+                {"gate": gid, "passed": False, "error": repr(exc)}, events, gid))
             continue
-        out.append(res.to_json())
+        # `effective` is the runner's signal and this is a runner. Computing it
+        # here rather than only in `run_cli` is what stops a human override
+        # meaning one thing at the gate CLI and another in the verdict.
+        out.append(_lib.apply_bypass(res.to_json(), events, gid))
     return out
 
 
@@ -97,8 +102,11 @@ def compute(events: list[dict], workspace=None) -> dict:
 
     gate_results = run_gates(events, workspace)
     by_id = {g["gate"]: g for g in gate_results}
+    # Veto on `effective`, not raw `passed`. A gate a human overruled is a
+    # fact the runner already knows about; vetoing it here made the verdict
+    # disagree with the close-out it is meant to grade.
     vetoed = [g for gid, g in sorted(by_id.items())
-              if gid in VETO_GATES and not g.get("passed")]
+              if gid in VETO_GATES and g.get("effective") == "fail"]
 
     reasons: list[str] = []
     if missing:
@@ -109,6 +117,18 @@ def compute(events: list[dict], workspace=None) -> dict:
     unverified = [g["gate"] for g in gate_results
                   if g.get("passed") and "unverified" in str(g.get("evidence", "")).lower()]
 
+    # An override must be on the record. Derived from the events, the same
+    # list finalize's close-out surfaces — including overrides on a check
+    # *inside* a gate (H1 under G15), which never set `bypassed` on the gate
+    # and so vanished from a payload-based collect. `missing_actions` is
+    # deliberately not influenced: a missing event is not a gate failure and
+    # is nobody's to waive.
+    ids = list(by_id)
+    for g in gate_results:
+        ids.extend(str(c.get("name") or "")
+                   for c in (g.get("detail") or {}).get("checks", []) if isinstance(c, dict))
+    overrides = _lib.live_bypasses_for([i for i in ids if i], events)
+
     verdict = "pass" if not reasons else "reject"
     return {
         "verdict": verdict,
@@ -116,6 +136,7 @@ def compute(events: list[dict], workspace=None) -> dict:
         "missing_actions": missing,
         "reasons": reasons,
         "unverified": unverified,
+        "live_bypasses": overrides,
         "gates": gate_results,
         "derived_from": _lib.seqs(events),
         "event_count": len(events),

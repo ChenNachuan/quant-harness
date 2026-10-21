@@ -69,8 +69,18 @@ def _is_unfilled_span(content: str) -> bool:
 
 
 def is_placeholder_line(line: str) -> bool:
-    """True when the line still carries an unfilled template span."""
-    return any(_is_unfilled_span(m.group(1)) for m in SPAN_RE.finditer(line))
+    """True when the line still carries an unfilled template span.
+
+    A bare `TODO` / `TBD` / `待定` is a placeholder too. `UNFILLED_MARKERS`
+    used to be consulted only for text *inside* `<...>`, so a section whose
+    body was just `TODO` had no span, was not one of the template's scaffold
+    lines, and was scored `filled` -- a false green in the tool whose whole
+    job is to say "this is not written yet".
+    """
+    if any(_is_unfilled_span(m.group(1)) for m in SPAN_RE.finditer(line)):
+        return True
+    stripped = line.strip()
+    return stripped.upper() in {m.upper() for m in UNFILLED_MARKERS} or stripped in UNFILLED_MARKERS
 
 
 def template_path() -> Path | None:
@@ -164,13 +174,16 @@ def section_status(body: str, known: set[str] | None = None) -> str:
     lines = [ln for ln in body.splitlines() if ln.strip()]
     if not lines:
         return "missing"
-    # Any remaining scaffolding means the section is not finished. A real line
-    # must not excuse an unfilled sibling: an untouched template paste carries
-    # instructional prose ("逐条**可验证**…") next to `<判据>` bullets, and
-    # treating that as "filled" is the false green this tool exists to avoid.
-    return ("placeholder"
-            if any(ln.strip() in known or is_placeholder_line(ln) for ln in lines)
-            else "filled")
+    # Two different things, and mixing them up produced both a false red and a
+    # false green. The template's own scaffold lines are *ignorable*: a person
+    # who pastes the skeleton and fills the bullets but keeps the leading
+    # sentence has written the section. An unfilled span or a bare `TODO` is a
+    # placeholder, and one unfilled sibling must not be excused by a real line
+    # next to it.
+    content = [ln for ln in lines if ln.strip() not in known]
+    if not content:
+        return "placeholder"
+    return "placeholder" if any(is_placeholder_line(ln) for ln in content) else "filled"
 
 
 def build_checklist(parsed: dict[str, str], known: set[str] | None = None) -> list[str]:

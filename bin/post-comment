@@ -39,6 +39,11 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CTX="$HERE/ctx"
 MENTION="$HERE/mention"
 
+# Where the trace lives is not "wherever the shell happened to be". The three
+# sibling tools all resolve the workspace; hardcoding `--workspace "$WORKSPACE"` wrote
+# every writeback into the cwd's task/ and the audit read a different file.
+WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
+
 if [ -f "$HERE/../quant-context.env" ]; then
   # shellcheck disable=SC1091
   . "$HERE/../quant-context.env"
@@ -59,7 +64,11 @@ find_multica() {
 }
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+  # Stop at the first line that is not a header comment. A hardcoded
+  # `sed -n '2,Np'` drifts: three of these printed `set -euo pipefail`,
+  # `HERE=` and `CTX=` as if they were documentation, and one truncated its
+  # own help before the usage block ended.
+  awk 'NR>1 && !/^#/ {exit} NR>1 {sub(/^# ?/,""); print}' "$0"
   exit 2
 }
 
@@ -75,6 +84,10 @@ NOTE=0
 DELEGATE=""
 TERMINAL=0
 FORCE=0
+# Which gate(s) --force bent, and what it refused. An override record that
+# only stores `role:sizeB` cannot answer "which of the four checks was
+# overridden", which is the one question an audit asks.
+OVERRIDDEN=""
 DRYRUN=0
 
 while [ $# -gt 0 ]; do
@@ -153,7 +166,14 @@ fi
 # ── gate 1: no bare @Name may leave this process ─────────────────────────────
 # --cached: this gate must be deterministic and must not reach the network. A
 # cached roster catches real names; the name-shape heuristic catches the rest.
-"$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
+# A `/note` wakes nobody by definition, so the bare-@ risk this gate exists to
+# stop cannot happen there. Running it anyway refused notes like `ping @Alice`
+# -- forcing a UUID on a name that was never going to wake anyone is friction
+# with no safety gain. Only comments that CAN join the dispatch chain are held
+# to the canonical-mention rule.
+if [ "$NOTE" -eq 0 ]; then
+  "$MENTION" check --cached "$TMPDIR_BODY" || die "body rejected before posting"
+fi
 
 # ── gate 1b/1c: the reader decides the language and the shape ───────────────
 # There are exactly two kinds of comment and they are not interchangeable.
@@ -171,6 +191,21 @@ fi
 # rest — the close-out, the request for acceptance.
 #
 # POSIX grep has no \p{Han}, and this must work on BSD grep too.
+# Validate before anything is posted. `ctx log` rejected a bad --action or a
+# name it does not know, but only *after* the comment had gone out and the
+# writeback had been written -- a typo left a comment on the issue and a trace
+# entry the log then refused to match.
+case "$ACTION" in
+  created|routed|delegated|started|updated|completed|blocked|escalated) ;;
+  *) die "--action must be one of created|routed|delegated|started|updated|completed|blocked|escalated, got '$ACTION'" ;;
+esac
+# Same rule as `bin/ctx`'s AGENT_NAME_RE, checked here because `ctx log` runs
+# *after* the comment has gone out. A malformed --agent used to leave a real
+# comment on the issue and a trace entry the log then refused to match -- the
+# post happened, the record did not.
+if ! printf '%s' "$AGENT" | grep -qE '^[A-Za-z0-9][A-Za-z0-9 ._-]*$'; then
+  die "--agent '$AGENT' must match ^[A-Za-z0-9][A-Za-z0-9 ._-]*\$ (same rule as bin/ctx)"
+fi
 case "$ACTION" in
   blocked|escalated) TERMINAL=1 ;;
 esac
@@ -184,27 +219,50 @@ if [ -z "$ROLE" ]; then
 fi
 
 if [ "$NOTE" -eq 0 ]; then
+  # The `## 结论` heading is *required* on a terminal comment and it is
+  # Chinese. Counting the whole body meant the heading was both the rule and
+  # its own evidence: `## 结论\nLGTM` carried no Chinese reasoning and still
+  # passed. Strip the heading before asking whether the reasoning is Chinese.
   HAS_CJK=0
   if printf '%s' "$BODY" | python3 -I -c '
 import re, sys
-sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
+text = sys.stdin.read()
+text = re.sub(r"(?m)^\s*##\s*结论\s*$", "", text)
+sys.exit(0 if re.search(r"[一-鿿]", text) else 1)
 ' 2>/dev/null; then
     HAS_CJK=1
   fi
 
+  # Both halves of the language rule get the same treatment as the shape and
+  # size rules: refuse, or --force and record. The intermediate case used to
+  # `die` unconditionally, so there was no override to record and no way to
+  # send a mixed-language note that a human had already agreed to.
   if [ "$TERMINAL" -eq 1 ]; then
     if [ "$HAS_CJK" -eq 0 ]; then
-      die "this is a terminal comment — the human who reads it has to judge it, and their reasoning is faster in Chinese. It carries no Chinese at all (中文)."
+      if [ "$FORCE" -eq 1 ]; then
+        echo "post-comment: terminal comment with no Chinese reasoning; --force overrides and the override is recorded" >&2
+        OVERRIDDEN="${OVERRIDDEN:+$OVERRIDDEN,}language:terminal-without-chinese"
+      else
+        die "this is a terminal comment -- the human who reads it has to judge it, and their reasoning is faster in Chinese. It carries no Chinese at all (中文)."
+      fi
     fi
   else
     if [ "$HAS_CJK" -eq 1 ]; then
-      die "this comment goes to another agent, so it is English. It carries Chinese — use --terminal for the one addressed to the human."
+      if [ "$FORCE" -eq 1 ]; then
+        echo "post-comment: Chinese on an intermediate comment; --force overrides and the override is recorded" >&2
+        OVERRIDDEN="${OVERRIDDEN:+$OVERRIDDEN,}language:chinese-on-intermediate"
+      else
+        die "this comment goes to another agent, so it is English. It carries Chinese -- use --terminal for the one addressed to the human."
+      fi
     fi
   fi
 
-  FIRSTLINE="$(printf '%s\n' "$BODY" | sed -n '1s/^[[:space:]]*//p')"
+  # The shape rule is about the body, not about line 1. A `## 结论` on line 2
+  # is still a 结论 heading, and an intermediate comment may not carry one.
   HAS_TLDR=0
-  printf '%s' "$FIRSTLINE" | grep -qE '^##[[:space:]]*结论' && HAS_TLDR=1
+  if printf '%s' "$BODY" | grep -qE '^[[:space:]]*##[[:space:]]*结论[[:space:]]*$'; then
+    HAS_TLDR=1
+  fi
 
   if [ "$TERMINAL" -eq 1 ]; then
     if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
@@ -212,6 +270,7 @@ sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
     fi
     if [ "$HAS_TLDR" -eq 0 ] && [ "$FORCE" -eq 1 ]; then
       echo "post-comment: terminal comment without a 结论; --force overrides and the override is recorded" >&2
+      OVERRIDDEN="${OVERRIDDEN:+$OVERRIDDEN,}shape:terminal-without-conclusion"
     fi
   else
     if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
@@ -219,6 +278,7 @@ sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
     fi
     if [ "$HAS_TLDR" -eq 1 ] && [ "$FORCE" -eq 1 ]; then
       echo "post-comment: 结论 on a non-terminal comment; --force overrides and the override is recorded" >&2
+      OVERRIDDEN="${OVERRIDDEN:+$OVERRIDDEN,}shape:conclusion-on-intermediate"
     fi
   fi
 
@@ -239,6 +299,7 @@ sys.exit(0 if re.search(r"[一-鿿]", sys.stdin.read()) else 1)
   if [ "$SIZE" -gt "$LIMIT" ]; then
     if [ "$FORCE" -eq 1 ]; then
       echo "post-comment: body is ${SIZE}B over the ${ROLE} cap of ${LIMIT}B; --force overrides and the override is recorded" >&2
+      OVERRIDDEN="${OVERRIDDEN:+$OVERRIDDEN,}size:${ROLE:-dev}:${SIZE}B>${LIMIT}B"
     else
       die "body is ${SIZE}B and the ${ROLE} cap is ${LIMIT}B. Command output belongs in task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
     fi
@@ -279,10 +340,30 @@ if [ -n "$DELEGATE" ]; then
   WANT_LABEL=$(printf '%s\n' "$TARGETS" | cut -f3)
 
   [ "$WANT_KIND" = "agent" ] || die "--delegate expects an agent mention, body carries a $WANT_KIND mention"
-  # Match the delegate against the mention's own display name. No roster lookup:
-  # this gate must run offline, and the body already names the target.
-  if [ "$WANT_LABEL" != "$DELEGATE" ]; then
-    die "body delegates to '$WANT_LABEL' but --delegate names '$DELEGATE'"
+  # Match the delegate against the mention's IDENTITY, not its display label.
+  # Multica wakes the UUID in the mention URL; the label is whatever the author
+  # typed between the brackets. `[@Dev](mention://agent/<someone-else>)` used to
+  # pass a `--delegate Dev` check and hand the task to someone else under Dev's
+  # name in the record. A label is a claim; the UUID is the fact.
+  #
+  # Offline by design: resolve through the cached roster only (`--cached`), so
+  # the gate never stalls on a CLI call. A name we cannot resolve is not a pass
+  # -- it is exactly the state in which the wrong agent gets the work.
+  RESOLVED=""
+  case "$DELEGATE" in
+    # Already an identity. Take it as one rather than looking up a "name" that
+    # is a UUID -- and rather than forcing the caller to know which form the
+    # roster holds.
+    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]-*)
+      RESOLVED="$DELEGATE" ;;
+    *)
+      RESOLVED="$("$MENTION" uuid --cached "$DELEGATE" 2>/dev/null || true)" ;;
+  esac
+  if [ -z "$RESOLVED" ]; then
+    die "cannot verify --delegate '$DELEGATE': not in the cached roster (run: bin/mention refresh). Naming a target this gate cannot resolve is not a delegation."
+  fi
+  if [ "$RESOLVED" != "$WANT_ID" ]; then
+    die "body delegates to '$WANT_LABEL' ($WANT_ID) but --delegate names '$DELEGATE' ($RESOLVED)"
   fi
 
   # An un-closed delegation is the sequential half of the same problem. The
@@ -337,6 +418,10 @@ print(d.get("id") or "")
 # Mention delivery is an admission decision, not a given: a target without
 # invoke permission, or one whose runtime is offline, is recorded and dropped.
 # Purely informational — a failure here must never abort the log write below.
+# Two things from the same read: the human-readable line, and a single answer
+# to "did anything actually fire". A mention Multica recorded and dropped is
+# not a delivery, and the delivery writeback is the evidence G20 accepts as
+# proof a dispatch woke its target.
 OUTCOMES="$(printf '%s' "$RESP" | python3 -I -c '
 import json, sys
 try:
@@ -348,6 +433,25 @@ for r in rows:
     code = r.get("reason_code") or "ok"
     print("  mention {}: {}".format(r.get("target_id", "?"), code))
 ' 2>/dev/null || true)"
+# "fired" means: the response carries outcomes and at least one is not a
+# recorded drop. When the response carries no `trigger_outcomes` at all there
+# is nothing to contradict the body, so the body is the evidence.
+FIRED="$(printf '%s' "$RESP" | python3 -I -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("yes"); raise SystemExit(0)
+rows = d.get("trigger_outcomes")
+if rows is None:
+    print("yes"); raise SystemExit(0)
+for r in rows:
+    # An absent reason_code is the same fact as "ok" -- this is the shape the
+    # printer above already reads. Anything else is a recorded drop.
+    if (r.get("reason_code") or "ok") == "ok":
+        print("yes"); raise SystemExit(0)
+print("no")
+' 2>/dev/null || echo yes)"
 
 if [ "$NOTE" -eq 1 ]; then
   echo "posted note ${COMMENT_ID:-<id unavailable>} (triggers nobody)"
@@ -358,46 +462,84 @@ if [ -n "$OUTCOMES" ]; then
   printf '%s\n' "$OUTCOMES"
 fi
 
-# ── dual-write: a posted comment is a writeback ──────────────────────────────
+# ── dual-write: a delivered comment is a writeback ───────────────────────────
 # Reaching the issue IS the writeback. Emitting the trace event from this same
 # path means a comment cannot land without leaving the evidence G3/H3 read —
 # one action, not two steps someone can forget in between.
 #
-# When the body delivers a PR URL, that URL is what reached the issue record, so
-# it is what the event carries. Otherwise the comment itself is the writeback.
+# *Delivered* is the operative word. G20 accepts a delivery writeback as proof
+# that a dispatch woke its target, so one that is recorded for every post —
+# a `--note` that by definition triggers nobody, a body with no mention at all
+# — proved delivery of a handoff that reached no one.
+#
+# Both halves of the evidence, not either/or. The comment id is the exact link
+# G20 matches a handoff against; the PR url is what reached the issue record
+# when the body delivers one. Writing only one of them left the other check
+# reading a handoff as undelivered — evidence has to be complete rather than
+# the match being loosened to fit a half.
 # Non-fatal: a writeback that fails must never undo a comment that posted.
 TW="$HERE/../tools/trace_writer.py"
-if [ -f "$TW" ]; then
-  WB_FIELD="comment"
-  WB_VALUE="${COMMENT_ID:-}"
-  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
-  if [ -n "$PR_URL" ]; then
-    WB_FIELD="pr_url"
-    WB_VALUE="$PR_URL"
+# A note wakes nobody. A body that mentions nobody and links no PR delivered
+# nothing. Neither is a delivery writeback.
+DELIVERS=0
+if [ "$NOTE" -eq 0 ]; then
+  if [ -n "${NT:-0}" ] && [ "${NT:-0}" -gt 0 ] && [ "${FIRED:-yes}" = "yes" ]; then
+    DELIVERS=1
   fi
+fi
+if [ -f "$TW" ] && [ "$DELIVERS" -eq 1 ]; then
+  ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
+  case "$ACTOR" in
+    orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
+    *) ACTOR="human" ;;
+  esac
+  # Every distinct PR link, not just the first. `head -1` picked whichever the
+  # author happened to write first -- and "which one is first" is a writing
+  # habit, not a statement about which PR this comment is for. A comment that
+  # mentions the old PR and then the new one wrote back the old URL, and
+  # G3/H3's containment check never saw the PR that was actually created.
+  # Write them all and let the consumer match.
+  WB_VALUE="${COMMENT_ID:-}"
   if [ -n "$WB_VALUE" ]; then
-    ACTOR="$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')"
-    case "$ACTOR" in
-      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
-      *) ACTOR="human" ;;
-    esac
     python3 -I "$TW" writeback \
-      --workspace . --actor "$ACTOR" \
-      --field "$WB_FIELD" --value "$WB_VALUE" \
+      --workspace "$WORKSPACE" --actor "$ACTOR" \
+      --field "comment" --value "$WB_VALUE" \
       --issue-id "${ISSUE_KEY:-$ISSUE}" \
       >/dev/null 2>&1 || true
+  fi
+  # `|| true` on the grep: under `set -euo pipefail` a body with NO pr link
+  # made grep exit 1 and aborted the whole script -- so a plain delegation
+  # comment stopped reaching the handoff emit below. "No PR in this comment"
+  # is an ordinary case, not a failure.
+  printf '%s' "$BODY" \
+    | { grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' || true; } \
+    | sort -u \
+    | while IFS= read -r PR_URL; do
+        [ -n "$PR_URL" ] || continue
+        python3 -I "$TW" writeback \
+          --workspace "$WORKSPACE" --actor "$ACTOR" \
+          --field "pr_url" --value "$PR_URL" \
+          --issue-id "${ISSUE_KEY:-$ISSUE}" \
+          >/dev/null 2>&1 || true
+      done
+  PR_URL="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
 
-    # A --force override of the length or structure gate is a decision, and
-    # decisions leave a record. Silent overrides are how a gate becomes
-    # decoration.
-    if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
-      python3 -I "$TW" writeback \
-        --workspace . --actor "$ACTOR" \
-        --field "comment_gate_override" \
-        --value "${ROLE:-dev}:${SIZE:-0}B" \
-        --issue-id "${ISSUE_KEY:-$ISSUE}" \
-        >/dev/null 2>&1 || true
-    fi
+  # A --force override of the length or structure gate is a decision, and
+  # decisions leave a record. Silent overrides are how a gate becomes
+  # decoration.
+  #
+  # Keyed on FORCE alone. It used to sit inside `if comment_id or pr_url`, so
+  # a forced comment that happened to fetch no comment id and name no PR
+  # recorded nothing -- exactly the run whose override most needed to leave a
+  # mark. The audit record covers the decision itself, independent of whether
+  # the comment landed cleanly.
+  if [ "$FORCE" -eq 1 ] && [ "$NOTE" -eq 0 ]; then
+    python3 -I "$TW" writeback \
+      --workspace "$WORKSPACE" --actor "$ACTOR" \
+      --field "comment_gate_override" \
+      --value "${OVERRIDDEN:-${ROLE:-dev}:${SIZE:-0}B}" \
+      --issue-id "${ISSUE_KEY:-$ISSUE}" \
+      >/dev/null 2>&1 || true
   fi
 fi
 
@@ -441,6 +583,44 @@ if [ -n "$DELEGATE" ] && [ -n "$ISSUE_KEY" ]; then
       --summary "delegated to $DELEGATE" \
       ${COMMENT_ID:+--comment "$COMMENT_ID"} >/dev/null 2>&1 || true
   fi
+
+  # A delegation IS a dispatch. G20 and G23 read `handoff_enqueued` and nothing
+  # else emitted it, so a real dispatch read as "no dispatch in this run" and
+  # G20 passed without inspecting anything -- the drafted-never-delivered case
+  # it exists for went green. One action, one event, from the path that does it.
+  # The actor is the dispatcher, which is the agent running this script; if the
+  # writeback half above did not run, ACTOR is not set yet.
+  if [ -f "$TW" ]; then
+    H_ACTOR="${ACTOR:-$(printf '%s' "$AGENT" | tr '[:upper:]' '[:lower:]')}"
+    case "$H_ACTOR" in
+      orchestrator|plan|dev|dev-debug|test|review|finalize|ocr) ;;
+      *) H_ACTOR="human" ;;
+    esac
+    # Name the PR this handoff covers, so H1 can tell "this PR went
+    # somewhere" from "someone dispatched something". A handoff that names
+    # no PR is a routing event and exempts nothing.
+    H_PR="${PR_URL:-}"
+    if [ -z "$H_PR" ]; then
+      H_PR="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
+    fi
+    if [ -n "$H_PR" ]; then
+      H_DATA="{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\", \"pr_url\": \"$H_PR\"}"
+    else
+      H_DATA="{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\"}"
+    fi
+    python3 -I "$TW" emit \
+      --workspace "$WORKSPACE" --phase P6 --actor "$H_ACTOR" \
+      --action handoff_enqueued \
+      --data "$H_DATA" \
+      >/dev/null 2>&1 || true
+  fi
+fi
+
+# The member showing up again closes their own open delegation. Without this
+# the state was set to in_progress and nothing in the sanctioned path ever
+# cleared it, so every later dispatch to that agent was refused forever.
+if [ -n "${ISSUE_KEY:-}" ] && [ -n "${AGENT:-}" ] && [ "$NOTE" -eq 0 ]; then
+  "$CTX" state "$ISSUE_KEY" --agent "$AGENT" --state done >/dev/null 2>&1 || true
 fi
 
 exit 0

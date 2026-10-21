@@ -30,15 +30,27 @@ from pathlib import Path
 ROSTER_TTL = 300  # seconds
 MAX_OUTPUT = 200
 
-VALID_MENTION = re.compile(r"\[@[^\]]*\]\(mention://[^)]*\)")
+# One UUID shape, shared. A mention markdown whose id is not a UUID is not
+# mention markdown at all -- it renders as text and wakes nobody -- so it must
+# not be stripped before bare-@ detection, and it must not count as a target.
+# Two independent notions of "looks like a mention" is exactly how the two
+# disagreed: `targets` sent `0d4f0f3e` to Multica as an agent id while `check`
+# waved through anything inside `mention://`.
+UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+
+VALID_MENTION = re.compile(
+    r"\[@[^\]]*\]\(mention://(?:[a-z]+/(?:%s)|[a-z]+/all)\)" % UUID
+)
 # A mention that actually enqueues work: agent and squad. issue/project are
 # inert links and member/all are notifications, so they do not count as a
 # delegation target.
 WORKING_MENTION = re.compile(
-    r"\[@([^\]]*)\]\(mention://(agent|squad)/([0-9a-fA-F-]+|all)\)"
+    r"\[@([^\]]*)\]\(mention://(agent|squad)/(%s|all)\)" % UUID
 )
 # @ preceded by something that is not a word char, a slash, or another @.
-BARE_AT = re.compile(r"(?<![\w@/])@")
+# ASCII word chars only: `\w` is Unicode, so a CJK character before @ made the
+# lookbehind fail and the mention invisible. Comments in this repo are Chinese.
+BARE_AT = re.compile(r"(?<![A-Za-z0-9_@/])@")
 # An agent/squad name we have not got in the roster: a capitalized token, or a
 # run of CJK. Lowercase prose (@param, @example) is deliberately not matched.
 NAME_TOKEN = re.compile(r"[A-Za-z0-9_-]+|[一-鿿]+")
@@ -156,7 +168,16 @@ def load_roster(force: bool = False, cached_only: bool = False) -> dict:
     except MentionError:
         # A gate must not go dark because the CLI is missing or the network is
         # down. Fall back to whatever roster we have — stale is better than
-        # none — and let the name-shape heuristic cover the rest.
+        # none — and let the name-shape heuristic cover the rest. The comment
+        # always said this; the body returned an empty roster and threw the
+        # cached one away.
+        try:
+            stale = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            stale = None
+        if isinstance(stale, dict) and "agents" in stale:
+            stale.setdefault("squads", [])
+            return stale
         return {
             "fetched_at": 0.0,
             "agents": [],
@@ -241,21 +262,26 @@ def find_entry(roster: dict, kind: str | None, name: str) -> tuple[str, dict]:
     if kind in (None, "squad"):
         pools.append(("squad", list(roster.get("squads", []))))
 
+    # Collect every candidate before deciding, exact or not. Returning the
+    # first exact match meant two live records sharing a name resolved to
+    # whichever the server listed first: `mention agent Dev` handed out one
+    # UUID, `post-comment --delegate Dev` accepted a body naming the other,
+    # and nothing said the name was not unique. `scripts/sync-agents.py`
+    # refuses a duplicated live name for the same reason.
+    exact: list[tuple[str, dict]] = []
+    loose: list[tuple[str, dict]] = []
     for k, pool in pools:
         for e in pool:
             if e["name"] == want:
-                return k, e
+                exact.append((k, e))
+            elif e["name"].lower() == want.lower():
+                loose.append((k, e))
 
-    matches: list[tuple[str, dict]] = []
-    for k, pool in pools:
-        for e in pool:
-            if e["name"].lower() == want.lower():
-                matches.append((k, e))
-
+    matches = exact or loose
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
-        listing = ", ".join(f"{k}:{e['name']}" for k, e in matches)
+        listing = ", ".join(f"{k}:{e['name']}={e.get('id', '?')}" for k, e in matches)
         raise MentionError(f"name {want!r} is ambiguous ({listing})")
 
     known = ", ".join(all_names(roster)) or "(none)"
@@ -280,7 +306,10 @@ def _boundary(rest_after: str) -> bool:
     if not rest_after:
         return True
     c = rest_after[0]
-    if c.isalnum() or c in "_-":
+    # ASCII only. `isalnum()` is True for CJK, which made `@Dev中文` read as one
+    # long name that no roster holds -- reported by nobody. A CJK character
+    # ends an ASCII name; a CJK name is matched as its own run by NAME_TOKEN.
+    if (c.isascii() and c.isalnum()) or c in "_-":
         return False
     if c == "/":
         return False
@@ -413,7 +442,7 @@ def usage() -> str:
         "  mention check <file|->     fail if the body has a bare @Name\n"
         "  mention check --cached F   same, never touching the multica CLI\n"
         "  mention targets <file|->   agent/squad targets a body would enqueue\n"
-        "  mention uuid <name>        print just the UUID\n"
+        "  mention uuid [--cached] <name>  print just the UUID\n"
         "  mention json               print the cached roster as JSON"
     )
 
@@ -457,10 +486,19 @@ def main(argv: list[str]) -> int:
             return 0
 
         if op in ("agent", "squad", "uuid"):
+            # `--cached` keeps a caller offline: resolve from whatever roster is
+            # on disk rather than paying a CLI round trip. post-comment's
+            # identity gate runs before every delegation and must not stall on
+            # the network -- and an identity check that needs a login is an
+            # identity check that does not run.
+            cached_only = False
+            while rest and rest[0] == "--cached":
+                cached_only = True
+                rest = rest[1:]
             if not rest:
                 raise MentionError(f"{op} needs a name")
             kind = None if op == "uuid" else op
-            k, entry = find_entry(load_roster(), kind, " ".join(rest))
+            k, entry = find_entry(load_roster(cached_only=cached_only), kind, " ".join(rest))
             print(entry["id"] if op == "uuid" else markdown(k, entry))
             return 0
 

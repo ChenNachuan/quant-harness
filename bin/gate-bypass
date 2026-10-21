@@ -39,7 +39,14 @@ fi
 die() { echo "gate-bypass: $*" >&2; exit 2; }
 refuse() { echo "gate-bypass: $*" >&2; exit 1; }
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
+usage() {
+  # Stop at the first line that is not a header comment. A hardcoded
+  # `sed -n '2,Np'` drifts: three of these printed `set -euo pipefail`,
+  # `HERE=` and `CTX=` as if they were documentation, and one truncated its
+  # own help before the usage block ended.
+  awk 'NR>1 && !/^#/ {exit} NR>1 {sub(/^# ?/,""); print}' "$0"
+  exit 2
+}
 
 # Resolved only where metadata is actually written: the trace half must work
 # without a multica login, so a person can still record an override offline
@@ -67,14 +74,20 @@ EXPIRES=""
 WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
 METADATA=1
 
+# `shift 2` under `set -e` exits 1 when the value is missing. 1 is a verdict
+# here (not granted / not approved), so a usage error read as "refused". Check
+# in the current shell -- `die` inside a command substitution only exits the
+# subshell.
+need_value() { [ $# -ge 2 ] || die "$1 needs a value"; }
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --gate)        GATE="${2:-}"; shift 2 ;;
-    --reason)      REASON="${2:-}"; shift 2 ;;
-    --by)          BY="${2:-}"; shift 2 ;;
-    --evidence)    EVIDENCE="${2:-}"; shift 2 ;;
-    --expires-at)  EXPIRES="${2:-}"; shift 2 ;;
-    --workspace)   WORKSPACE="${2:-}"; shift 2 ;;
+    --gate)        need_value "$@"; GATE="$2"; shift 2 ;;
+    --reason)      need_value "$@"; REASON="$2"; shift 2 ;;
+    --by)          need_value "$@"; BY="$2"; shift 2 ;;
+    --evidence)    need_value "$@"; EVIDENCE="$2"; shift 2 ;;
+    --expires-at)  need_value "$@"; EXPIRES="$2"; shift 2 ;;
+    --workspace)   need_value "$@"; WORKSPACE="$2"; shift 2 ;;
     --no-metadata) METADATA=0; shift ;;
     -h|--help)     usage ;;
     -*)            die "unknown flag: $1" ;;
@@ -85,6 +98,36 @@ done
 [ -n "$ISSUE" ] || die "need an issue key"
 [ -n "$GATE" ]  || die "need --gate (e.g. G3, H3, metadata_complete)"
 [ -n "$BY" ]    || die "need --by (who is authorising this)"
+
+# `--gate` takes a hard check's id (`H3`) or its route name
+# (`metadata_complete`). `live_bypass` matches the recorded string **exactly**,
+# so the two spellings have to be folded into one before anything is written —
+# otherwise `set --gate H3` followed by `clear --gate metadata_complete`
+# revokes nothing while reporting success, and the deadlock this tool exists
+# to break stays in place. A name nothing honours is refused at the door for
+# the same reason: it writes a waiver no gate will ever read.
+GATE_CANON="$(python3 -I - "$HERE/.." "$GATE" <<'PY'
+import pathlib, re, sys
+root, want = pathlib.Path(sys.argv[1]), sys.argv[2]
+alias = {}
+for p in sorted((root / "gates").glob("g*.py")):
+    m = re.search(r'^GATE_ID\s*=\s*"([^"]+)"', p.read_text(encoding="utf-8"), re.M)
+    if m:
+        alias[m.group(1)] = m.group(1)
+try:
+    sys.path.insert(0, str(root))
+    from gates.finalize import HARD_GATE_TO_BOUNCE  # noqa: E402
+    for gid, route in HARD_GATE_TO_BOUNCE.items():
+        alias[gid] = gid
+        alias[route["name"]] = gid
+except Exception:
+    pass
+print(alias.get(want, ""), end="")
+PY
+)" || die "could not resolve the gate name against gates/"
+[ -n "$GATE_CANON" ] \
+  || refuse "--gate $GATE is not a gate this harness knows; use G1..G29, or a hard check id (H1..H7) or its route name"
+GATE="$GATE_CANON"
 
 if [ "$MODE" = "set" ]; then
   [ -n "$REASON" ]   || die "need --reason — an override without one is a hole"
@@ -125,19 +168,47 @@ if [ "$METADATA" -eq 1 ]; then
   MC="$(find_multica)"
   # Metadata is the human-facing copy: someone opening the issue in Multica
   # must be able to see that a gate is currently overridden, without reading
-  # a jsonl file.
-  MARK="$(python3 -I -c '
-import json, sys
-print(json.dumps({
-    "gate": sys.argv[1], "mode": sys.argv[2], "by": sys.argv[3],
-    "reason": sys.argv[4] if len(sys.argv) > 4 else "",
-    "evidence": sys.argv[5] if len(sys.argv) > 5 else "",
-    "expires_at": sys.argv[6] if len(sys.argv) > 6 else "",
-}, ensure_ascii=False))
-' "$GATE" "$MODE" "$BY" "$REASON" "$EVIDENCE" "$EXPIRES")"
+  # a jsonl file. One key, and the value is **every** waiver now in force —
+  # not just this one. It is an upsert, so writing a single object made a
+  # second waiver erase the first from the only place a person looks.
+  #
+  # `bin/mc metadata` exposes no read, so the value is projected back out of
+  # the trace this command has just appended to. The trace is the fact; this
+  # is its snapshot, which is what issue metadata is for.
+  MARK="$(python3 -I - "$WORKSPACE" "$HERE/.." <<'PY'
+import datetime, json, sys
+from pathlib import Path
+ws, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root / "tools"))
+import trace_writer as tw  # noqa: E402
+
+today = datetime.datetime.now(datetime.timezone.utc).date()
+live = {}
+for e in tw.read_trace(tw.trace_path(ws)):
+    if e.get("actor") != tw.HUMAN_ACTOR:
+        continue
+    d = e.get("data") or {}
+    gate = str(d.get("gate") or "")
+    if not gate:
+        continue
+    if e.get("action") == "gate_bypass_set":
+        try:
+            day = datetime.date.fromisoformat(str(d.get("expires_at")))
+        except (TypeError, ValueError):
+            continue
+        if day < today:
+            continue
+        live[gate] = {"by": d.get("by"), "reason": d.get("reason"),
+                      "evidence": d.get("evidence"),
+                      "expires_at": d.get("expires_at")}
+    elif e.get("action") == "gate_bypass_cleared":
+        live.pop(gate, None)
+print(json.dumps(live, ensure_ascii=False, sort_keys=True))
+PY
+)" || die "could not project the live waivers out of the trace"
   if ! "$MC" issue metadata set "$ISSUE" --key gate_bypass --value "$MARK" >/dev/null 2>&1; then
     echo "gate-bypass: recorded in the trace, but metadata write failed" >&2
-    echo "             run: $MC issue metadata set $ISSUE --key gate_bypass --value '<json>'" >&2
+    echo "             run: $MC issue metadata set $ISSUE --key gate_bypass --value $(printf '%q' "$MARK")" >&2
     exit 1
   fi
 fi

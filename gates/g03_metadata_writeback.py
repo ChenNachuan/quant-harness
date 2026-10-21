@@ -16,7 +16,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli  # noqa: E402
+from gates._lib import (  # noqa: E402
+    Case, GateResult, events_with, has, pr_url_written_back, run_cli,
+)
 
 GATE_ID = "G3"
 GATE_NAME = "phase_outputs_written_back"
@@ -31,12 +33,11 @@ def check(events: list[dict], workspace=None) -> GateResult:
     problems: list[str] = []
 
     if prs:
-        pr_urls = {str((e.get("data") or {}).get("url", "")) for e in prs}
-        written = " ".join(
-            f"{(e.get('data') or {}).get('field','')}={(e.get('data') or {}).get('value','')}"
-            for e in writes
-        )
-        if not any(u and u in written for u in pr_urls):
+        # `_lib.pr_url_written_back` owns this question. It used to be answered
+        # here with a substring match on a joined blob, and again in finalize
+        # H3 with a different field filter -- two copies, two answers, and
+        # `/pr/10` vouched for `/pr/1`.
+        if not pr_url_written_back(prs, writes):
             problems.append(
                 "a PR was opened but no writeback carries its URL — the issue record will not show it"
             )
@@ -71,8 +72,17 @@ def self_test() -> list[Case]:
     wb_other = {"action": "writeback", "actor": "dev", "phase": "P7",
                 "data": {"field": "note", "value": "hi", "target": "multica",
                          "issue_id": "QUANT-1"}}
+    wb_ten = {"action": "writeback", "actor": "dev", "phase": "P7",
+              "data": {"field": "pr_url", "value": "https://x/pr/10",
+                       "target": "multica", "issue_id": "QUANT-1"}}
+    wb_comment = {"action": "writeback", "actor": "dev", "phase": "P7",
+                  "data": {"field": "comment", "value": "https://x/pr/1",
+                           "target": "multica", "issue_id": "QUANT-1"}}
     return [
         Case("pr-and-url-written-back", [pr, wb_url], True),
+        # /pr/1 is a prefix of /pr/10. A substring match on a joined blob
+        # let one PR's URL vouch for another's; that is the #201 collision.
+        Case("pr-url-collision-is-not-a-writeback", [pr, wb_ten], False),
         Case("pr-without-url-writeback", [pr, wb_other], False),
         Case("code-without-any-writeback", [code], False),
         Case("analysis-writeback-only", [wb_other], True),

@@ -1,4 +1,7 @@
 name: plan
+# This seat's gates. The shared prefix lists all 29 for everybody;
+# ownership is the per-role claim, so G11 grades this and not the prefix.
+gates: [G16, G17, G23, G25, G28, G29]
 description: Turns an issue into an executable iteration plan — delivery mode, dependency topology, acceptance criteria, and the knowledge it depends on.
 instructions: instructions.md
 

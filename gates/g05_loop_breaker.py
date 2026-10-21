@@ -6,8 +6,20 @@ hides the fact that something is structurally wrong. Three strikes on one
 operation, or more than three fix-iterations on one task, forces an
 `escalate_request` to a human.
 
-Refuses: same operation failed ≥3 times with no escalate_request ·
-iteration_completed rounds > 3.
+The escalate has to be about *these* failures. An `escalate_request` raised at
+the start of a run — for a downed runner, say — used to switch the limits off
+for good, and everything that burned turns afterwards was invisible. An
+escalate now covers only the failures it was raised against: it must come at or
+after the moment the limit was reached, not before it.
+
+`retry_attempt.attempt` is what the emitter claimed; the count of events is
+what happened. The claim is read only when it is a real integer (the same cut
+`tools/trace_writer.py` applies at emit time) — `true` is not attempt 1, and a
+malformed claim must not crash the gate that grades it.
+
+Refuses: same operation failed ≥3 times with no escalate_request at or after
+the limit · iteration_completed rounds > 3 with no escalate_request at or
+after the limit.
 """
 
 from __future__ import annotations
@@ -30,9 +42,44 @@ MAX_ATTEMPTS_PER_OPERATION = 3
 MAX_ITERATION_ROUNDS = 3
 
 
+def _seq_of(e: dict):
+    s = e.get("seq")
+    return s if isinstance(s, int) and not isinstance(s, bool) else None
+
+
+def _claimed_attempt(e: dict):
+    """The emitter's claim, but only when it is a real positive integer.
+
+    `tools/trace_writer.py` refuses a bool or a non-int here at emit time, so a
+    trace that carries one is either hand-edited or from before that check.
+    Either way it is not a strike count -- and `max()` over a mixed list was
+    raising TypeError, which killed the whole gate instead of ruling on it.
+    """
+    raw = (e.get("data") or {}).get("attempt")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return 0
+    return raw
+
+
+def _escalated_at_or_after(events: list[dict], limit_seq) -> bool:
+    """Is there an escalate raised at the moment these failures hit the limit?
+
+    `limit_seq` is the seq of the event that reached the limit. An escalate
+    before it was about something else and does not excuse these.
+    """
+    if limit_seq is None:
+        # No ordering in the trace: fall back to "an escalate exists", which is
+        # what a legacy shape can support.
+        return has(events, "escalate_request")
+    for e in events_with(events, "escalate_request"):
+        s = _seq_of(e)
+        if s is not None and s >= limit_seq:
+            return True
+    return False
+
+
 def check(events: list[dict], workspace=None) -> GateResult:
     problems: list[str] = []
-    escalated = has(events, "escalate_request")
 
     by_op: dict[str, list[dict]] = defaultdict(list)
     for e in events_with(events, "retry_attempt"):
@@ -42,21 +89,31 @@ def check(events: list[dict], workspace=None) -> GateResult:
     for op, attempts in sorted(by_op.items()):
         # `attempt` is what the emitter claimed; the count of events is what
         # happened. Disagreement is itself suspicious and reported.
-        claimed = max(((a.get("data") or {}).get("attempt") or 0)
-                      for a in attempts)
-        n = max(len(attempts), int(claimed or 0))
-        if n >= MAX_ATTEMPTS_PER_OPERATION and not escalated:
+        claimed = max((_claimed_attempt(a) for a in attempts), default=0)
+        n = max(len(attempts), claimed)
+        if n < MAX_ATTEMPTS_PER_OPERATION:
+            continue
+        ordered = sorted(attempts, key=lambda e: (_seq_of(e) is None, _seq_of(e) or 0))
+        limit = ordered[min(MAX_ATTEMPTS_PER_OPERATION, len(ordered)) - 1]
+        if not _escalated_at_or_after(events, _seq_of(limit)):
             problems.append(
                 f"operation {op!r} was attempted {n} times "
-                f"(limit {MAX_ATTEMPTS_PER_OPERATION}) with no escalate_request"
+                f"(limit {MAX_ATTEMPTS_PER_OPERATION}) with no escalate_request "
+                f"at or after the limit"
             )
 
     rounds = events_with(events, "iteration_completed")
-    if len(rounds) > MAX_ITERATION_ROUNDS and not escalated:
-        problems.append(
-            f"{len(rounds)} iteration_completed rounds (limit {MAX_ITERATION_ROUNDS}) "
-            f"with no escalate_request"
-        )
+    if len(rounds) > MAX_ITERATION_ROUNDS:
+        ordered = sorted(rounds, key=lambda e: (_seq_of(e) is None, _seq_of(e) or 0))
+        # The limit is *reached* on the MAX-th round; the escalate is the
+        # decision that event forces. Rounds after it are the ones it permits.
+        limit = ordered[MAX_ITERATION_ROUNDS - 1]
+        if not _escalated_at_or_after(events, _seq_of(limit)):
+            problems.append(
+                f"{len(rounds)} iteration_completed rounds "
+                f"(limit {MAX_ITERATION_ROUNDS}) with no escalate_request at or "
+                f"after the limit"
+            )
 
     if problems:
         return GateResult(
@@ -69,7 +126,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
     return GateResult(
         gate=GATE_ID, passed=True,
         evidence=f"{len(by_op)} operation(s), {len(rounds)} round(s), "
-                 f"escalated={escalated}",
+                 f"escalate_request in the trace"
+        if has(events, "escalate_request")
+        else f"{len(by_op)} operation(s), {len(rounds)} round(s), within limits",
     )
 
 

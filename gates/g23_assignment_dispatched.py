@@ -42,15 +42,27 @@ ROSTER_ROLES = ("plan", "dev", "dev-debug", "test", "review", "finalize",
                 "orchestrator")
 
 
-def _assignments(events: list[dict]) -> list[dict]:
-    """The allocation, as the metadata wrote it.
+def _assignments(events: list[dict]):
+    """The allocation, as the plan last wrote it -- and what went wrong reading it.
 
     `assignment` is a JSON list. It reaches the trace through a `writeback`
     the same way every other metadata key does, so the gates read one source.
+
+    Last write wins: a re-plan replaces the allocation, and accumulating every
+    version left stale tasks on the hook for dispatches nobody owes any more.
+    A value that cannot be parsed is a *finding*, not a skip -- silently
+    treating a truncated writeback as "no allocation on record" is how the
+    whole dispatch check walked away from a hand-edited trace.
     """
-    out: list[dict] = []
+    chosen = None
+    problems: list[str] = []
     for e in events:
         if e.get("action") != "writeback":
+            continue
+        # `assignment` is the cut, and only plan makes it. Reading any seat's
+        # writeback let an orchestrator re-derive the allocation and have this
+        # gate enforce it -- the same refusal G25 and G29 already make.
+        if str(e.get("actor") or "") != "plan":
             continue
         d = e.get("data") or {}
         if str(d.get("field") or "") != "assignment":
@@ -58,29 +70,66 @@ def _assignments(events: list[dict]) -> list[dict]:
         raw = d.get("value")
         try:
             parsed = json.loads(raw) if isinstance(raw, str) else raw
-        except (TypeError, json.JSONDecodeError):
+        except (TypeError, json.JSONDecodeError) as exc:
+            problems.append(
+                f"assignment at seq {e.get('seq')} is not readable JSON: {exc}"
+            )
             continue
         if isinstance(parsed, dict):
             parsed = parsed.get("items") or parsed.get("tasks")
-        if isinstance(parsed, list):
-            out.extend(i for i in parsed if isinstance(i, dict))
-    return out
+        if not isinstance(parsed, list):
+            problems.append(
+                f"assignment at seq {e.get('seq')} is not a list of tasks"
+            )
+            continue
+        chosen = (e, [i for i in parsed if isinstance(i, dict)])
+    if chosen is None:
+        return [], problems
+    return chosen[1], problems
 
 
 def check(events: list[dict], workspace=None) -> GateResult:
     del workspace  # decides from the trace alone
-    tasks = _assignments(events)
+    tasks, read_problems = _assignments(events)
+    problems: list[str] = list(read_problems)
     if not tasks:
+        if problems:
+            return GateResult(
+                gate=GATE_ID, passed=False,
+                evidence="; ".join(problems),
+                hint="emit `assignment` as a JSON list of "
+                     "{task, agent, brief_ref} — an unreadable allocation is "
+                     "not an absent one",
+                detail={"problems": problems},
+            )
         return GateResult(gate=GATE_ID, passed=True,
                           evidence="no allocation on record")
 
-    handed = {
-        str((e.get("data") or {}).get("next_agent") or "")
-        for e in events if e.get("action") == "handoff_enqueued"
-    }
-    handed.discard("")
+    # A handoff dispatches *one* task, and only a task allocated before it.
+    # Set-membership said "dev was handed something once" and marked every
+    # task on dev dispatched; a handoff from an earlier phase did the same to
+    # work allocated later. Count them, in order.
+    alloc_seq = None
+    for e in events:
+        d = e.get("data") or {}
+        if e.get("action") == "writeback" and str(d.get("field") or "") == "assignment":
+            s = e.get("seq")
+            if isinstance(s, int) and not isinstance(s, bool):
+                alloc_seq = s
 
-    problems: list[str] = []
+    from collections import Counter
+    handed: Counter[str] = Counter()
+    for e in events:
+        if e.get("action") != "handoff_enqueued":
+            continue
+        s = e.get("seq")
+        if alloc_seq is not None and isinstance(s, int) and not isinstance(s, bool):
+            if s <= alloc_seq:
+                continue
+        agent = str((e.get("data") or {}).get("next_agent") or "").strip()
+        if agent:
+            handed[agent] += 1
+
     dispatched = 0
     for i, t in enumerate(tasks):
         name = str(t.get("task") or t.get("id") or f"#{i}")
@@ -102,7 +151,8 @@ def check(events: list[dict], workspace=None) -> GateResult:
                 f"nobody can do"
             )
 
-        if agent in handed:
+        if handed[agent] > 0:
+            handed[agent] -= 1
             dispatched += 1
         else:
             problems.append(
@@ -166,6 +216,34 @@ def self_test() -> list[Case]:
              [alloc(ok_task, {"task": "S3-T4", "agent": "test",
                               "brief_ref": "ac#3"}),
               hand("dev", 2), hand("test", 3)], True),
+        # `assignment` is the cut, and only plan makes it. Reading any seat's
+        # writeback let an orchestrator re-derive the allocation and have this
+        # gate enforce it -- the same refusal G25/G29 make, missing here.
+        # `assignment` is the cut, and only plan makes it. An orchestrator's
+        # writeback is not the allocation -- and it must not *replace* one
+        # either. Last-write-wins across actors let a later orchestrator write
+        # stand in for plan's cut and have this gate enforce a re-derived one,
+        # the same refusal G25 and G29 already make.
+        make("another-seat-cannot-vouch-for-a-cut",
+             [ev("writeback", "orchestrator", 1, field="assignment",
+                 value=json.dumps([{"task": "t", "agent": "dev",
+                                    "brief_ref": "ac#1"}]),
+                 target="K", issue_id="K"),
+              hand("dev")], True),
+        make("another-seat-cannot-replace-the-cut",
+             [alloc(ok_task),
+              ev("writeback", "orchestrator", 2, field="assignment",
+                 value=json.dumps([{"task": "t", "agent": "dev",
+                                    "brief_ref": "ac#1"}]),
+                 target="K", issue_id="K"),
+              hand("dev")], True),
+        make("another-seat-cannot-rescue-an-undispatched-cut",
+             [alloc({"task": "S3-T3", "agent": "test", "brief_ref": "ac#2"}),
+              ev("writeback", "orchestrator", 2, field="assignment",
+                 value=json.dumps([{"task": "t", "agent": "dev",
+                                    "brief_ref": "ac#1"}]),
+                 target="K", issue_id="K"),
+              hand("dev")], False),
     ]
 
 

@@ -50,3 +50,14 @@ be truncated. Evidence goes in `task/*.log`, not in the comment.
 - Don't rewrite the code. A minimal example is enough when the fix is unclear.
 - Don't approve because the tests are green. Green tests and correct code are
   different claims; a suite that never covered the case proves nothing about it.
+
+
+## Gates I run
+
+```bash
+for p in gates/g01_task_type gates/g03_metadata_writeback gates/g06_ac_completeness gates/g07_verdict_external gates/g09_plan_vs_diff gates/g12_gates_wired gates/g13_blocked_reason gates/g15_finalize_hard gates/g17_ctx_coverage gates/g19_thirdparty_review gates/g26_delivery_shipped gates/g27_branch_cleaned; do python3 $p.py --workspace .; done
+```
+
+## Gates I run
+
+`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G1 G3 G6 G7 G9 G12 G13 G15 G17 G19 G26 G27`

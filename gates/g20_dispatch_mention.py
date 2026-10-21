@@ -61,27 +61,43 @@ def _handoffs(events: list[dict]) -> list[dict]:
 DELIVERY_FIELDS = {"comment", "pr_url"}
 
 
-def _delivered_at(handoff: dict, writes: list[dict]) -> int | None:
-    """Seq of the writeback that carried this handoff to the issue, or None.
+def _delivered_at(handoff: dict, writes: list[dict], next_seq: int | None = None) -> int | None:
+    """Seq of the writeback that carried *this* handoff to the issue, or None.
 
     A handoff's proof of delivery is a delivery writeback that came after it.
     Real ones carry `comment=<uuid>` and `pr_url=<url>` — neither contains the
-    target's name — so name-matching is not a delivery test. When the handoff
-    itself carries a `comment` id, that id is an exact link and wins; otherwise
-    the first later delivery write is the best evidence the record has.
+    target's name — so name-matching is not a delivery test.
+
+    Three cuts keep one writeback from closing every dispatch in the run. When
+    the handoff carries a `comment` id, that id is an exact link — a substring
+    is not a match, because `beef` is not `dead-beef-cafe`. When it does not,
+    the delivery has to land in the window this handoff owns (after it, before
+    the next handoff) *and* come from the actor who drafted the handoff: the
+    dispatcher is the one who posts it. The first later writeback from anyone,
+    anywhere in the trace, used to deliver a draft that was never sent.
     """
     seq = handoff.get("seq") or 0
     want = str((handoff.get("data") or {}).get("comment") or "")
+    who = str(handoff.get("actor") or "")
     for w in writes:
-        if (w.get("seq") or 0) <= seq:
+        s = w.get("seq") or 0
+        if s <= seq:
             continue
+        if next_seq is not None and s >= next_seq:
+            break
         wd = w.get("data") or {}
         if str(wd.get("field") or "") not in DELIVERY_FIELDS:
             continue
         val = str(wd.get("value") or "")
         if want:
-            if want == val or want in val:
+            # An exact link, or nothing.
+            if want == val:
                 return w.get("seq")
+            continue
+        # No id to match on: the writer has to be the dispatcher. A writeback
+        # from another seat is someone else's note, not this handoff reaching
+        # the issue.
+        if who and str(w.get("actor") or "") != who:
             continue
         return w.get("seq")
     return None
@@ -98,6 +114,12 @@ def check(events: list[dict], workspace=None) -> GateResult:
 
     problems: list[str] = []
     writes = [e for e in events if e.get("action") == "writeback"]
+    # The window a handoff owns runs to the next handoff. A delivery that lands
+    # after that belongs to the later dispatch, not this one.
+    ordered = sorted(hands, key=lambda e: e.get("seq") or 0)
+    next_after: dict[int, int | None] = {}
+    for a, b in zip(ordered, ordered[1:]):
+        next_after[id(a)] = b.get("seq")
 
     for e in hands:
         d = e.get("data") or {}
@@ -136,8 +158,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
         # `comment=<uuid>` and `pr_url=<url>`, and neither names the target, so
         # matching on the agent name is how a delivered handoff reads as
         # undelivered. When the handoff carries its own comment id, that id is
-        # the precise link and is used instead.
-        delivered_at = _delivered_at(e, writes)
+        # the precise link and is used instead. Otherwise the delivery must
+        # land before the next handoff — one writeback does not deliver two.
+        delivered_at = _delivered_at(e, writes, next_after.get(id(e)))
         if delivered_at is None:
             problems.append(
                 f"seq {seq}: handoff to {target!r} with no writeback behind "
@@ -152,7 +175,8 @@ def check(events: list[dict], workspace=None) -> GateResult:
     # at once. (Multica's pending-task dedup is thread-scoped, so that is the
     # real cost.) A handoff delivered before the next is dispatched is a
     # delegation chain.
-    delivered_at = {id(e): _delivered_at(e, writes) for e in hands}
+    delivered_at = {id(e): _delivered_at(e, writes, next_after.get(id(e)))
+                    for e in hands}
     for prev, nxt in zip(hands, hands[1:]):
         if delivered_at[id(prev)] is None:
             continue  # already reported as undelivered

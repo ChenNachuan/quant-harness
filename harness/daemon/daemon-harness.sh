@@ -226,26 +226,31 @@ prune_old_versions() {
 
 PLUGIN_DIRS=()
 
+# The row format has one parser: scripts/component-rows.sh. It used to be
+# split here, in scripts/verify.sh §5 and in .github/workflows/ci.yml -- three
+# copies that agreed until they did not, and the disagreement drops a component
+# silently. `-` means empty and build-cmd may itself contain `|`; that shape is
+# the parser's business now, not three callers'.
+ROW_PARSER="${HARNESS_ROOT}/scripts/component-rows.sh"
+if [[ ! -f "$ROW_PARSER" ]]; then
+  echo "daemon-harness: required file missing: $ROW_PARSER" >&2
+  exit 1
+fi
+
 if [[ -f "$COMPONENTS_FILE" ]]; then
-  while IFS= read -r row || [[ -n "$row" ]]; do
-    row="${row%%$'\r'}"
-    [[ -z "${row// /}" || "$row" == \#* ]] && continue
-
-    IFS='|' read -r name repo ref plugin_subpath build_cmd <<<"$row"
-    name="$(echo "$name" | xargs)"
-    repo="$(echo "$repo" | xargs)"
-    ref="$(echo "$ref" | xargs)"
-    plugin_subpath="$(echo "$plugin_subpath" | xargs)"
-    [[ "$repo" == "-" ]] && repo=""
-    [[ "$ref" == "-" ]] && ref=""
-    [[ "$plugin_subpath" == "-" ]] && plugin_subpath=""
-    [[ "$build_cmd" == "-" ]] && build_cmd=""
-
-    if [[ -z "$name" || -z "$repo" || -z "$ref" ]]; then
-      warn "skipping malformed row: $row"
-      continue
-    fi
-
+  # Read the parse first and honour its exit status. `while … done < <(parser)`
+  # swallows a non-zero exit: the loop just sees EOF and finishes cleanly, so a
+  # malformed row used to truncate the component list at that point and the run
+  # still reported success -- strictly worse than the old warn-and-skip. A row
+  # the parser refuses is a row the daemon must not silently lose.
+  ROW_TMP="$(mktemp)"
+  if ! "$ROW_PARSER" "$COMPONENTS_FILE" > "$ROW_TMP"; then
+    rm -f "$ROW_TMP"
+    echo "daemon-harness: _COMPONENTS has a malformed row; refusing to assemble a partial component set" >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r name repo ref plugin_subpath build_cmd || [[ -n "$name" ]]; do
+    [[ -z "${name// /}" ]] && continue
     if ! sha="$(resolve_sha "$repo" "$ref")" || [[ -z "$sha" ]]; then
       warn "component ${name}: cannot resolve ${repo}@${ref}; skipping"
       record_component "$name" "" "degraded" "cannot resolve ${repo}@${ref}" ""
@@ -297,7 +302,8 @@ if [[ -f "$COMPONENTS_FILE" ]]; then
 
     record_component "$name" "$sha" "ok" "" "$plugin_subpath"
     log "component ${name} ready at ${sha}"
-  done < "$COMPONENTS_FILE"
+  done < "$ROW_TMP"
+  rm -f "$ROW_TMP"
 else
   log "no _COMPONENTS file; assembling nothing"
 fi
@@ -340,19 +346,41 @@ if [[ -d "$BIN_SRC" ]]; then
   # changes, which is why the trampolines are thin and the logic lives beside
   # them rather than inside a file that grows.
   cp -R "$BIN_SRC/." "$BIN_DST/"
-  chmod +x "$BIN_DST/ctx" "$BIN_DST/mention" "$BIN_DST/post-comment" \
-           "$BIN_DST/orch-reconcile" "$BIN_DST/plan-intake" \
-           "$BIN_DST/gate-bypass" \
-           "$BIN_DST/prod-approve" \
-           "$BIN_DST/third-party-review" \
-           "$BIN_DST/mc" 2>/dev/null || true
+  # Each trampoline is named and required. `chmod … || die "trampoline chmod failed — a renamed or missing bin/ entry must not report success"` used
+  # to swallow a rename or an omission: assembly still reported success while
+  # `hooks/guard-mention.sh` could no longer spawn `../bin/mention`, and only
+  # the post-copy check in verify.sh (which runs in CI, not in production)
+  # would have noticed.
+  for _t in ctx mention post-comment orch-reconcile plan-intake \
+            gate-bypass prod-approve third-party-review mc; do
+    if [[ ! -f "${BIN_DST}/${_t}" ]]; then
+      echo "daemon-harness: bin trampoline missing: ${_t}" >&2
+      exit 1
+    fi
+    chmod +x "${BIN_DST}/${_t}"
+  done
 fi
 
-if [[ -d "$HOOKS_SRC" ]]; then
-  mkdir -p "$HOOKS_DST"
-  cp -R "$HOOKS_SRC/." "$HOOKS_DST/"
-  chmod +x "$HOOKS_DST"/*.sh 2>/dev/null || true
+# The two hooks are a hard prerequisite for writing settings.json, not a
+# best-effort extra. They used to be copied inside `if [[ -d "$HOOKS_SRC" ]]`
+# with the chmod error swallowed, while settings.json a few lines below was
+# written unconditionally pointing at $HOOKS_DST/guard-mention.sh and
+# $HOOKS_DST/require-context.sh. A run could then start with both enforcement
+# hooks dark — the mention gate and the workflow-completeness gate — while
+# assembly reported "assembly complete".
+if [[ ! -d "$HOOKS_SRC" ]]; then
+  echo "daemon-harness: required tree missing: $HOOKS_SRC" >&2
+  exit 1
 fi
+mkdir -p "$HOOKS_DST"
+cp -R "$HOOKS_SRC/." "$HOOKS_DST/"
+for _h in guard-mention.sh require-context.sh guard-command.py; do
+  if [[ ! -f "${HOOKS_DST}/${_h}" ]]; then
+    echo "daemon-harness: required hook missing: ${_h}" >&2
+    exit 1
+  fi
+  chmod +x "${HOOKS_DST}/${_h}"
+done
 
 if [[ -d "$SCHEMAS_SRC" ]]; then
   mkdir -p "$SCHEMAS_DST"
@@ -364,12 +392,37 @@ fi
 # rug out from under a run that is mid-flight. __pycache__ is dropped rather
 # than shipped: a stale .pyc beside a newer .py is a debugging tax, and the
 # gates are small enough to re-import cold.
+#
+# `required` is not decoration. A missing `gates/`, `tools/`, `prompts/`,
+# `rules/` or `templates/` tree used to return success and leave a workspace
+# with no gates at all — the QUANT-18 shape the comment below names, where the
+# agent does not stop, it invents. These trees are runtime contracts; their
+# absence is a failed assembly.
 copy_tree() {
-  local src="$1" dst="$2"
-  [[ -d "$src" ]] || return 0
-  mkdir -p "$dst"
-  cp -R "$src/." "$dst/"
-  find "$dst" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+  local src="$1" dst="$2" required="${3:-1}"
+  if [[ ! -d "$src" ]]; then
+    if [[ "$required" == "1" ]]; then
+      echo "daemon-harness: required tree missing: $src" >&2
+      return 1
+    fi
+    return 0
+  fi
+  local stage="${dst}.new.$$"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  cp -R "$src/." "$stage/"
+  find "$stage" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
+  # Swap rather than overwrite in place. `cp -R` truncates each destination
+  # file before writing it, so a run importing mid-copy can read half a gate —
+  # the opposite of the "cannot pull the rug out from under a run" guarantee.
+  # It also never prunes: a gate renamed upstream stayed in the assembled tree
+  # and was still imported by G11/G12, which then reported owners the current
+  # prompt no longer cites. Staging and swapping fixes both.
+  local old="${dst}.old.$$"
+  rm -rf "$old"
+  [[ -e "$dst" ]] && mv "$dst" "$old"
+  mv "$stage" "$dst"
+  rm -rf "$old"
 }
 copy_tree "$PROMPTS_SRC" "$PROMPTS_DST"
 copy_tree "$TOOLS_SRC" "$TOOLS_DST"
@@ -377,11 +430,31 @@ copy_tree "$GATES_SRC" "$GATES_DST"
 copy_tree "$RULES_SRC" "$RULES_DST"
 copy_tree "$TEMPLATES_SRC" "$TEMPLATES_DST"
 
+# The template reader. `gates/contract.py` and the four prompt-wiring gates
+# (G11, G12, G21, G22) load `scripts/sync-agents.py` at runtime by path, and
+# `_prefix.core.md` tells every role to run `contract.py --phase pre` before it
+# starts. Without this file that call dies with `template reader failed` and no
+# run can begin. Only this one script: copying all of `scripts/` would drag
+# `verify.sh` into the runtime root.
+mkdir -p "${WORKSPACES_DIR}/scripts"
+if [[ ! -f "${HARNESS_ROOT}/scripts/sync-agents.py" ]]; then
+  echo "daemon-harness: required file missing: ${HARNESS_ROOT}/scripts/sync-agents.py" >&2
+  exit 1
+fi
+cp "${HARNESS_ROOT}/scripts/sync-agents.py" "${WORKSPACES_DIR}/scripts/sync-agents.py"
+
 # `gates/contract.py` resolves agents/<name>/contract.yaml relative to the
-# gate's parent, so the contracts have to travel with the gates. Only the
-# contracts: agent.yaml and instructions.md are templates for sync-agents.py
-# to push, not runtime state, and copying them would leave a second copy of
-# the prompt in the assembled root.
+# gate's parent, so the contracts have to travel with the gates — and so do
+# `agent.yaml` and `instructions.md`.
+#
+# The earlier note here called those two "templates for sync-agents.py to push,
+# not runtime state". That was the bug, not the rule. `gates/_lib.iter_agent_dirs()`
+# only returns a directory holding an `agent.yaml`, and `assemble_prompt()` reads
+# `instructions.md` on top of it. With only contract.yaml shipped, those gates
+# saw zero roles: G21 reported success while measuring 0B of prompt, G22
+# reported "0 role(s), every contract present and called", and G11 reported
+# every owner as having no prompt. Four gates were measuring the wrong tree and
+# calling it a pass. They are runtime state, so they ship.
 if [ -d "${AGENTS_SRC}" ]; then
   mkdir -p "${WORKSPACES_DIR}/agents"
   for _c in "${AGENTS_SRC}"/*/contract.yaml; do
@@ -389,9 +462,18 @@ if [ -d "${AGENTS_SRC}" ]; then
     _role="$(basename "$(dirname "$_c")")"
     mkdir -p "${WORKSPACES_DIR}/agents/${_role}"
     cp "$_c" "${WORKSPACES_DIR}/agents/${_role}/contract.yaml"
+    for _t in agent.yaml instructions.md; do
+      if [ -f "${AGENTS_SRC}/${_role}/${_t}" ]; then
+        cp "${AGENTS_SRC}/${_role}/${_t}" "${WORKSPACES_DIR}/agents/${_role}/${_t}"
+      fi
+    done
   done
 fi
-chmod +x "$TOOLS_DST"/trace_writer.py "$GATES_DST"/*.py 2>/dev/null || true
+chmod +x "$TOOLS_DST"/trace_writer.py "$GATES_DST"/*.py || true
+if [[ ! -x "$TOOLS_DST/trace_writer.py" ]]; then
+  echo "daemon-harness: tools/trace_writer.py is not executable in the assembled root" >&2
+  exit 1
+fi
 
 # quant-context.env is the single place a tool learns where the issue contexts
 # live and which multica binary to call. Written at assembly time so a tool
@@ -407,8 +489,24 @@ chmod +x "$TOOLS_DST"/trace_writer.py "$GATES_DST"/*.py 2>/dev/null || true
   echo "QUANT_PROMPTS='${PROMPTS_DST}'"
   echo "QUANT_RULES='${RULES_DST}'"
   echo "QUANT_TEMPLATES='${TEMPLATES_DST}'"
-  if command -v multica >/dev/null 2>&1; then
-    echo "MULTICA_BIN='$(command -v multica)'"
+  # Which multica binary answers "who am I". This line used to be written only
+  # when `multica` happened to be on the PATH of whatever ran setup — the very
+  # assumption the comment above says this file exists to avoid. A minimal-PATH
+  # daemon assembled successfully and silently disabled the human-proxy verbs:
+  # `bin/mc.py:identity_binary()` treats a missing entry as a refusal and has
+  # no fallback. Look harder, and say so loudly when the lookup misses rather
+  # than omitting the line and leaving the next tool to fail mysteriously.
+  _mc_bin="${MULTICA_BIN:-}"
+  if [[ -z "$_mc_bin" ]]; then
+    _mc_bin="$(command -v multica 2>/dev/null || true)"
+  fi
+  if [[ -n "$_mc_bin" && -x "$_mc_bin" ]]; then
+    echo "MULTICA_BIN='${_mc_bin}'"
+  else
+    echo "MULTICA_BIN=''"
+    echo "daemon-harness: no multica binary found (looked at \$MULTICA_BIN and PATH) —" >&2
+    echo "  the human-proxy verbs (issue-create without --parent, gate-bypass's" >&2
+    echo "  identity check) will refuse until this file names one." >&2
   fi
 } | atomic_write "$QUANT_ENV_DST"
 
@@ -419,7 +517,19 @@ chmod +x "$TOOLS_DST"/trace_writer.py "$GATES_DST"/*.py 2>/dev/null || true
 # absolute path is one less thing to get wrong when the daemon's environment
 # differs from ours. @HOOKS_DIR@ is the only token in the template.
 if [[ -f "$SETTINGS_SRC" ]]; then
-  sed "s|@HOOKS_DIR@|${HOOKS_DST}|g" "$SETTINGS_SRC" | atomic_write "$SETTINGS_DST"
+  # Render through python, not `sed`. The path is spliced into a JSON string
+  # literal, and `sed` interprets `&`, `|` and `\` in its replacement while
+  # doing nothing about `"` — a workspaces root containing any of those gave a
+  # wrong hook path or outright invalid JSON, and Claude drops a settings file
+  # it cannot parse, silently unwiring both hooks. `json.loads` on the result
+  # is the check: refuse to write a settings file that is not valid JSON.
+  python3 -I - "$SETTINGS_SRC" "$HOOKS_DST" <<'PY' | atomic_write "$SETTINGS_DST"
+import json, sys
+src, hooks = sys.argv[1], sys.argv[2]
+text = open(src, encoding="utf-8").read().replace("@HOOKS_DIR@", hooks)
+json.loads(text)  # raises rather than writing a settings file Claude will drop
+sys.stdout.write(text)
+PY
 fi
 
 if [[ -f "$ENV_SRC" ]]; then

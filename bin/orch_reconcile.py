@@ -24,7 +24,7 @@ Subcommands map to the orchestrator's wake checklist:
 
     reconcile-mr-merged      an MR merged out there -> write the sha back,
                              dispatch finalize. The workhorse.
-    maybe-dispatch-next-dev  dependency topology -> the next dev to wake
+    compute-next-iteration    dependency topology -> the next iteration to wake
     maybe-dispatch-finalize  everything merged -> dispatch finalize
     stuck-scan               an in-flight run went quiet -> poke it
     finalize-stale-scan      finalize kept failing -> make it visible
@@ -41,7 +41,6 @@ import argparse
 import json
 import os
 import re
-import os
 import subprocess
 import tempfile
 import sys
@@ -86,6 +85,8 @@ META_MERGE_SHA = "merge_commit_sha"
 META_MR_ENTRIES = "mr_entries"
 META_ITER_PLAN = "mr_iteration_plan"
 META_FINALIZE_DISPATCH_SHA = "finalize_dispatch_sha"
+#: What the latch holds when the dispatch had no merge sha to name.
+NO_SHA_SENTINEL = "(no-sha)"
 META_FINALIZE_ATTEMPTS = "finalize_dispatch_attempts"
 META_FINALIZE_STALE_LATCH = "finalize_stale_escalated_attempts"
 META_TASK_TYPE = "task_type"
@@ -131,9 +132,13 @@ def finalize_already_dispatched(meta: dict, sha: str) -> bool:
     merged, amended, and merged again, the new sha is a new merge and must be
     dispatched again. A boolean latch would swallow that.
     """
-    if not sha:
-        return False
-    return str(meta.get(META_FINALIZE_DISPATCH_SHA) or "") == str(sha)
+    # An empty sha is a real case, not an absent one: the `terminal_intent`
+    # track (analysis/operation, no merge) and a legacy issue whose sha never
+    # came back both dispatch with nothing to name. Returning False there --
+    # and writing the latch only `if sha:` -- meant that track re-dispatched
+    # finalize on every pass forever. Sentinel it.
+    key = str(sha) if sha else NO_SHA_SENTINEL
+    return str(meta.get(META_FINALIZE_DISPATCH_SHA) or "") == key
 
 
 def compute_next_iteration(iter_plan: list[dict], mr_entries: list[dict]) -> dict | None:
@@ -585,6 +590,11 @@ def action_reconcile_mr_merged(dry: bool) -> dict:
             report["errors"].append(
                 f"{ident}: PR {url} was merged into {base!r} — main is not a "
                 "delivery route; no merge_commit_sha recorded")
+            # Every other write in this path checks `dry` first. This one did
+            # not, so `reconcile-mr-merged --dry-run` still posted a real
+            # Chinese escalation and woke a human to look at a rehearsal.
+            if dry:
+                continue
             add_escalation(
                 iss["id"],
                 "## 结论\n"
@@ -666,12 +676,12 @@ def dispatch_finalize(iid: str, sha: str, metadata: dict, reason: str,
 
     ok = _dispatch_finalize_by_id(iid, sha, reason)
     if ok:
-        if sha:
-            try:
-                set_metadata(iid, META_FINALIZE_DISPATCH_SHA, sha)
-            except ReconcileError as exc:
-                print(f"[dispatch-finalize] sha latch write failed for {iid}: {exc}",
-                      file=sys.stderr)
+        try:
+            set_metadata(iid, META_FINALIZE_DISPATCH_SHA,
+                         str(sha) if sha else NO_SHA_SENTINEL)
+        except ReconcileError as exc:
+            print(f"[dispatch-finalize] sha latch write failed for {iid}: {exc}",
+                  file=sys.stderr)
         # del 清零而非 set 0 —— 让 find_finalize_stale 的 _as_int 直接拿到 0,
         # 也使 metadata 不残留历史噪声。闩和 counter 一起清,
         # 否则残留的 latch 会推迟下一轮升人一个周期。
@@ -694,16 +704,40 @@ def dispatch_finalize(iid: str, sha: str, metadata: dict, reason: str,
     return "failed"
 
 
-def _dispatch_finalize_by_id(iid: str, sha: str, reason: str) -> bool:
-    """发 mention 派 finalize。True = 派成功。"""
+def build_finalize_dispatch(sha: str, reason: str, uuid: str) -> tuple[str, list[str]]:
+    """The close-out dispatch body, and what is wrong with its mention.
+
+    Pure, so the shape can be tested without a roster. `_dispatch_finalize_by_id`
+    used to build the body and probe it with `MENTION_RE.search`, which only
+    answers "is there a mention" — it would happily post a comment carrying
+    TWO mentions (waking two agents in parallel off one dispatch) or one
+    naming a squad (waking nobody a dispatch can talk to). The body goes
+    through `validate_dispatch_mention`, the function written for exactly this
+    and previously called from nowhere but its own self-test.
+    """
     body = (
         f"Merge recorded (`{sha[:12] or 'N/A'}`). Ready for close-out.\n\n"
         f"Reason: {reason}\n\n"
-        "[@Finalize](mention://agent/__FINALIZE_UUID__) please run the hard gates "
+        f"[@Finalize](mention://agent/{uuid}) please run the hard gates "
         "and the AC judgement."
     )
-    body = body.replace("__FINALIZE_UUID__", _resolve_agent_uuid("Finalize") or "")
-    if not MENTION_RE.search(body):
+    return body, validate_dispatch_mention(body, set())
+
+
+def _dispatch_finalize_by_id(iid: str, sha: str, reason: str) -> bool:
+    """发 mention 派 finalize。True = 派成功。"""
+    body, problems = build_finalize_dispatch(sha, reason,
+                                             _resolve_agent_uuid("Finalize") or "")
+    if problems:
+        add_escalation(
+            iid,
+            "## 结论\n"
+            "收口派单失败：mention 形状不对，发出去也叫不醒人。\n\n"
+            f"**问题**：{'; '.join(problems)}\n\n"
+            "**需要你决定**：手工收口，或修正 roster 后重跑 reconcile。",
+            "finalize dispatch mention is unusable: " + "; ".join(problems),
+        )
+        return False
         add_escalation(
             iid,
             "## 结论\n"
@@ -731,10 +765,19 @@ def _resolve_agent_uuid(name: str) -> str | None:
         return None
     if rc != 0 or not isinstance(data, list):
         return None
-    for a in data:
-        if str(a.get("name") or "").lower() == name.lower():
-            return a.get("id")
-    return None
+    # Collect before deciding. Returning the first case-insensitive match woke
+    # whichever record happened to be listed first when a workspace held two
+    # agents under one name, and an archived record -- one no agent runs -- was
+    # a valid target. `bin/mention.find_entry` and `scripts/sync-agents.py`'s
+    # `_index` refuse the same two shapes for the same reason: a name that is
+    # not a name must not resolve.
+    hits = [
+        a for a in data
+        if str(a.get("name") or "").lower() == name.lower() and not a.get("archived_at")
+    ]
+    if len(hits) != 1:
+        return None
+    return hits[0].get("id")
 
 
 def action_stuck_scan(dry: bool, now: float | None = None) -> dict:
@@ -761,12 +804,19 @@ def action_stuck_scan(dry: bool, now: float | None = None) -> dict:
             report.setdefault("skipped", []).append(
                 f"{iss.get('identifier') or iss['id']}: no agent uuid for {target!r}")
             continue
-        add_comment(
+        # A poke that did not land is not a poke. `add_comment` returning
+        # False was ignored and the counter went up anyway -- the very
+        # "looked like it ran, did nothing" failure this module exists to
+        # prevent.
+        if add_comment(
             iss.get("id", ""),
             f"Reconcile: no progress for over {STUCK_AFTER_SEC // 60} minutes. "
             f"[@{target}](mention://agent/{uuid}) please report status or hand off.",
-        )
-        report["poked"] += 1
+        ):
+            report["poked"] += 1
+        else:
+            report.setdefault("errors", []).append(
+                f"{iss.get('identifier') or iss['id']}: poke did not land")
     return report
 
 
@@ -818,6 +868,173 @@ def action_finalize_stale_scan(dry: bool) -> dict:
     return report
 
 
+SNAPSHOT_FIELD = "roadmap_children"
+TRACKER_TYPE_FIELD = "task_type"
+TRACKER_TYPE = "roadmap"
+EXTENT_FIELD = "roadmap_stages"
+
+
+def g28_stage_gaps(stages: dict, known: int) -> list[str]:
+    """G28's own gap rule, not a second copy of it.
+
+    A snapshot producer that re-implements the consumer's predicate is how
+    the two drift: the feed starts writing something the gate cannot judge,
+    and both sides stay green. Borrow the predicate; there is one.
+    """
+    root = Path(__file__).resolve().parent.parent
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    from gates.g28_roadmap_advanced import stage_gaps  # noqa: PLC0415
+    return stage_gaps(stages, known)
+
+
+def roadmap_snapshot(children: dict, known: int | None) -> tuple[dict | None, str | None]:
+    """Pure: `multica issue children` JSON -> the one shape G28 reads.
+
+    Returns `(snapshot, skip_reason)`; exactly one of the two is None.
+
+    The snapshot is `{"stages": {n: [status, ...]}, "known_stages": N}` --
+    the values are child **status** strings, because `stage_gaps` compares
+    them against `DONE_STATUSES`. A snapshot carrying identifiers cannot be
+    judged complete, and the tracker's old hand-written metadata did exactly
+    that (`{"1": [["QUANT-4","done"]], ..., "known": 13}`), which is why the
+    feed could be alive and still unreadable.
+
+    `known` is the highest stage the roadmap defines. It is **not** guessable:
+    `max(observed stages)` would call the highest stage the legitimate end,
+    which is the precise shape that hid QUANT-3 (roadmap defined 13 stages,
+    the chain stopped after S3, nothing looked wrong). An unknown extent is
+    therefore a reason to write nothing, not a number to invent.
+    """
+    if not isinstance(children, dict):
+        return None, "children payload is not an object"
+    if not isinstance(known, int) or isinstance(known, bool) or known < 1:
+        return None, (
+            f"{EXTENT_FIELD} is not a positive integer — the roadmap's extent "
+            f"is a recorded fact, not a guess"
+        )
+    rows = children.get("stages")
+    if not isinstance(rows, list):
+        return None, "children payload has no stages list"
+    stages: dict[int, list[str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            n = int(row.get("stage"))
+        except (TypeError, ValueError):
+            continue
+        statuses: list[str] = []
+        for iss in row.get("issues") or []:
+            if isinstance(iss, dict):
+                statuses.append(str(iss.get("status") or "unknown"))
+        stages[n] = statuses
+    return {"stages": stages, "known_stages": known}, None
+
+
+def _trackers(limit_to: str | None) -> list[dict]:
+    """Roadmap trackers: a parent with `task_type=roadmap`, or one named key."""
+    if limit_to:
+        return [{"id": limit_to, "identifier": limit_to}]
+    found: list[dict] = []
+    for state in ("in_progress", "in_review", "todo", "backlog", "open", "done"):
+        try:
+            found.extend(list_issues(state))
+        except ReconcileError:
+            continue
+    out = []
+    for iss in found:
+        meta = iss.get("metadata") or {}
+        if str(meta.get(TRACKER_TYPE_FIELD) or "") == TRACKER_TYPE:
+            out.append(iss)
+    return out
+
+
+def _extent_for(iss: dict, override: int | None) -> int | None:
+    """Where the roadmap's stage count comes from. Never inferred."""
+    if isinstance(override, int) and not isinstance(override, bool) and override >= 1:
+        return override
+    meta = iss.get("metadata") or {}
+    raw = meta.get(EXTENT_FIELD)
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 1 else None
+
+
+def action_roadmap_scan(dry: bool, tracker: str | None = None,
+                        known_stages: int | None = None) -> dict:
+    """Emit a `roadmap_children` snapshot so G28 has something to read.
+
+    G28 was a dead gate: its docstring admitted no producer wrote
+    `roadmap_children`, so every real run took "no snapshot on record" and
+    passed. A gate that can never fail gives "all green" false confidence.
+
+    The write goes through `bin/mc metadata set`, the one path that lands the
+    fact in both layers at once -- the tracker record and the trace the gates
+    read. Calling `multica issue metadata set` directly, the way this file's
+    other `set_metadata` does, would store the value where G28 never looks.
+    """
+    report = {"action": "roadmap-scan", "trackers": 0, "snapshots": 0,
+              "skipped": 0, "errors": []}
+    for iss in _trackers(tracker):
+        ident = str(iss.get("identifier") or iss.get("id") or "")
+        iid = str(iss.get("id") or ident)
+        known = _extent_for(iss, known_stages)
+        if known is None:
+            report["skipped"] += 1
+            report["errors"].append(
+                f"{ident}: no {EXTENT_FIELD} on record — write "
+                f"`bin/mc metadata set {ident} --key {EXTENT_FIELD} "
+                f"--value <N>` from docs/ROADMAP.md's stage table first"
+            )
+            continue
+        report["trackers"] += 1
+        try:
+            rc, data = run_json([find_multica(), "issue", "children", iid,
+                                 "--output", "json"])
+        except ReconcileError as exc:
+            report["errors"].append(f"{ident}: {exc}")
+            continue
+        if rc != 0 or not isinstance(data, dict):
+            report["errors"].append(f"{ident}: issue children failed rc={rc}")
+            continue
+        snap, skip = roadmap_snapshot(data, known)
+        if snap is None:
+            report["skipped"] += 1
+            report["errors"].append(f"{ident}: {skip}")
+            continue
+        payload = json.dumps(snap, ensure_ascii=False, sort_keys=True)
+        if dry:
+            report["snapshots"] += 1
+            continue
+        if not _mc_metadata_set(iid, SNAPSHOT_FIELD, payload):
+            report["errors"].append(f"{ident}: snapshot write failed")
+            continue
+        report["snapshots"] += 1
+    return report
+
+
+def _mc_metadata_set(issue_id: str, key: str, value: str) -> bool:
+    """Write through bin/mc, so the dual-write sees it. False when it did not land."""
+    for cand in (Path(__file__).resolve().parent / "mc",
+                 Path(__file__).resolve().parent.parent / "bin" / "mc"):
+        if not cand.is_file():
+            continue
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", str(cand), "metadata", issue_id,
+                 "set", key, value],
+                capture_output=True, text=True, timeout=_MULTICA_TIMEOUT,
+                check=False,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
+
+
 def action_maybe_dispatch_finalize(dry: bool) -> dict:
     """Everything that should be closed out, on whichever track applies."""
     report: dict = {"action": "maybe-dispatch-finalize", "scanned": 0,
@@ -837,8 +1054,14 @@ def action_maybe_dispatch_finalize(dry: bool) -> dict:
             continue
         report["ready"] += 1
         report["tracks"][reason] = report["tracks"].get(reason, 0) + 1
+        # The per-pass cap the reconcile path already honours. Without it one
+        # pass over a large `in_review` backlog started an unbounded number of
+        # finalize runs.
+        if report["dispatched"] >= MAX_FINALIZE_DISPATCH:
+            report.setdefault("deferred", []).append(iss.get("identifier") or iss["id"])
+            continue
         sha = meta.get(META_MERGE_SHA) or ""
-        if finalize_already_dispatched(meta, sha) and sha:
+        if finalize_already_dispatched(meta, sha):
             continue
         # 与 reconcile-mr-merged 共用同一派单单点,幂等/累加/清零逻辑只有一处
         outcome = dispatch_finalize(iss["id"], str(sha), meta,
@@ -950,12 +1173,27 @@ def self_test() -> int:
           (compute_next_iteration(plan, [
               {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": "s"}
           ]) or {}).get("iteration"), 2)
-    check("blocked dependency -> None, not an error",
+    # `check(..., compute_next_iteration(plan, X), compute_next_iteration(plan, X))`
+    # compared a call to itself and could not fail. It also tested the wrong
+    # thing: the label said "blocked dependency" but iteration 1 has
+    # `depends_on_mr: None`, so it is never blocked and IS the answer.
+    # Expectations are hand-written literals -- if the implementation drifts,
+    # these go red.
+    check("approved-but-unmerged is still the next thing",
           compute_next_iteration(plan, [
               {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""},
-          ]), compute_next_iteration(plan, [
-              {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": ""},
-          ]))
+          ]),
+          {"iteration": 1, "depends_on_mr": None})
+    # A dependency that never completes blocks its successor.
+    check("blocked dependency -> None, not an error",
+          compute_next_iteration([{"iteration": 1, "depends_on_mr": 99}], []), None)
+    check("a completed dependency unblocks its successor",
+          compute_next_iteration(
+              [{"iteration": 1, "depends_on_mr": None},
+               {"iteration": 2, "depends_on_mr": 1}],
+              [{"iteration": 1, "review_verdict": "APPROVED",
+                "merge_commit_sha": "s"}]),
+          {"iteration": 2, "depends_on_mr": 1})
     check("all done -> None",
           compute_next_iteration(plan, [
               {"iteration": 1, "review_verdict": "APPROVED", "merge_commit_sha": "a"},
@@ -1040,6 +1278,65 @@ def self_test() -> int:
     check("out-of-set target is refused",
           bool(validate_dispatch_mention(
               "[@X](mention://agent/bbbbbbbb-2222-2222-2222-222222222222)", allowed)), True)
+
+    # #88 — the dispatch path must use the same validator. `MENTION_RE.search`
+    # only asks "is there a mention", so a body with two of them (waking two
+    # agents in parallel) or one naming nobody went out.
+    ok_body, ok_probs = build_finalize_dispatch(
+        "deadbeefcafe", "all merged", "aaaaaaaa-1111-1111-1111-111111111111")
+    check("a well-formed close-out dispatch is accepted", ok_probs, [])
+    check("it carries exactly one agent mention", len(MENTION_RE.findall(ok_body)), 1)
+    _, two_probs = build_finalize_dispatch(
+        "deadbeefcafe",
+        "go [@A](mention://agent/aaaaaaaa-1111-1111-1111-111111111111)",
+        "bbbbbbbb-2222-2222-2222-222222222222")
+    check("a second mention in the reason is refused", bool(two_probs), True)
+    _, none_probs = build_finalize_dispatch("deadbeefcafe", "all merged", "")
+    check("a dispatch with no resolvable uuid is refused", bool(none_probs), True)
+
+    # roadmap snapshot — the one shape G28 reads. The values are child
+    # STATUS strings (what `stage_gaps` compares against DONE_STATUSES), not
+    # identifiers; a snapshot that carries keys can never be judged complete.
+    def _kids(stage, *statuses):
+        return {"stage": stage, "total": len(statuses), "done": 0,
+                "issues": [{"identifier": f"K-{stage}-{i}", "status": s}
+                           for i, s in enumerate(statuses)]}
+
+    real_children = {
+        "stages": [_kids(1, "done", "done"), _kids(2, "done"),
+                   _kids(3, "done", "done", "done")],
+        "total": 6, "unstaged": [],
+    }
+    snap, skip = roadmap_snapshot(real_children, 13)
+    check("snapshot is emitted when the extent is known", skip is None, True)
+    check("values are statuses, not identifiers",
+          (snap or {}).get("stages"),
+          {1: ["done", "done"], 2: ["done"], 3: ["done", "done", "done"]})
+    check("known_stages rides through",
+          (snap or {}).get("known_stages"), 13)
+
+    # The extent is not guessable. `known_stages = max(observed)` would make
+    # `stage_gaps` treat the highest observed stage as the legitimate end --
+    # the exact shape that hid QUANT-3, where the roadmap defined 13 stages
+    # and the chain stopped dead after S3.
+    snap, skip = roadmap_snapshot(real_children, None)
+    check("an unknown extent is not guessed",
+          snap is None and bool(skip), True)
+
+    # QUANT-3's failure shape must land as a gap once the feed is live.
+    qu3 = {"stages": [_kids(1, "done", "done", "done"), _kids(2, "done"),
+                      _kids(3, "done", "done", "done")],
+           "total": 6, "unstaged": []}
+    snap, skip = roadmap_snapshot(qu3, 13)
+    gaps = g28_stage_gaps((snap or {}).get("stages") or {},
+                          (snap or {}).get("known_stages") or 0)
+    check("a finished stage with no successor is a gap", bool(gaps), True)
+
+    # The last stage completing is a legitimate end, not a gap.
+    snap, _ = roadmap_snapshot(real_children, 3)
+    check("the last stage is a legitimate end",
+          g28_stage_gaps((snap or {}).get("stages") or {},
+                         (snap or {}).get("known_stages") or 0), [])
 
     # merged PR picker keys on state, not on a sha being present
     check("picks the merged one regardless of sha",
@@ -1134,8 +1431,12 @@ def self_test() -> int:
         collect_pages(explode, page_size=2)
         check("a failed later page raises", "no exception", "ReconcileError")
     except ReconcileError as exc:
-        check("a failed later page raises", "ReconcileError", "ReconcileError")
+        # `check(..., "ReconcileError", "ReconcileError")` compared a literal
+        # to itself and could not fail. The `except` clause already proves the
+        # type; what is worth asserting is the message.
         check("and says which offset died", "offset 2" in str(exc), True)
+    except Exception as exc:  # noqa: BLE001
+        check("a failed later page raises", type(exc).__name__, "ReconcileError")
 
     print(f"\n{'ok' if failed == 0 else 'FAIL'}: {failed} failing fixture(s)")
     return 1 if failed else 0
@@ -1152,11 +1453,15 @@ def main(argv: list[str] | None = None) -> int:
         "command",
         nargs="?",
         choices=[
-            "reconcile-mr-merged", "maybe-dispatch-next-dev", "maybe-dispatch-finalize",
+            "reconcile-mr-merged", "maybe-dispatch-finalize",
             "stuck-scan", "finalize-stale-scan", "compute-next-iteration",
+            "roadmap-scan",
         ],
     )
     p.add_argument("--issue", help="issue id or key (required for compute-next-iteration)")
+    p.add_argument("--known-stages", type=int, dest="known_stages",
+                   help="how many stages docs/ROADMAP.md defines (roadmap-scan; "
+                        "otherwise read from the tracker's roadmap_stages)")
     p.add_argument("--dry-run", action="store_true", help="print what would happen, touch nothing")
     p.add_argument("--json", action="store_true", help="machine-readable report")
     p.add_argument("--self-test", action="store_true", help="run the pure-function fixtures")
@@ -1174,19 +1479,12 @@ def main(argv: list[str] | None = None) -> int:
             rep = action_reconcile_mr_merged(a.dry_run)
         elif a.command == "maybe-dispatch-finalize":
             rep = action_maybe_dispatch_finalize(a.dry_run)
-        elif a.command == "maybe-dispatch-next-dev":
-            if not a.issue:
-                raise ReconcileError("maybe-dispatch-next-dev needs --issue")
-            rep = action_compute_next(a.issue)
-            if not a.dry_run and rep.get("next"):
-                # Dispatch is a write; without an explicit next this is a
-                # no-op and that is the correct outcome for a blocked chain.
-                rep["dispatched"] = 0
-                rep["note"] = "next iteration computed; dispatch is done by the caller"
         elif a.command == "compute-next-iteration":
             if not a.issue:
                 raise ReconcileError("compute-next-iteration needs --issue")
             rep = action_compute_next(a.issue)
+        elif a.command == "roadmap-scan":
+            rep = action_roadmap_scan(a.dry_run, a.issue, a.known_stages)
         elif a.command == "stuck-scan":
             rep = action_stuck_scan(a.dry_run)
         elif a.command == "finalize-stale-scan":

@@ -66,39 +66,14 @@ no code block.
 
 Check your contract around the work: `python3 gates/contract.py --agent <you> --phase pre` before you start, `--phase post` before you hand off. A missing input is an `escalate_request`.
 
-`rules/agent-quantities-principles.md` states what each one refuses. Run the
-whole set before you close out:
+`rules/agent-quantities-principles.md` states what each one refuses.
+
+Your own layer carries the gates your seat is responsible for, as a
+copyable loop. Run yours during the work; run the whole set before you
+close out:
 
 ```bash
-python3 gates/g01_task_type.py --workspace .
-python3 gates/g02_pr_lifecycle.py --workspace .
-python3 gates/g03_metadata_writeback.py --workspace .
-python3 gates/g04_checklist_completeness.py --workspace .
-python3 gates/g05_loop_breaker.py --workspace .
-python3 gates/g06_ac_completeness.py --workspace .
-python3 gates/g07_verdict_external.py --workspace .
-python3 gates/g08_phase_sequence.py --workspace .
-python3 gates/g09_plan_vs_diff.py --workspace .
-python3 gates/g10_pr_target.py --workspace .
-python3 gates/g11_no_orphan_gates.py --workspace .
-python3 gates/g12_gates_wired.py --workspace .
-python3 gates/g13_blocked_reason.py --workspace .
-python3 gates/g14_test_authenticity.py --workspace .
-python3 gates/g15_finalize_hard.py --workspace .
-python3 gates/g16_plan_feasibility.py --workspace .
-python3 gates/g17_ctx_coverage.py --workspace .
-python3 gates/g18_prod_op_approval.py --workspace .
-python3 gates/g19_thirdparty_review.py --workspace .
-python3 gates/g20_dispatch_mention.py --workspace .
-python3 gates/g21_prompt_budget.py --workspace .
-python3 gates/g22_contract_wired.py --workspace .
-python3 gates/g23_assignment_dispatched.py --workspace .
-python3 gates/g24_finalize_monopoly.py --workspace .
-python3 gates/g25_plan_before_work.py --workspace .
-python3 gates/g26_delivery_shipped.py --workspace .
-python3 gates/g27_branch_cleaned.py --workspace .
-python3 gates/g28_roadmap_advanced.py --workspace .
-python3 gates/g29_plan_description_settled.py --workspace .
+for p in gates/g*.py; do python3 "$p" --workspace .; done
 python3 gates/verdict.py --workspace . --out task/verdict.json
 python3 gates/finalize.py --workspace .
 ```

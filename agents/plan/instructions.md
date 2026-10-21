@@ -81,3 +81,14 @@ allocated. **The plan is in metadata, not in the comment.** Cap: 1200 bytes.
 
 If the issue is too vague to plan — no acceptance criteria, or criteria
 nobody could check — say so and hand back rather than inventing a plan.
+
+
+## Gates I run
+
+```bash
+for p in gates/g16_plan_feasibility gates/g17_ctx_coverage gates/g23_assignment_dispatched gates/g25_plan_before_work gates/g28_roadmap_advanced gates/g29_plan_description_settled; do python3 $p.py --workspace .; done
+```
+
+## Gates I run
+
+`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G16 G17 G23 G25 G28 G29`

@@ -9,7 +9,13 @@ H1 PR status · H2 review verdict · H3 metadata written back · H4 no open
 block · H5 iteration count. Any failure is a failure; there is no weighted
 score and no "mostly done".
 
-Refuses: any of the seven objective checks failing.
+A hard check a **human** has overridden is not counted as a failure — the
+person already decided, and there is nobody left to bounce to. It is never
+silently dropped: the override stays on the check (`bypassed`), and the
+evidence names who overruled what. The check's own verdict is not rewritten;
+`passed` is what the gate found, `effective` is what a runner acts on.
+
+Refuses: any of the seven objective checks failing, and not overridden.
 """
 
 from __future__ import annotations
@@ -19,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, apply_bypass, run_cli  # noqa: E402
 
 GATE_ID = "G15"
 GATE_NAME = "finalize_hard_checks"
@@ -32,7 +38,16 @@ def check(events: list[dict], workspace=None) -> GateResult:
     from gates import finalize  # local import: finalize pulls in gh shelling
 
     results = finalize.run_all(events, use_gh=False)
-    failed = [r for r in results if not r["passed"]]
+    # Act on `effective`, the same signal finalize's own close-out and the
+    # gate CLI use. Grading on raw `passed` meant a check a human had already
+    # overruled still bounced the close-out — three tools, three answers to
+    # "did this gate pass?". The override stays visible on the check: it is a
+    # second fact, not a rewrite of the first.
+    for r in results:
+        apply_bypass(r, events, str(r.get("name") or ""))
+
+    failed = [r for r in results if r.get("effective") == "fail"]
+    overridden = [r for r in results if r.get("bypassed")]
 
     if failed:
         return GateResult(
@@ -41,9 +56,15 @@ def check(events: list[dict], workspace=None) -> GateResult:
             hint="hard checks are not negotiable; fix the fact, do not argue with it",
             detail={"checks": results},
         )
+    note = ""
+    if overridden:
+        note = "; " + "; ".join(
+            f"{r['name']} overridden by "
+            f"{r['bypassed'].get('by') or r['bypassed'].get('set_by')}"
+            for r in overridden)
     return GateResult(
         gate=GATE_ID, passed=True,
-        evidence="; ".join(f"{r['name']} ok" for r in results),
+        evidence="; ".join(f"{r['name']} ok" for r in results) + note,
         detail={"checks": results},
     )
 

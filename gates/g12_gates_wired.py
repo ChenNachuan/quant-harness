@@ -23,7 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
-    assemble_prompt,
+    assemble_prompt_owner_layers,
+    gate_mentioned,
     iter_agent_dirs,
     iter_gate_modules,
     run_cli,
@@ -35,8 +36,12 @@ GATE_OWNERS = ("orchestrator", "dev", "dev-debug", "test", "review")
 GATE_STOPS = "a gate described in prose but never invoked from the prompt"
 BOUNCE_TARGET = "human"
 
+# Interpreter + a gates/gNN path, or one of the flags that only a real run
+# takes. The old set contained bare `sh` and a lone backtick, so English prose
+# ("we push the diff", "a span in `code`") read as a command line -- exactly
+# the false positive G12 exists to refuse, inverted.
 COMMAND_SHAPED = re.compile(
-    r"python3|python |bash |sh |\-\-workspace|\-\-trace|`|\$ "
+    r"(?:python3?|bash|sh)\s+\S*gates/g\d{2}|--workspace|--trace"
 )
 CHECKLIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s*)?")
 
@@ -44,24 +49,21 @@ CHECKLIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s*)?")
 def _invoked(text: str, gate_id: str, module: str) -> bool:
     """True when the gate appears on a line that looks like a command.
 
-    `mod.__name__` is dotted; prompts write `gates/gNN_name.py`. Both forms are
-    matched so a prompt cannot dodge this gate by picking the other spelling.
-
-    Three shapes count: a line with an interpreter or a flag; a bare path; and
-    a checklist item naming the path. A checklist item naming only the gate id
-    is prose — the whole point is that someone can copy the line and run it.
+    The "named" set is `_lib.gate_mentioned` -- the same three forms G11
+    recognises, no wider and no narrower. Only the command shape is extra:
+    the whole point is that someone can copy the line and run it. A prose
+    mention is not a wire.
     """
-    dotted = module.replace(".", "/")
-    path_forms = (dotted, f"{dotted}.py")
     for line in text.splitlines():
-        named = gate_id in line or dotted in line
-        if not named:
+        if not gate_mentioned(line, gate_id, module):
             continue
         if COMMAND_SHAPED.search(line):
             return True
-        if any(f in line for f in path_forms):
-            if CHECKLIST_ITEM.match(line) or line.strip().startswith(("gates/", "./gates/")):
-                return True
+        dotted = module.replace(".", "/")
+        if (dotted in line or f"{dotted}.py" in line) and (
+            CHECKLIST_ITEM.match(line) or line.strip().startswith(("gates/", "./gates/"))
+        ):
+            return True
     return False
 
 
@@ -73,7 +75,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
     prompts: dict[str, str] = {}
     for d in iter_agent_dirs():
         try:
-            prompts[d.name] = assemble_prompt(d)
+            prompts[d.name] = assemble_prompt_owner_layers(d)
         except Exception as exc:  # noqa: BLE001
             problems.append(f"cannot assemble prompt for {d.name}: {exc}")
 
@@ -86,7 +88,12 @@ def check(events: list[dict], workspace=None) -> GateResult:
             if _invoked(text, gid, modname):
                 wired_count += 1
                 continue
-            if gid in text or modname in text:
+            # Same predicate as `_invoked`'s named half. The old `gid in text
+            # or modname in text` was a bare substring and did not recognise
+            # the path form, so a prompt that wrote `gates/g09_plan_vs_diff`
+            # with no command was neither wired nor a problem -- it fell
+            # through the net as silence.
+            if gate_mentioned(text, gid, modname):
                 problems.append(
                     f"{gid} is named by {owner!r} but never invoked — "
                     f"prose is not a wire"

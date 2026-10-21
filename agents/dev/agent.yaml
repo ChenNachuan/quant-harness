@@ -1,4 +1,7 @@
 name: dev
+# This seat's gates. The shared prefix lists all 29 for everybody;
+# ownership is the per-role claim, so G11 grades this and not the prefix.
+gates: [G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G12, G13, G14, G15, G16, G17, G18, G19, G24, G26, G27]
 description: Implements one scoped change end to end and proves it with a check that can be re-run.
 instructions: instructions.md
 

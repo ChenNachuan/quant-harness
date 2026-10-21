@@ -129,7 +129,7 @@ for f in harness/setup.sh harness/daemon/daemon-harness.sh; do
   HIT="$(grep -nE "$BOUNDED" "$f" 2>/dev/null || true)"
   if [ -n "$HIT" ]; then
     bad "$f creates Multica records"
-    printf '%s\n' "$HIT" | while read -r line; do note "$line"; done
+    printf '%s\n' "$HIT" | while read -r line; do note "$line"; done || true
   else
     ok "$f creates no skill/agent/squad"
   fi
@@ -153,36 +153,536 @@ python3 -c "import json; json.load(open('harness/daemon/settings.json'))" 2>/dev
 # fields are pipe-separated with '-' meaning empty, and build-cmd may itself
 # contain '|' so it is the remainder after the fourth separator.
 echo "component rows"
-rows=0
-while IFS= read -r row || [ -n "$row" ]; do
-  row="${row%%$'\r'}"
-  [ -z "${row// /}" ] && continue
-  case "$row" in \#*) continue ;; esac
-
-  name="${row%%|*}";  rest="${row#*|}"
-  repo="${rest%%|*}"; rest="${rest#*|}"
-  ref="${rest%%|*}"
-
-  name="$(printf '%s' "$name" | xargs)"
-  repo="$(printf '%s' "$repo" | xargs)"
-  ref="$(printf '%s' "$ref" | xargs)"
-  [ "$repo" = "-" ] && repo=""
-  [ "$ref" = "-" ] && ref=""
-
-  if [ -z "$name" ] || [ -z "$repo" ] || [ -z "$ref" ]; then
-    bad "malformed _COMPONENTS row: $row"
-  else
-    rows=$((rows + 1))
+# One parser, scripts/component-rows.sh. There used to be three copies of this
+# split -- daemon-harness.sh, here, and .github/workflows/ci.yml -- and they
+# agreed until they did not. A disagreement drops a component silently.
+if COMP_ROWS="$(bash scripts/component-rows.sh harness/daemon/_COMPONENTS 2>&1)"; then
+  rows=$(printf '%s\n' "$COMP_ROWS" | grep -c . || true)
+  printf '%s\n' "$COMP_ROWS" | while IFS=$'\t' read -r name repo ref _ _; do
     ok "row '$name' -> $repo@$ref"
-  fi
-done < harness/daemon/_COMPONENTS
-note "component rows parsed: $rows"
+  done
+  note "component rows parsed: $rows"
+else
+  bad "the shared _COMPONENTS parser refused the shipped file: $COMP_ROWS"
+fi
+
+# A build-cmd is a command line, not a token. `xargs` was trimming it: it
+# strips quotes (`make CFLAGS="-O2 -g"` became `make CFLAGS=-O2 -g` -- a
+# different command), collapses runs of whitespace, and dies on an unmatched
+# quote with `xargs: unterminated quote` and exit 1, a tool crash where a row
+# was meant to be read. Trim whitespace; do not rewrite the command.
+ROWCMP_PY="$(mktemp)"
+cat > "$ROWCMP_PY" <<'RCMPY'
+import subprocess, tempfile
+from pathlib import Path
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+td = Path(tempfile.mkdtemp())
+
+def parse(row):
+    f = td / "one"
+    f.write_text(row + "\n", encoding="utf-8")
+    r = subprocess.run(["bash", "scripts/component-rows.sh", str(f)],
+                       capture_output=True, text=True)
+    fields = r.stdout.rstrip("\n").split("\t") if r.returncode == 0 else []
+    return r.returncode, (fields[4] if len(fields) > 4 else "")
+
+cases = [
+    ('comp|r|f|-|make CFLAGS="-O2 -g"', 'make CFLAGS="-O2 -g"'),
+    ('comp|r|f|-|printf "a\\tb" && make', 'printf "a\\tb" && make'),
+    ('comp|r|f|-|awk -F"\\t" "{print}"', 'awk -F"\\t" "{print}"'),
+    ('comp|r|f|-|echo "unclosed && make', 'echo "unclosed && make'),
+    ('comp|r|f|-|make   all', 'make   all'),
+    ('comp|r|f|-|   spaced   ', 'spaced'),
+]
+for row, expect in cases:
+    rc, cmd = parse(row)
+    want("build-cmd survives intact (%r)" % expect[:28], (rc, cmd), (0, expect))
+
+want("a name/repo/ref is still trimmed",
+     parse("  n  |  r  |  f  |  -  |  -  ")[:2], (0, ""))
+
+print("row-field problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+RCMPY
+if RCOUT="$(python3 -I "$ROWCMP_PY" 2>&1)"; then
+  ok "a build-cmd is read as a command line, not tokenised"
+else
+  bad "component row field handling: $RCOUT"
+fi
+rm -f "$ROWCMP_PY"
+
+# The parser is the only reader, so what it does to a short row is what the
+# daemon does. A two-field row must be a hard error, not a dropped component.
+SHORT_TMP="$(mktemp)"
+printf 'name|repo\n' > "$SHORT_TMP"
+if bash scripts/component-rows.sh "$SHORT_TMP" >/dev/null 2>&1; then
+  bad "a two-field _COMPONENTS row parsed as complete"
+else
+  ok "a two-field _COMPONENTS row is refused by the shared parser"
+fi
+rm -f "$SHORT_TMP"
+
+G13_PY="$(mktemp)"
+cat > "$G13_PY" <<'G13PY'
+import sys
+sys.path.insert(0, ".")
+from gates import _lib, g13_blocked_reason as g13
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+def claim(actor, reason, seq=1, with_evidence=None):
+    return {"action": "blocked_set", "actor": actor, "phase": "M-1", "seq": seq,
+            "data": {"reason_code": reason,
+                     "evidence": with_evidence if with_evidence is not None else "x" * 30}}
+
+# A rejected claim goes back to the seat that made it. A single module-level
+# BOUNCE_TARGET sends every seat's work to `dev` -- a test engineer's
+# unsubstantiated block lands on the implementer, who did not write it and
+# cannot answer for it. G17 already solves this with detail["bounce_to"].
+for seat in ("dev-debug", "test", "review", "plan", "orchestrator"):
+    r = g13.check([claim(seat, "not_a_real_reason")])
+    want("bounce goes back to %s" % seat,
+         _lib.resolve_bounce(g13, r), seat)
+
+# And a substantiated claim is not a bounce at all. `infra_unavailable` also
+# needs an anchor in its evidence -- this is the "a wall leaves a mark" rule.
+r = g13.check([claim("dev-debug", "infra_unavailable",
+                     with_evidence="uv sync failed with Connection refused "
+                                   "to pypi.org after 3 retries; exit status 1")])
+want("a substantiated claim passes", r.passed, True)
+
+# The override must still be honoured when the check knows better, and an
+# off-enum override must fall back rather than invent a role.
+r = g13.check([claim("dev", "bad")])
+r.detail["bounce_to"] = "nonexistent"
+want("an off-enum override falls back to the module default",
+     _lib.resolve_bounce(g13, r), "dev")
+
+print("G13 problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+G13PY
+if G13OUT="$(python3 -I "$G13_PY" 2>&1)"; then
+  ok "a rejected claim goes back to the seat that made it"
+else
+  bad "g13 bounce: $G13OUT"
+fi
+rm -f "$G13_PY"
+
+# --- #25: a dropped mention is not a delivery --------------------------------
+# post-comment already reads `trigger_outcomes` -- it prints each target's
+# reason_code -- and then ignores that fact when deciding whether to write the
+# delivery writeback G20 accepts as proof the dispatch woke someone. A note and
+# a no-mention body are already excluded; a mention Multica recorded and
+# dropped still produces `field=comment`.
+J25_PY="$(mktemp)"
+cat > "$J25_PY" <<'J25PY'
+import json, os, subprocess, sys, tempfile, shutil
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+ROOT = Path(".").resolve()
+PC = ROOT / "bin" / "post-comment"
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"; ws.mkdir()
+repo = td / "repo"; repo.mkdir()
+fakebin = td / "bin"; fakebin.mkdir()
+ctxdir = td / "ctx"; ctxdir.mkdir()
+(ctxdir / "roster.json").write_text(json.dumps({
+    "fetched_at": 1,
+    "agents": [{"name": "Dev", "id": "11111111-1111-1111-1111-111111111111",
+                "archived": False}],
+    "squads": [],
+}), encoding="utf-8")
+
+# The multica stub answers with whatever trigger_outcomes the case wants.
+(fakebin / "multica").write_text("""#!/usr/bin/env bash
+if [ "$1" = "issue" ] && [ "$2" = "comment" ] && [ "$3" = "add" ]; then
+  cat "$FAKE_OUTCOMES"; exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "get" ]; then
+  echo '{"identifier":"QUANT-901","key":"QUANT-901","id":"QUANT-901","title":"t"}'; exit 0
+fi
+exit 0
+""", encoding="utf-8")
+(fakebin / "multica").chmod(0o755)
+(fakebin / "ctx").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+(fakebin / "ctx").chmod(0o755)
+
+outcomes_file = td / "outcomes.json"
+
+def run(body, outcomes):
+    outcomes_file.write_text(json.dumps(outcomes), encoding="utf-8")
+    bodyf = td / "body.md"
+    bodyf.write_text(body, encoding="utf-8")
+    tr = ws / "task" / "execution_trace.jsonl"
+    if tr.is_file():
+        tr.unlink()
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["QUANT_CONTEXT_DIR"] = str(ctxdir)
+    e["FAKE_OUTCOMES"] = str(outcomes_file)
+    subprocess.run(["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
+                    "--agent", "dev"], capture_output=True, text=True,
+                   env=e, cwd=str(repo))
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def wrote_delivery(events):
+    return any(
+        e.get("action") == "writeback"
+        and str((e.get("data") or {}).get("field", "")) in ("comment", "pr_url")
+        for e in events
+    )
+
+BODY = "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n"
+
+# A mention Multica recorded and dropped is not a delivery. The response says
+# so; the writeback used to be written anyway, and G20 accepts any later write
+# as proof the handoff reached its target.
+ev = run(BODY, {"id": "c1", "trigger_outcomes": [
+    {"target_id": "11111111-1111-1111-1111-111111111111",
+     "reason_code": "no_invoke_permission"}]})
+want("a dropped mention writes no delivery writeback",
+     not wrote_delivery(ev),
+     "actions=%s" % [e.get("action") for e in ev])
+
+# Positive control: one that fired IS a delivery.
+ev = run(BODY, {"id": "c2", "trigger_outcomes": [
+    {"target_id": "11111111-1111-1111-1111-111111111111"}]})
+want("a fired mention does write a delivery writeback",
+     wrote_delivery(ev),
+     "actions=%s" % [e.get("action") for e in ev])
+
+# And every mention dropped is still not a delivery, even with several.
+ev = run(BODY, {"id": "c3", "trigger_outcomes": [
+    {"target_id": "11111111-1111-1111-1111-111111111111", "reason_code": "offline"},
+    {"target_id": "22222222-2222-2222-2222-222222222222", "reason_code": "denied"}]})
+want("all-dropped outcomes write no delivery writeback",
+     not wrote_delivery(ev),
+     "actions=%s" % [e.get("action") for e in ev])
+
+shutil.rmtree(td, ignore_errors=True)
+print("J#25 problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+J25PY
+if J25OUT="$(python3 -I "$J25_PY" 2>&1)"; then
+  ok "a dropped mention is not a delivery"
+else
+  bad "delivery evidence: $J25OUT"
+fi
+rm -f "$J25_PY"
+
+# --- O: CI and release say things the tree does not honour ------------------
+O_PY="$(mktemp)"
+cat > "$O_PY" <<'OPY'
+import re, subprocess, pathlib, sys
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+mk = pathlib.Path("Makefile").read_text(encoding="utf-8")
+# #185 + an insertion accident: `.PHONY: ... clea sync-applyn` named two
+# targets that do not exist and left the two real ones un-phonied. A file or
+# directory named `clean` then makes `make clean` a silent no-op.
+m = re.search(r"^\.PHONY:(.*)$", mk, re.M)
+phony = set((m.group(1) if m else "").split())
+# `.PHONY:` itself matches a `name:` line. Exclude the special targets by name
+# rather than by accident of spelling.
+targets = set(re.findall(r"^([A-Za-z0-9_.-]+):", mk, re.M)) - {".PHONY", "test"}
+want("every Makefile target is .PHONY",
+     targets <= phony, f"targets={sorted(targets)} phony={sorted(phony)}")
+want(".PHONY names no phantom target",
+     phony <= targets | {"test"}, f"phantom={sorted(phony - targets - {'test'})}")
+
+rel = pathlib.Path(".github/workflows/release.yml").read_text(encoding="utf-8")
+ci = pathlib.Path(".github/workflows/ci.yml").read_text(encoding="utf-8")
+
+# #75 A `v*` tag on a work-in-progress branch, or a re-tag of an older
+# unreviewed commit, becomes a GitHub Release whose notes tell operators to pin
+# that ref. Nothing checks the tag is reachable from the branch CI verifies.
+want("release checks the tag is reachable from main",
+     bool(re.search(r"merge-base|is-ancestor|ancestor", rel)),
+     "any v* tag is published as a supported pin")
+
+# #77 The workflow comment anticipates a tag being deleted and re-pushed
+# (that is why cancel-in-progress is false), but the second run then reaches
+# `gh release create` for a release that already exists and goes red.
+want("release is idempotent on a re-pushed tag",
+     bool(re.search(r"gh release (view|get)\b|release already exists|already published", rel)),
+     "a re-pushed tag turns an already-published release red")
+
+# #72 `2>/dev/null` throws away git's own diagnostic, so a DNS/auth/404
+# failure is reported only as "cannot resolve repo@ref". Strip comments first:
+# the note explaining the fix is the one place that still spells the old form.
+ci_code = "\n".join(
+    ln for ln in ci.splitlines()
+    if not ln.lstrip().startswith("#") and not ln.lstrip().startswith("//")
+)
+want("ci surfaces the git error on a resolve failure",
+     "2>/dev/null" not in ci_code and "GIT_TERMINAL_PROMPT=0" in ci_code,
+     "git's diagnostic is discarded")
+
+# #183 the area dropdown must offer the areas this tree actually has.
+bug = pathlib.Path(".github/ISSUE_TEMPLATE/bug_report.yml").read_text(encoding="utf-8")
+for area in ("schemas/", "squads/", "rules/", "templates/"):
+    want(f"bug template offers {area}", area in bug)
+
+# #184 one parser for _COMPONENTS. Three copies agreed today and a format
+# change has to land in three places, with a silent failure mode.
+comp = pathlib.Path("scripts/component-rows.sh")
+want("one _COMPONENTS parser exists", comp.is_file(),
+     "the row format is parsed in three places")
+if comp.is_file():
+    want("ci.yml uses the shared parser", "component-rows" in ci)
+    want("verify.sh uses the shared parser",
+         "component-rows" in pathlib.Path("scripts/verify.sh").read_text(encoding="utf-8"))
+    dh = pathlib.Path("harness/daemon/daemon-harness.sh").read_text(encoding="utf-8")
+    want("daemon-harness.sh uses the shared parser", "component-rows" in dh)
+
+print("O problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+OPY
+if OOUT="$(python3 -I "$O_PY" 2>&1)"; then
+  ok "CI/release: phony targets, a tag that means what it says, one parser"
+else
+  bad "CI/release: $OOUT"
+fi
+rm -f "$O_PY"
+
+
+# A row the parser refuses must stop the run, not truncate the list.
+# `while … done < <(parser)` swallows the parser's non-zero exit -- the loop
+# sees EOF and finishes cleanly -- so a malformed row dropped every component
+# after it and the run still reported success. That is worse than the old
+# warn-and-skip: at least then the rest assembled.
+ROWFIX_PY="$(mktemp)"
+cat > "$ROWFIX_PY" <<'RFPY'
+import re, subprocess, tempfile, os
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+td = Path(tempfile.mkdtemp())
+rows = td / "_COMPONENTS"
+rows.write_text(
+    "good1|https://example.invalid/a.git|main|-|-\n"
+    "BROKEN\n"
+    "good2|https://example.invalid/b.git|main|-|-\n",
+    encoding="utf-8")
+
+# The parser itself: one bad row is a hard error, and the rows after it are
+# not silently dropped from its output either -- it stops and says so.
+p = subprocess.run(["bash", "scripts/component-rows.sh", str(rows)],
+                   capture_output=True, text=True)
+want("the parser refuses a malformed row", p.returncode != 0)
+want("the parser names the row", "BROKEN" in (p.stderr + p.stdout))
+want("the parser emits no row after a bad one", "good2" not in p.stdout)
+
+# The consuming loop must see the failure. A process substitution hides it;
+# the reader has to check the parse before trusting the stream.
+dh = Path("harness/daemon/daemon-harness.sh").read_text(encoding="utf-8")
+want("daemon-harness honours the parser's exit status",
+     "if ! \"$ROW_PARSER\"" in dh or "if ! \"$ROW_PARSER\"" in dh.replace("'$ROW_PARSER'", '"$ROW_PARSER"'),
+     "the parse result is read without checking whether parsing succeeded")
+# Only the parser feed matters. A process substitution elsewhere (listing
+# version dirs) is fine; the one that swallows an exit status is the one that
+# reads the parse. Match the line itself -- taking "everything after the last
+# mention of ROW_PARSER" let the mutated form through, because the mutation
+# mentions ROW_PARSER on that very line.
+dh_code = "\n".join(
+    ln for ln in dh.splitlines() if not ln.lstrip().startswith("#")
+)
+swallows = re.search(r"done\s*<\s*<\(.*ROW_PARSER", dh_code)
+want("daemon-harness does not feed the loop from a process substitution",
+     swallows is None,
+     "a non-zero parser exit is swallowed by %r"
+     % (swallows.group(0) if swallows else ""))
+want("daemon-harness refuses a partial component set",
+     "partial component set" in dh)
+
+print("row-parse problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+RFPY
+if RFOUT="$(python3 -I "$ROWFIX_PY" 2>&1)"; then
+  ok "a malformed _COMPONENTS row stops the run instead of truncating it"
+else
+  bad "component row failure handling: $RFOUT"
+fi
+rm -f "$ROWFIX_PY"
+
+# --- M: sync-agents, one rewrite and two-way reconciliation --------------
+M_PY="$(mktemp)"
+cat > "$M_PY" <<'MPY'
+import sys, json, copy, inspect, importlib.util
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+spec = importlib.util.spec_from_file_location("sync", "scripts/sync-agents.py")
+sync = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sync)
+
+# #67 The agent path rewrites harness paths and refuses a leftover; the squad
+# path pushes the file verbatim. squads/dev-team.md tells the leader to use
+# bin/ctx, bin/post-comment and bin/mention -- left relative, those resolve
+# against the per-run workdir, which contains no bin/, and a run invents its
+# own. This is the failure the rewrite exists to prevent, in the one path that
+# never got it.
+squads = sync.load_squads()
+sq = squads[0]
+instr = sq["instructions"] or ""
+bare = [d for d in ("bin/", "gates/", "tools/", "rules/")
+        if d in instr and f"$HARNESS_ROOT/{d}" not in instr.replace(f"$HARNESS_ROOT/{d}", "")]
+import re
+leftover = re.findall(r"(?<!HARNESS_ROOT/)\b(bin|gates|tools|rules)/", instr)
+want("squad instructions have no relative harness path",
+     not leftover, "found %r" % leftover[:5])
+want("squad instructions carry $HARNESS_ROOT",
+     "$HARNESS_ROOT" in instr,
+     "squad prompt was pushed raw")
+
+# One helper, both paths. A second copy of the rewrite is the drift the review
+# is about; the agent path must go through the same function.
+if hasattr(sync, "postprocess_instructions"):
+    psrc = inspect.getsource(sync.postprocess_instructions)
+    want("postprocess_instructions rewrites paths",
+         "rewrite_harness_paths" in psrc)
+    want("postprocess_instructions substitutes @HARNESS_ROOT@",
+         "@HARNESS_ROOT@" in psrc)
+    want("postprocess_instructions refuses a leftover",
+         "leftover" in psrc.lower() or "LEFTOVER" in psrc)
+    asrc = inspect.getsource(sync.assemble_prompt)
+    want("assemble_prompt goes through the shared helper",
+         "postprocess_instructions" in asrc)
+else:
+    want("postprocess_instructions exists as one shared helper", False)
+
+# #171 A squad whose `instructions:` key was removed makes the value empty,
+# which short-circuits to `keep instructions` -- a claim of equality nobody
+# checked, while the old unreviewed prompt stays live.
+msrc = inspect.getsource(sync.main)
+shortcircuit = re.search(
+    r'if sq\["instructions"\]\s+and\s+\(live\.get\("instructions"\)', msrc)
+want("empty squad instructions are not reported as 'keep'",
+     shortcircuit is None,
+     "the empty case still short-circuits past the comparison")
+
+# #172 Membership reconciliation is add/update-only. A member removed from
+# squads/dev-team.yaml stays on the server and the run prints success.
+want("membership reconciliation reports drift for removed members",
+     any(k in msrc for k in
+         ("not in the template", "no longer", "removed member", "extra member",
+          "member remove", "member delete", "drift")),
+     "extras are never compared")
+
+# #169 resolve_ids collapses duplicates silently and keeps archived records.
+# bin/mention excludes archived; this script can resolve to an archived id and
+# then update a record no agent runs, printing success.
+# The rules live in the shared indexer; resolve_ids is now three calls.
+rsrc = inspect.getsource(sync.resolve_ids)
+isrc = inspect.getsource(sync._index) if hasattr(sync, "_index") else ""
+want("resolve_ids skips archived records",
+     "archived" in rsrc or "archived_at" in isrc)
+want("resolve_ids refuses a duplicated live name",
+     "SyncError" in isrc and "duplicate" in isrc.lower())
+
+# #170 Uniqueness is checked on the harness `name` only, while every lookup is
+# keyed on `server_name`. Two templates sharing a server_name (copy-paste of an
+# agent dir where only `name:` was edited) both resolve to one live record and
+# the last silently wins.
+want("server_name uniqueness is validated",
+     bool(re.search(r"server_name[^\n]{0,80}duplicat|duplicat[^\n]{0,80}server_name",
+                    msrc, re.I)),
+     "only the harness name is checked")
+
+# #168 multica.squad is required and then never read. A typo passes
+# --check-only and the agent is silently left unmanaged.
+want("multica.squad is cross-checked against the squad templates",
+     "claims squad" in msrc or "neither its" in msrc or "not a squad template" in msrc,
+     "the field is required and then never used")
+
+# #218 (remainder) --only filtered squads already, but load_agents() is still
+# called a second time to rebuild a list that already existed.
+# Count calls, not the word. The `def`, the comment and the call all spell
+# `load_agents()`, and a fixture that counts the word proves nothing.
+# Count calls, not the word. The `def`, the comment and the call all spell
+# `load_agents()`, and a fixture that counts the word proves nothing.
+code_only = "\n".join(
+    ln for ln in msrc.splitlines() if not ln.lstrip().startswith("#")
+)
+calls = len(re.findall(r"(?<!def )\bload_agents\(\)", code_only))
+want("agent templates are loaded once",
+     calls <= 1,
+     "load_agents() called %d times" % calls)
+
+print("M problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+MPY
+if MOUT="$(python3 -I "$M_PY" 2>&1)"; then
+  ok "sync-agents: one rewrite, and a roster that reconciles both ways"
+else
+  bad "sync-agents: $MOUT"
+fi
+rm -f "$M_PY"
+
 
 # ── 6. No committed secrets ─────────────────────────────────────────
 echo "secrets"
 if [ "$HAVE_GIT" = 1 ]; then
-  if git grep -nEI 'ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|mul_[A-Za-z0-9]{20,}|mcn_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----' -- . \
-    | grep -v 'scripts/verify.sh'; then
+  # The pattern is assembled from parts so this file does not itself contain a
+  # secret-shaped literal. The old `grep -v scripts/verify.sh` dropped *every*
+  # line of this file from the scan, so a real secret committed here would
+  # have been the one place the scanner could not see.
+  _PAT='ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|mu''l_[A-Za-z0-9]{20,}|mc''n_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+  if git grep -nEI "$_PAT" -- .; then
     bad "a secret-shaped string is tracked"
   else
     ok "no secret-shaped strings tracked"
@@ -298,6 +798,101 @@ else
   ok "assembled gates leave no __pycache__ behind"
 fi
 
+# agent.yaml and instructions.md are runtime state, not sync-agents-only
+# templates. `iter_agent_dirs()` requires `agent.yaml`, and without both files
+# the four prompt/contract gates see zero roles and report success while
+# measuring nothing: G21 "0B of prompt", G22 "0 role(s)", G11 "0 prompt(s)".
+# That shipped once. The gates must be run from the assembled root and made to
+# say a non-zero number -- a green run that measured the wrong tree is exactly
+# the failure this check exists to refuse.
+for f in "$WS/agents/dev/agent.yaml" "$WS/agents/dev/instructions.md"; do
+  [ -e "$f" ] && ok "assembled $(basename "$f")" || bad "assembled output missing: $f"
+done
+
+# Each gate reports its own count. Read that number rather than "any digit in
+# the output": G21's evidence also carries the budget ceiling (10240), and the
+# gate id itself is digits (`G21`), so both a bare digit test and a sloppy
+# "number before the label" pass through this file called a 0-role measurement
+# a pass. Match the phrase each gate actually prints.
+for pair in \
+  "g21_prompt_budget:largest assembled [0-9]+" \
+  "g22_contract_wired:[0-9]+ role" \
+  "g11_no_orphan_gates:[0-9]+ prompt" \
+  "g12_gates_wired:[0-9]+ owner/gate pair"; do
+  g="${pair%%:*}"; pat="${pair#*:}"
+  # `|| GRC=$?` -- a plain `GOUT="$(...)"` followed by `GRC=$?` aborts the
+  # whole run under `set -e` the moment the gate exits non-zero, which is
+  # exactly when this check has something to say.
+  GRC=0
+  GOUT="$(cd "$WS" && python3 -I -B "gates/$g.py" --workspace . 2>&1)" || GRC=$?
+  # `|| true` on both greps. Under `set -euo pipefail` a pattern that matches
+  # nothing exits 1 and takes the whole verify run with it -- the check that
+  # exists to report a vacuous green was aborting the suite instead.
+  N="$( { printf '%s\n' "$GOUT" | grep -oE "$pat" || true; } \
+        | { grep -oE '[0-9]+' || true; } | tail -1)"
+  if [ "$GRC" -eq 0 ] && [ -n "$N" ] && [ "$N" -gt 0 ] 2>/dev/null; then
+    ok "$g sees real roles in the assembled root (count=$N)"
+  else
+    bad "$g in the assembled root is a vacuous green: rc=$GRC count='$N' -- $(printf '%s' "$GOUT" | tail -1 | head -c 130)"
+  fi
+done
+
+# The smoke above ran `--help` and `--self-test`, neither of which touches a
+# real judgement — which is how the assembled root stayed green while being
+# unusable. These run the checks an agent actually runs, per
+# prompts/_prefix.core.md.
+#
+# 1. `contract.py --phase pre` is what every role runs before it starts. It
+#    loads its template reader out of scripts/, which assembly never copied,
+#    so every run began with `contract: template reader failed`. The contract
+#    itself may legitimately refuse on an empty workspace — that is a named
+#    verdict — but a missing reader is not a verdict, it is a broken tool.
+OUT="$(cd "$WS" && python3 -I -B gates/contract.py --agent plan --phase pre 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq 'template reader failed|No such file or directory'; then
+  bad "assembled contract.py cannot load its template reader: $(printf '%s' "$OUT" | tr -d '\n' | head -c 160)"
+else
+  ok "assembled contract.py gets as far as a named verdict"
+fi
+
+# 2. The prompt/contract gates introspect agents/<role>/. Assembly shipped
+#    only contract.yaml, so they saw zero roles: G21 reported success while
+#    measuring 0B of prompt, and G22 reported "0 role(s), every contract
+#    present and called".
+NROLE="$(cd "$WS" && python3 -I -B -c "
+import sys; sys.path.insert(0, '.')
+from gates._lib import iter_agent_dirs
+print(len(list(iter_agent_dirs())))
+" 2>/dev/null || echo 0)"
+if [ "${NROLE:-0}" -ge 7 ]; then
+  ok "assembled root exposes the $NROLE role templates the gates introspect"
+else
+  bad "assembled root exposes $NROLE role template(s) — the prompt and contract gates see nothing"
+fi
+
+OUT="$(cd "$WS" && python3 -I -B gates/g21_prompt_budget.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq 'largest assembled 0B|0 prompt'; then
+  bad "G21 reported success while measuring nothing: $(printf '%s' "$OUT" | tr -d '\n' | head -c 120)"
+else
+  ok "G21 measures real prompts from the assembled root"
+fi
+
+OUT="$(cd "$WS" && python3 -I -B gates/g22_contract_wired.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -Eq '0 role\(s\)'; then
+  bad "G22 reported success with zero roles in view: $(printf '%s' "$OUT" | tr -d '\n' | head -c 120)"
+else
+  ok "G22 sees the assembled roles"
+fi
+
+# 3. G11 is the inverse failure: with no prompt for any owner it reports every
+#    pair unwired, so a run is red before it starts. Seeing the templates fixes
+#    both directions.
+OUT="$(cd "$WS" && python3 -I -B gates/g11_no_orphan_gates.py --workspace . 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'owner has no prompt'; then
+  bad "G11 cannot see an owner prompt in the assembled root"
+else
+  ok "G11 sees the assembled owner prompts"
+fi
+
 # The template token must be gone and the hooks must point at the assembled
 # copy, not at the harness repo — the repo is re-cloned on every harness sync.
 if grep -q '@HOOKS_DIR@' "$WS/claude-config/settings.json"; then
@@ -317,6 +912,30 @@ if grep -qF "QUANT_CONTEXT_DIR=" "$WS/quant-context.env"; then
 else
   bad "quant-context.env is missing QUANT_CONTEXT_DIR"
 fi
+
+# The hook path is spliced into a JSON string literal. `sed` interprets `&`,
+# `|` and `\` in its replacement and does nothing about `"`, so a workspaces
+# root with any of those produced a wrong path or invalid JSON — and Claude
+# drops a settings file it cannot parse, silently unwiring both hooks. `&` is
+# the realistic one: it expands to the whole match, so the path came out
+# mangled rather than obviously broken.
+WSJ="$(mktemp -d)/R&D workspace"
+mkdir -p "$WSJ"
+MULTICA_WORKSPACE_DIR="$WSJ" \
+MULTICA_HARNESS_REPO="file://$ROOT" \
+MULTICA_HARNESS_REF="main" \
+MULTICA_HARNESS_DIR="$ROOT" \
+  bash harness/setup.sh >/dev/null 2>&1 || true
+if python3 -I -c "
+import json, sys
+doc = json.load(open(sys.argv[1], encoding='utf-8'))
+sys.exit(0 if sys.argv[2] in json.dumps(doc, ensure_ascii=False) else 1)
+" "$WSJ/claude-config/settings.json" "$WSJ/hooks" 2>/dev/null; then
+  ok "settings.json carries a workspaces path verbatim"
+else
+  bad "settings.json mangled a workspaces path containing sed metacharacters"
+fi
+rm -rf "$(dirname "$WSJ")"
 
 # ── 8. Idempotency ──────────────────────────────────────────────────
 # Re-running must be a no-op. cksum is POSIX and present on both macOS and
@@ -377,7 +996,7 @@ if [ -n "$SYS_PY" ]; then
   if "$SYS_PY" -c 'import py_compile,sys
 from pathlib import Path
 bad=[]
-for root in ("harness","scripts"):
+for root in ("gates","tools","bin","hooks","scripts"):
     for p in sorted(Path(root).rglob("*.py")):
         if "__pycache__" in str(p): continue
         try: py_compile.compile(str(p), doraise=True)
@@ -635,7 +1254,13 @@ if "$CTX" validate >/dev/null 2>&1; then
   ok "ctx validate ignores roster.json / index.json"
 else
   bad "ctx validate treats tool state as an issue document"
-  "$CTX" validate 2>&1 | while read -r line; do note "$line"; done
+  # Diagnostic: prints what `ctx validate` said so the failure is debuggable.
+  # Under `set -euo pipefail` a producer that exits non-zero -- exactly what a
+  # failing validate does -- aborted the whole script here, so the one command
+  # meant to explain a `bad` could stop every later section and the
+  # `verify: FAILED` summary from ever printing. `|| true` at the tail covers
+  # the pipeline as a whole.
+  "$CTX" validate 2>&1 | while read -r line; do note "$line"; done || true
 fi
 
 # Three-layer ctx: structured is derived (zero LLM), summary is judgement and
@@ -741,6 +1366,245 @@ fi
 
 unset QUANT_CONTEXT_DIR
 
+# --- L: the bound is a contract, not a writer-side habit --------------------
+# `enforce_caps` truncates on write, so the file stays small. But `ctx validate`
+# is the only check on a HAND-EDITED context, and `_validate` implements
+# `minItems` and never `maxItems` -- so the schema cannot express a ceiling and
+# an unbounded document passes. Two bounds, and the one that matters for
+# hand-edits is the one that was missing.
+L_PY="$(mktemp)"
+cat > "$L_PY" <<'LPY'
+import sys, json, copy
+sys.path.insert(0, ".")
+from bin import ctx
+
+bad = []
+
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+def base():
+    # Built to satisfy every required field the schema names, so a refusal can
+    # only mean the bound under test. A fixture that goes red for "missing
+    # required field" proves nothing about the ceiling it is named after.
+    return {
+        "version": 1,
+        "issue": {"key": "QUANT-1", "id": "QUANT-1", "title": "t",
+                  "created_at": "2026-01-01T00:00:00Z",
+                  "updated_at": "2026-01-01T00:00:00Z"},
+        "shared": {"goal": "g", "acceptance": [], "constraints": [],
+                   "decisions": [], "artifacts": []},
+        "agents": {"dev": {"role": "dev", "state": "in_progress", "notes": []}},
+        "log": [],
+    }
+
+def check(label, mutate, should="refuse"):
+    doc = base()
+    mutate(doc)
+    try:
+        ctx.validate_doc(doc)
+        refused = False
+        err = ""
+    except ctx.CtxError as e:
+        refused = True
+        err = str(e).replace("\n", " ")[:150]
+    if should == "refuse":
+        want("validate refuses " + label, refused, err)
+    else:
+        want("validate accepts " + label, not refused, err)
+
+# _validate implements minItems but not maxItems, so no array ceiling could be
+# expressed at all. This is the primitive the rest of these sit on.
+def setitem(doc, path, val):
+    node = doc
+    for p in path[:-1]:
+        node = node[p]
+    node[path[-1]] = val
+
+check("recent_comments over its rolling window",
+      lambda d: setitem(d, ["recent_comments"], {"comments": [
+          {"at": "2026-01-01T00:00:00Z", "author": "a", "human": False,
+           "comment": "c", "content": "x"} for _ in range(50)]}))
+
+
+check("notes over 10 per agent",
+      lambda d: d["agents"]["dev"].update({"notes": [
+          {"at": "2026-01-01T00:00:00Z", "text": "n"} for _ in range(50)]}))
+
+check("a note over 400 chars",
+      lambda d: d["agents"]["dev"].update({"notes": [
+          {"at": "2026-01-01T00:00:00Z", "text": "t" * 5000}]}))
+
+check("log entries over the roll",
+      lambda d: d.update({"log": [
+          {"at": "2026-01-01T00:00:00Z", "agent": "dev", "action": "updated",
+           "summary": "s"} for _ in range(5000)]}))
+
+check("a log summary with no bound",
+      lambda d: d.update({"log": [
+          {"at": "2026-01-01T00:00:00Z", "agent": "dev", "action": "updated",
+           "summary": "s" * 50000}]}))
+
+check("human_decisions over the roll",
+      lambda d: d.update({"summary": {"human_decisions": [
+          {"at": "2026-01-01T00:00:00Z", "text": "d"} for _ in range(50)]}}))
+
+check("a human decision with unbounded text",
+      lambda d: d.update({"summary": {"human_decisions": [
+          {"at": "2026-01-01T00:00:00Z", "text": "d" * 50000}]}}))
+
+# #165 per_agent keys are unconstrained while agents keys are not. A typo'd
+# slot name validates and G17 then cannot find summary.per_agent[actor] --
+# the agent wrote judgement and the gate reports it missing.
+check("a malformed per_agent slot name",
+      lambda d: d.update({"summary": {"per_agent": {"bad name!": "v"}}}))
+
+check("a malformed agent key",
+      lambda d: d.update({"agents": {"bad name!": {"role": "dev"}}}))
+
+# #214 `format: date-time` is an annotation this validator ignores. The writer
+# emits %Y-%m-%dT%H:%M:%SZ; a fabricated value passes, and ctx brief sorts
+# recent_comments by the at STRING, so a bad one silently reorders the window.
+check("a fabricated created_at",
+      lambda d: d["issue"].update({"created_at": "whenever"}))
+check("a fabricated log timestamp",
+      lambda d: d.update({"log": [
+          {"at": "not-a-time", "agent": "dev", "action": "updated",
+           "summary": "s"}]}))
+
+# Positive controls: a document the writer itself produces must stay valid.
+good = base()
+good["recent_comments"] = {"comments": [
+    {"at": "2026-01-01T00:00:00Z", "author": "a", "human": False,
+     "comment": "c", "content": "x"} for _ in range(8)]}
+good["agents"]["dev"]["notes"] = [
+    {"at": "2026-01-01T00:00:00Z", "text": "n"} for _ in range(10)]
+good["log"] = [{"at": "2026-01-01T00:00:00Z", "agent": "dev",
+                "action": "updated", "summary": "s"} for _ in range(50)]
+good["summary"] = {"human_decisions": [
+    {"at": "2026-01-01T00:00:00Z", "text": "d"} for _ in range(5)]}
+try:
+    ctx.validate_doc(good)
+    want("validate accepts a document at exactly the caps", True)
+except ctx.CtxError as e:
+    want("validate accepts a document at exactly the caps", False,
+         str(e).replace("\n", " ")[:150])
+
+# The caps live in two places -- `bin/ctx.py`'s constants and the schema's
+# maxItems/maxLength -- because a JSON file cannot import Python. That is
+# acceptable only while something refuses the drift; without this, changing
+# MAX_NOTE_CHARS silently leaves `ctx validate` enforcing the old number.
+
+# enforce_caps must roll what the schema bounds. A write that truncates and
+# then validates has to land inside the contract -- and a roll that lost
+# content must raise `stale`, the same signal the other caps use.
+big = base()
+big["recent_comments"] = {"comments": [
+    {"at": "2026-01-01T00:00:00Z", "author": "a", "human": False,
+     "comment": "c", "content": "x"} for _ in range(50)]}
+big["agents"]["dev"]["notes"] = [
+    {"at": "2026-01-01T00:00:00Z", "text": "t" * 5000} for _ in range(50)]
+big["log"] = [{"at": "2026-01-01T00:00:00Z", "agent": "dev",
+               "action": "updated", "summary": "s" * 50000} for _ in range(5000)]
+big["summary"] = {"human_decisions": [
+    {"at": "2026-01-01T00:00:00Z", "text": "d" * 50000} for _ in range(50)]}
+capped = ctx.enforce_caps(copy.deepcopy(big))
+want("enforce_caps rolls log",
+     len(capped.get("log", [])) <= 50, "got %d" % len(capped.get("log", [])))
+want("enforce_caps caps a log summary",
+     all(len(e.get("summary") or "") <= 200 for e in capped.get("log", [])),
+     "got %s" % [len(e.get("summary") or "") for e in capped.get("log", [])][:3])
+want("enforce_caps rolls human_decisions",
+     len((capped.get("summary") or {}).get("human_decisions") or []) <= 5,
+     "got %d" % len((capped.get("summary") or {}).get("human_decisions") or []))
+want("enforce_caps caps human_decisions text",
+     all(len(e.get("text") or "") <= 500
+         for e in (capped.get("summary") or {}).get("human_decisions") or []))
+want("enforce_caps sets stale when a roll lost content",
+     bool((capped.get("summary") or {}).get("stale")))
+
+# And after the roll the document must be schema-valid -- that is the whole
+# point of the two agreeing.
+try:
+    ctx.validate_doc(capped)
+    want("a capped document is schema-valid", True)
+except ctx.CtxError as e:
+    want("a capped document is schema-valid", False,
+         str(e).replace("\n", " ")[:150])
+
+print("L problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+LPY
+if LOUT="$(python3 -I "$L_PY" 2>&1)"; then
+  ok "context caps are a contract the validator enforces"
+else
+  bad "context caps: $LOUT"
+
+
+fi
+rm -f "$L_PY"
+
+DRC_PY="$(mktemp)"
+cat > "$DRC_PY" <<'DRCPY'
+import json, sys
+sys.path.insert(0, ".")
+from bin import ctx
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: schema=%r const=%r" % (label, got, expected))
+
+P = json.load(open("schemas/issue-context.schema.json"))["properties"]
+pairs = [
+    ("recent_comments.comments.maxItems",
+     P["recent_comments"]["properties"]["comments"].get("maxItems"), ctx.MAX_RECENT_COMMENTS),
+    ("recent_comments.content.maxLength",
+     P["recent_comments"]["properties"]["comments"]["items"]["properties"]["content"].get("maxLength"),
+     ctx.MAX_RECENT_CHARS),
+    ("agents.notes.maxItems",
+     P["agents"]["additionalProperties"]["properties"]["notes"].get("maxItems"),
+     ctx.MAX_NOTES_PER_AGENT),
+    ("agents.notes.text.maxLength",
+     P["agents"]["additionalProperties"]["properties"]["notes"]["items"]["properties"]["text"].get("maxLength"),
+     ctx.MAX_NOTE_CHARS),
+    ("log.maxItems", P["log"].get("maxItems"), ctx.MAX_LOG_ENTRIES),
+    ("log.summary.maxLength",
+     P["log"]["items"]["properties"]["summary"].get("maxLength"), ctx.MAX_LOG_SUMMARY_CHARS),
+    ("human_decisions.maxItems",
+     P["summary"]["properties"]["human_decisions"].get("maxItems"), ctx.MAX_HUMAN_DECISIONS),
+    ("human_decisions.text.maxLength",
+     P["summary"]["properties"]["human_decisions"]["items"]["properties"]["text"].get("maxLength"),
+     ctx.MAX_HUMAN_DECISION_CHARS),
+    ("summary.global.maxLength",
+     P["summary"]["properties"]["global"].get("maxLength"), ctx.MAX_GLOBAL_SUMMARY_CHARS),
+    ("summary.per_agent.maxLength",
+     P["summary"]["properties"]["per_agent"]["additionalProperties"].get("maxLength"),
+     ctx.MAX_SUMMARY_CHARS),
+]
+for label, got, expected in pairs:
+    want("cap " + label, got, expected)
+
+print("cap drift: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+DRCPY
+if DROUT="$(python3 -I "$DRC_PY" 2>&1)"; then
+  ok "the schema's caps match bin/ctx.py's constants"
+else
+  bad "cap drift: $DROUT"
+fi
+rm -f "$DRC_PY"
+
+unset QUANT_CONTEXT_DIR
+
 # ── 12. Delegation fan-out, /note, hook trace ─────────────────────────
 # Multica's pending-task dedup is thread-scoped, so it will not stop one
 # comment carrying two mentions from running two agents in parallel. The gate
@@ -753,6 +1617,20 @@ GT="$T/gate"
 mkdir -p "$GT"
 export QUANT_CONTEXT_DIR="$GT/ctx"
 mkdir -p "$QUANT_CONTEXT_DIR"
+
+# A cached roster, so identity can be checked offline. `--delegate` names a
+# target; whether that name is the agent the body will wake is a fact about the
+# roster, not about the label the author typed next to the UUID.
+cat > "$QUANT_CONTEXT_DIR/roster.json" <<'ROSTER'
+{
+  "fetched_at": 1,
+  "agents": [
+    {"name": "Dev",  "id": "e22daaff-17f7-4cde-b61c-0cdb5d90cba8", "archived": false},
+    {"name": "Test", "id": "2ddfc130-348a-4d96-b05f-83b124779a6d", "archived": false}
+  ],
+  "squads": []
+}
+ROSTER
 
 targets() { printf '%s\n' "$2" > "$GT/b.md"; "$MT" targets "$GT/b.md" 2>/dev/null; }
 
@@ -777,25 +1655,30 @@ else
   bad "targets: counted an inert link as a target: $T3"
 fi
 
+# Each refusal asserts on the *reason*, not just a non-zero exit. Without
+# `--dry-run` and without a message check, a body that got past the policy
+# gates failed later with "multica CLI not found" and the fixture called that
+# a policy refusal. Exit codes alone cannot tell the two apart.
+pc_refuses() {  # pc_refuses <expected-substring> <args...>
+  local want="$1"; shift
+  local out rc=0
+  out="$("$PC" DEV-X "$@" --agent probe --dry-run 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    bad "post-comment accepted: $*"
+    return
+  fi
+  case "$out" in
+    *"$want"*) ok "post-comment refuses: $want" ;;
+    *) bad "post-comment refused $* for the wrong reason: $(printf '%s' "$out" | tr '\n' ' ' | head -c 120)" ;;
+  esac
+}
+
 printf '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8) and [@Test](mention://agent/2ddfc130-348a-4d96-b05f-83b124779a6d)\n' > "$GT/fan.md"
-if "$PC" DEV-X --content-file "$GT/fan.md" --agent probe >/dev/null 2>&1; then
-  bad "post-comment accepted a two-agent fan-out"
-else
-  ok "post-comment refuses a two-agent fan-out"
-fi
+pc_refuses "Delegate one task to one agent" --content-file "$GT/fan.md"
 
 printf '[@Dev](mention://agent/e22daaff-17f7-4cde-b61c-0cdb5d90cba8)\n' > "$GT/one.md"
-if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Test >/dev/null 2>&1; then
-  bad "post-comment accepted --delegate naming a different agent"
-else
-  ok "post-comment refuses --delegate that does not match the body"
-fi
-
-if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --note --delegate Dev >/dev/null 2>&1; then
-  bad "post-comment accepted --note with --delegate"
-else
-  ok "post-comment refuses --note together with --delegate"
-fi
+pc_refuses "but --delegate names" --content-file "$GT/one.md" --delegate Test
+pc_refuses "mutually exclusive" --content-file "$GT/one.md" --note --delegate Dev
 
 # /note is what makes a comment inert. Assert the prefix lands as the body's
 # first token — isNoteComment matches on the first whitespace-delimited token,
@@ -820,6 +1703,471 @@ if "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Dev --dry-ru
 else
   bad "post-comment refused a well-formed single delegation"
 fi
+
+# --- #88: a delegation is keyed on identity, not on a display label -----
+# Multica wakes the UUID. A label is decoration: `[@Dev](mention://agent/<other>)`
+# with `--delegate Dev` would record Dev and run <other>.
+# #88 --delegate keys on the display name while Multica wakes the UUID.
+# `[@Dev](mention://agent/<someone-else>)` with `--delegate Dev` is accepted,
+# and the work goes to someone else under Dev's name in the record.
+printf '[Dev](mention://agent/11111111-1111-4111-8111-111111111111)\n' > "$GT/wrong-uuid.md"
+# keep the [@ form the real bodies use
+printf '[@Dev](mention://agent/11111111-1111-4111-8111-111111111111)\n' > "$GT/wrong-uuid.md"
+if "$PC" DEV-X --content-file "$GT/wrong-uuid.md" --agent probe --delegate Dev --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a delegation whose UUID is not the named agent"
+else
+  ok "post-comment refuses a delegation whose UUID is not the named agent"
+fi
+
+# The inverse: naming the target by its UUID is the precise form and must work.
+if "$PC" DEV-X --content-file "$GT/one.md" --agent probe \
+     --delegate e22daaff-17f7-4cde-b61c-0cdb5d90cba8 --dry-run >/dev/null 2>&1; then
+  ok "post-comment accepts a delegation named by UUID"
+else
+  bad "post-comment refused a delegation named by its UUID"
+fi
+
+# A name the roster does not know cannot be verified against any UUID. That is
+# not a pass -- it is the exact state in which the wrong agent gets the work.
+printf '[@Ghost](mention://agent/33333333-3333-4333-8333-333333333333)\n' > "$GT/ghost.md"
+if "$PC" DEV-X --content-file "$GT/ghost.md" --agent probe --delegate Ghost --dry-run >/dev/null 2>&1; then
+  bad "post-comment accepted a delegation to a name it cannot resolve"
+else
+  ok "post-comment refuses a delegation to an unresolvable name"
+fi
+
+# --- #102/#191: the override says which gate, and --agent is checked first --
+OVR_PY="$(mktemp)"
+cat > "$OVR_PY" <<'OVRPY'
+import re
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+pc = Path("bin/post-comment").read_text(encoding="utf-8")
+
+# #191 -- `--agent` reaches `ctx log` only after the comment has posted. A
+# malformed name used to leave a real comment and a trace entry the log then
+# refused. Same rule as bin/ctx's AGENT_NAME_RE, checked before the post.
+want("--agent is validated before the post",
+     bool(re.search(r"--agent .* must match", pc)),
+     "no shape check")
+agent_checks = [m.start() for m in re.finditer(r"--agent .* must match", pc)]
+post_at = pc.find('RESP="$("$MULTICA"')
+want("--agent is validated before the comment is posted",
+     all(i < post_at for i in agent_checks),
+     "the check sits after the post")
+
+# #102 -- the override record must name the gate that was bent. Four checks
+# take --force: the 结论 shape (two directions), the role size cap, and the
+# language rule. `role:sizeB` cannot answer "which one".
+want("the override record carries a gate name",
+     "OVERRIDDEN" in pc and re.search(r'--value "\$\{OVERRIDDEN', pc),
+     "the record still stores only role:size")
+for gate in ("shape:terminal-without-conclusion",
+             "shape:conclusion-on-intermediate",
+             "size:",
+             "language:"):
+    want("the override names %r" % gate, gate in pc, "not recorded")
+
+# And every --force escape must feed OVERRIDDEN -- an override that records
+# nothing is the silent one.
+force_sites = len(re.findall(r'if \[ "\$FORCE" -eq 1 \]', pc))
+recorded = len(re.findall(r'OVERRIDDEN="\$\{OVERRIDDEN', pc))
+want("every force escape feeds the record",
+     recorded >= 4 and recorded >= force_sites - 1,
+     "%d force branches, %d record" % (force_sites, recorded))
+
+print("override/agent problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+OVRPY
+if OVROUT="$(python3 -I "$OVR_PY" 2>&1)"; then
+  ok "the override record names the gate, and --agent is checked before the post"
+else
+  bad "override/agent: $OVROUT"
+fi
+rm -f "$OVR_PY"
+
+# --- the four the review left open ---------------------------------------
+# #143/#147: a hint is a remedy, and a remedy an agent cannot copy from its
+#   per-run workdir is not a remedy. `python3 tools/trace_writer.py` and
+#   `bin/mc` resolve against the workdir, which holds neither. verify.sh runs
+#   at the repo root, so CI is blind to it.
+# #130: `evidence` falls back to `evidence_path`, and the anchor check then
+#   greps the PATH STRING. A real infra escalation pointing at a log is
+#   refused because "task/infra.log" contains no "Traceback".
+# #167: `_HARNESS_PATH_LEFTOVER_RE = _HARNESS_PATH_RE` -- the guard is the
+#   rewrite pattern's own alias, so after `re.sub` it can never match. And
+#   `./bin/ctx` / `foo/bin/ctx` are deliberately not rewritten (idempotency),
+#   so they reach Multica as relative paths with no error at all.
+LEFT_PY="$(mktemp)"
+cat > "$LEFT_PY" <<'LPY'
+import importlib.util, inspect, re, sys
+from pathlib import Path
+
+sys.path.insert(0, ".")
+spec = importlib.util.spec_from_file_location("sync", "scripts/sync-agents.py")
+sync = importlib.util.module_from_spec(spec); spec.loader.exec_module(sync)
+from gates import g13_blocked_reason as g13
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+# #143 / #147 -- the remedy text an agent sees is the `hint=`, not the
+# docstring. A comment naming `bin/mc` is prose about the tool; a hint is a
+# command somebody is meant to copy into a per-run workdir that holds no bin/.
+for path, label in [
+    ("gates/g24_finalize_monopoly.py", "g24"),
+    ("gates/g28_roadmap_advanced.py", "g28"),
+]:
+    text = Path(path).read_text(encoding="utf-8")
+    # Only what the agent is told to run: the `hint=` argument. A docstring
+    # naming `bin/mc` is prose about the tool; a hint is a command somebody
+    # copies into a per-run workdir that holds no bin/.
+    remedy = " ".join(
+        m.group(2) or m.group(3) or ""
+        for m in re.finditer(r"hint=\s*(?:\"\"\"(.*?)\"\"\"|'(.*?)'|\"(.*?)\")", text, re.S)
+    )
+    bare = re.findall(r"(?<!HARNESS_ROOT/)\b(?:python3\s+)?((?:tools|bin|gates|rules)/[\w./-]+)", remedy)
+    want("%s remedy names an absolute harness path" % label,
+         not bare, "bare relative path(s) %r" % bare[:4])
+
+# #130 -- an escalation that cites a log file must be judged on the log
+logf = Path("task")  # placeholder; the fixture writes one below
+want("g13 reads the file an evidence_path names",
+     "evidence_path" in inspect.getsource(g13.check)
+     and ("read_text" in inspect.getsource(g13.check)
+          or "open(" in inspect.getsource(g13.check)
+          or "_read_evidence" in inspect.getsource(g13)),
+     "the path string is graded, never the file it names")
+
+# #167 -- the leftover guard must be its own pattern
+src = Path("scripts/sync-agents.py").read_text(encoding="utf-8")
+m = re.search(r"_HARNESS_PATH_LEFTOVER_RE\s*=\s*(.+)", src)
+rhs = m.group(1).strip() if m else ""
+want("the leftover guard is not the rewrite pattern",
+     rhs not in ("_HARNESS_PATH_RE",),
+     "_HARNESS_PATH_LEFTOVER_RE = %s" % rhs)
+
+# The rewrite must not leave a relative harness path behind. `./bin/ctx` was
+# the hole: the idempotency lookbehind refused it, so it was neither rewritten
+# nor reported and sailed to Multica as a path that resolves against the
+# per-run workdir and finds nothing.
+for t in ["run bin/ctx log", "run ./bin/ctx log", "./gates/g01_task_type",
+          "see rules/x.md", "python3 tools/trace_writer.py"]:
+    rewritten = sync.rewrite_harness_paths(t)
+    leaked = re.findall(r"(?<!HARNESS_ROOT/)(?:^|\s)(?:\./)?(?:bin|gates|tools|rules|schemas)/[\w./-]+", rewritten)
+    want("the rewrite leaves no relative harness path: %r" % t,
+         not leaked, "leaked %r (rewritten to %r)" % (leaked, rewritten))
+
+# The guard must be able to fire at all. Testing it only on rewritten text
+# proves nothing: a guard that can never fire passes every case. Give it the
+# bare form directly.
+want("the leftover guard fires on a bare harness path",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("run bin/ctx log") is not None)
+want("the leftover guard fires on a ./ path",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("run ./bin/ctx log") is not None)
+want("an already-rewritten path is not a leftover",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("run $HARNESS_ROOT/bin/ctx log") is None)
+want("a system path is not a leftover",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("see /usr/bin/env") is None)
+want("someone else's bin is not a leftover",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("use foo/bin/ctx") is None)
+
+print("leftover/hint problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+LPY
+if LOUT="$(python3 -I "$LEFT_PY" 2>&1)"; then
+  ok "hints name absolute paths, and a relative harness path is never silent"
+else
+  bad "leftover/hint: $LOUT"
+fi
+rm -f "$LEFT_PY"
+
+# --- the recent window: 8 rows, humans kept longer ------------------------
+# The rule in rules/agent-quantities-principles.md is "≤ 8 rows, human rows
+# kept longer". Splitting the budget as `humans[-5:] + agents[-3:]` reserved
+# five slots for humans whether or not any human spoke, so an all-agent
+# conversation kept 3 of 8 and the other 5 sat empty. The two ends of the
+# file also disagreed: enforce_caps kept 8, the writer kept 3.
+WIN_PY="$(mktemp)"
+cat > "$WIN_PY" <<'WINPY'
+import sys
+sys.path.insert(0, ".")
+from bin import ctx
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+def rows(n_agents, n_humans):
+    out = [{"at": "2026-01-01T00:00:00Z", "author": f"a{i}", "human": False,
+            "comment": None, "content": "x"} for i in range(n_agents)]
+    out += [{"at": "2026-01-01T00:00:01Z", "author": "h", "human": True,
+             "comment": None, "content": "x"} for _ in range(n_humans)]
+    return out
+
+def window(rs):
+    """The roll the writer applies, as a pure function of the rows."""
+    doc = {"recent_comments": {"comments": list(rs)}}
+    ctx.enforce_caps(doc)
+    return doc["recent_comments"]["comments"]
+
+want("all agent rows fill the window",
+     len(window(rows(20, 0))), 8)
+want("all human rows fill the window",
+     len(window(rows(0, 20))), 5)
+want("humans are kept and agents fill the rest",
+     len(window(rows(20, 2))), 8)
+want("the humans survive the roll",
+     sum(1 for r in window(rows(20, 2)) if r.get("human")), 2)
+want("a full human crowd is still bounded",
+     sum(1 for r in window(rows(20, 20)) if r.get("human")), 5)
+want("the window is never over the ceiling",
+     all(len(window(rows(a, h))) <= 8
+         for a in range(0, 12, 3) for h in range(0, 12, 3)), True)
+
+# The writer's own roll must agree with enforce_caps -- one rule, one window.
+want("enforce_caps keeps the most recent rows",
+     [r["author"] for r in window(rows(10, 0))[-1:]], ["a9"])
+
+print("window problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+WINPY
+if WINOUT="$(python3 -I "$WIN_PY" 2>&1)"; then
+  ok "the recent window fills all 8 slots and keeps humans longer"
+else
+  bad "recent window: $WINOUT"
+fi
+rm -f "$WIN_PY"
+
+# --- _resolve_agent_uuid: a duplicated or archived name is not a target ----
+RA_PY="$(mktemp)"
+cat > "$RA_PY" <<'RAPY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("or_", "bin/orch_reconcile.py")
+OR = importlib.util.module_from_spec(spec); spec.loader.exec_module(OR)
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+# Stub the roster so no CLI is needed.
+def with_roster(rows, fn, name):
+    old = (OR.find_multica, OR.run_json)
+    OR.find_multica = lambda: "multica"
+    OR.run_json = lambda args: (0, rows)
+    try:
+        return fn(name)
+    finally:
+        (OR.find_multica, OR.run_json) = old
+
+# Two live records with one name: picking the first wakes the wrong agent.
+dup = [
+    {"name": "Finalize", "id": "11111111-1111-4111-8111-111111111111"},
+    {"name": "Finalize", "id": "22222222-2222-4222-8222-222222222222"},
+]
+want("a duplicated live name resolves to nothing",
+     with_roster(dup, OR._resolve_agent_uuid, "Finalize"), None)
+
+# An archived record is a record no agent runs. Waking it is a no-op that
+# reads like a dispatch.
+arch = [
+    {"name": "Finalize", "id": "11111111-1111-4111-8111-111111111111",
+     "archived_at": "2026-01-01T00:00:00Z"},
+]
+want("an archived record resolves to nothing",
+     with_roster(arch, OR._resolve_agent_uuid, "Finalize"), None)
+
+# One live plus one archived is one live target, and it is the live one.
+mixed = [
+    {"name": "Finalize", "id": "11111111-1111-4111-8111-111111111111"},
+    {"name": "Finalize", "id": "22222222-2222-4222-8222-222222222222",
+     "archived_at": "2026-01-01T00:00:00Z"},
+]
+want("a unique live name resolves",
+     with_roster(mixed, OR._resolve_agent_uuid, "Finalize"),
+     "11111111-1111-4111-8111-111111111111")
+
+# An unknown name is still nothing.
+want("an unknown name resolves to nothing",
+     with_roster([{"name": "Dev", "id": "x"}], OR._resolve_agent_uuid, "Finalize"),
+     None)
+
+print("resolve_agent_uuid problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+RAPY
+if RAOUT="$(python3 -I "$RA_PY" 2>&1)"; then
+  ok "a duplicated or archived roster name resolves to no target"
+else
+  bad "orch-reconcile name resolution: $RAOUT"
+fi
+rm -f "$RA_PY"
+
+# --- find_entry: a duplicated live name is ambiguous, not "whichever sorts first"
+FE_PY="$(mktemp)"
+cat > "$FE_PY" <<'FEPY'
+import sys
+sys.path.insert(0, ".")
+from bin import mention as M
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+dup = {"agents": [
+    {"name": "Dev", "id": "11111111-1111-4111-8111-111111111111", "archived": False},
+    {"name": "Dev", "id": "22222222-2222-4222-8222-222222222222", "archived": False},
+], "squads": []}
+
+# Two live records with one name is not a resolvable name. Taking the first
+# means `mention agent Dev` can hand out either UUID depending on list order,
+# and `post-comment --delegate Dev` then accepts a body naming the other one.
+try:
+    kind, entry = M.find_entry(dup, "agent", "Dev")
+    want("a duplicated live name is ambiguous", None, "raised")
+except M.MentionError as exc:
+    want("a duplicated live name is ambiguous",
+         "ambiguous" in str(exc), True)
+except Exception as exc:
+    want("a duplicated live name is ambiguous", None, f"MentionError, got {exc!r}")
+
+# A unique name still resolves, exactly and case-insensitively.
+one = {"agents": [
+    {"name": "Dev", "id": "11111111-1111-4111-8111-111111111111", "archived": False},
+], "squads": []}
+kind, entry = M.find_entry(one, "agent", "Dev")
+want("a unique name resolves", (kind, entry["id"]),
+     ("agent", "11111111-1111-4111-8111-111111111111"))
+kind, entry = M.find_entry(one, "agent", "dev")
+want("a unique name resolves case-insensitively", entry["id"],
+     "11111111-1111-4111-8111-111111111111")
+
+# Archived records are already excluded; one archived and one live is not a
+# duplicate, it is one live name.
+mixed = {"agents": [
+    {"name": "Dev", "id": "11111111-1111-4111-8111-111111111111", "archived": False},
+    {"name": "Dev", "id": "22222222-2222-4222-8222-222222222222", "archived": True},
+], "squads": []}
+kind, entry = M.find_entry(mixed, "agent", "Dev")
+want("archived plus live is one live name", entry["id"],
+     "11111111-1111-4111-8111-111111111111")
+
+print("find_entry problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+FEPY
+if FEOUT="$(python3 -I "$FE_PY" 2>&1)"; then
+  ok "a duplicated live roster name is ambiguous, not first-match"
+else
+  bad "mention find_entry: $FEOUT"
+fi
+rm -f "$FE_PY"
+
+# --- K: the mention regexes ---------------------------------------------
+# Two regexes, two notions of "this mention is real". `targets` hands the id
+# straight to Multica; `check` decides what to strip before bare-@ detection.
+# If they disagree, a body can be silent to the gate and inert to the queue.
+K_PY="$(mktemp)"
+cat > "$K_PY" <<'KPY'
+import sys
+sys.path.insert(0, ".")
+from bin import mention as M
+
+bad = []
+
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+REAL = "e22daaff-17f7-4cde-b61c-0cdb5d90cba8"
+TRUNC = "e22daaff"          # short enough to look like a hex token, not an id
+GARBAGE = "not-an-uuid-at-all"
+
+# A truncated id is NOT a delegation target. `targets` hands the id straight
+# to Multica, which wakes nobody on a partial UUID -- the comment looks like a
+# delegation and is a no-op. A plus-quantifier hex pattern accepted it.
+want("targets: a truncated id is not a working mention",
+     bool(M.WORKING_MENTION.search("[@Dev](mention://agent/%s)" % TRUNC)), False)
+want("targets: a garbage id is not a working mention",
+     bool(M.WORKING_MENTION.search("[@Dev](mention://agent/%s)" % GARBAGE)), False)
+want("targets: a real uuid is a working mention",
+     bool(M.WORKING_MENTION.search("[@Dev](mention://agent/%s)" % REAL)), True)
+want("targets: `all` is a working mention",
+     bool(M.WORKING_MENTION.search("[@All](mention://agent/all)")), True)
+
+# VALID_MENTION decides what is stripped before bare-@ detection. A malformed
+# mention must NOT be stripped: it renders as text and wakes nobody, which is
+# exactly the failure `mention check` exists to catch. Stripping it made the
+# one case the gate is named after pass silently.
+want("check: a malformed mention is not stripped as valid",
+     bool(M.VALID_MENTION.search("[@Dev](mention://agent/%s)" % GARBAGE)), False)
+want("check: a malformed mention surfaces as a bare mention",
+     M.find_bare_mentions("[@Dev](mention://agent/%s)" % GARBAGE, ["Dev"]), ["Dev"])
+want("check: a truncated id surfaces as a bare mention",
+     M.find_bare_mentions("[@Dev](mention://agent/%s)" % TRUNC, ["Dev"]), ["Dev"])
+want("check: a real mention is stripped and stays silent",
+     M.find_bare_mentions("[@Dev](mention://agent/%s)" % REAL, ["Dev"]), [])
+
+# Inert kinds (issue/project) are well-formed markdown that never enqueues
+# work. They must still be stripped -- a body may link an issue without
+# delegating -- and must never count as a target.
+want("check: an issue link is well-formed and stays silent",
+     M.find_bare_mentions("[X](mention://issue/%s)" % REAL, ["X"]), [])
+want("targets: an issue link is not a working mention",
+     bool(M.WORKING_MENTION.search("[X](mention://issue/%s)" % REAL)), False)
+
+# BARE_AT's lookbehind is Unicode word-char, so a CJK character before @
+# swallows the mention entirely -- and this repo's comments are Chinese.
+want("check: a bare @ preceded by CJK is caught",
+     M.find_bare_mentions("联系@Dev 麻烦看一下", ["Dev"]), ["Dev"])
+want("check: a bare @ at the start of CJK prose is caught",
+     M.find_bare_mentions("@Dev中文", ["Dev"]), ["Dev"])
+want("check: a CJK name after CJK prose is caught",
+     M.find_bare_mentions("请@张三 过目", ["张三"]), ["张三"])
+want("check: ASCII prose still caught",
+     M.find_bare_mentions("ping @Dev now", ["Dev"]), ["Dev"])
+want("check: a package specifier is still not a person",
+     M.find_bare_mentions("package @scope/name", ["scope"]), [])
+
+print("K-regex problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+sys.exit(1 if bad else 0)
+KPY
+if KOUT="$(python3 -I "$K_PY" 2>&1)"; then
+  ok "mention regexes: one UUID shape, CJK is a boundary"
+else
+  bad "mention regexes: $KOUT"
+fi
+rm -f "$K_PY"
 
 # Language follows the reader. `blocked` and `escalated` are terminal by
 # definition — a human judges them — so they are Chinese and open with a
@@ -874,6 +2222,18 @@ fi
 # failure and left the gate untested wherever multica is not installed —
 # exactly the CI runner's condition.
 NOCLI_DIR="$(mktemp -d)"
+# A cached roster is data, not a CLI. The realistic offline case is "refreshed
+# earlier, network gone", and the gate has to resolve identity from disk.
+cat > "$NOCLI_DIR/roster.json" <<'ROSTER'
+{
+  "fetched_at": 1,
+  "agents": [
+    {"name": "Dev",  "id": "e22daaff-17f7-4cde-b61c-0cdb5d90cba8", "archived": false},
+    {"name": "Test", "id": "2ddfc130-348a-4d96-b05f-83b124779a6d", "archived": false}
+  ],
+  "squads": []
+}
+ROSTER
 if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" \
      QUANT_CONTEXT_DIR="$NOCLI_DIR" \
      "$PC" DEV-X --content-file "$GT/one.md" --agent probe --delegate Dev \
@@ -1047,21 +2407,32 @@ else
 fi
 
 # bin/mc's closed set: out-of-set verbs and flags exit 2 and print the set.
-if bash bin/mc create x >/dev/null 2>&1; then
+#
+# `MULTICA_BIN=/bin/false` on every one of these. Without it the command dies
+# at `find_multica` with "multica CLI not found" and the assertion calls that a
+# refusal -- so the test would pass with the STATUS_VALUES check deleted. The
+# stub makes the lookup succeed and fail later, so the exit code can only come
+# from the check under test.
+MC_EARLY="MULTICA_BIN=/bin/false"
+if env $MC_EARLY bash bin/mc create x >/dev/null 2>&1; then
   bad "mc accepted an out-of-set verb"
 else
   ok "mc refuses an out-of-set verb"
 fi
-if bash bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
+if env $MC_EARLY bash bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
   bad "mc accepted an out-of-set flag"
 else
   ok "mc refuses an out-of-set flag"
 fi
-if bash bin/mc status QUANT-1 frobnicated >/dev/null 2>&1; then
-  bad "mc accepted a status outside the closed set"
-else
-  ok "mc refuses a status outside the closed set"
-fi
+# Assert on the REASON, not just the exit code. An exit code alone cannot tell
+# "the closed set refused it" from "the CLI lookup failed" -- and the latter
+# would pass even with the STATUS_VALUES check deleted. The stub already pins
+# the lookup; the message pins which check fired.
+MC_OUT="$(env $MC_EARLY bash bin/mc status QUANT-1 frobnicated 2>&1 || true)"
+case "$MC_OUT" in
+  *"status must be one of"*) ok "mc refuses a status outside the closed set" ;;
+  *) bad "mc refused frobnicated for the wrong reason: $(printf '%s' "$MC_OUT" | tr '\n' ' ' | head -c 120)" ;;
+esac
 if bash bin/mc issue-get >/dev/null 2>&1; then
   bad "mc accepted a missing positional"
 else
@@ -1131,8 +2502,20 @@ want("nesting: a parent that is a child is refused",
      mc.parent_is_nested({"parent_issue_id": "x"}), True)
 want("nesting: a top-level parent is allowed",
      mc.parent_is_nested({"parent_issue_id": None}), False)
-want("nesting: an unreadable record is not a pass",
-     mc.parent_is_nested({"parent_issue_id": "x"}), True)
+# An unreadable record is NOT what the label above used to assert. That line
+# fed `{"parent_issue_id": "x"}` -- a readable, nested parent, the exact same
+# input and expectation as the case before it -- and passed for the same
+# reason, which is no reason at all. `parent_is_nested` is a pure predicate:
+# on a record it cannot read it returns False, because a lookup failure must
+# not be certified "safe to nest" either. The refusal belongs to the caller
+# (bin/mc.py: a missing record is `return 2`), so "not a pass" has to be
+# proven at the caller, which is the e2e below.
+want("nesting: an unreadable record is declined, not certified safe",
+     mc.parent_is_nested(None), False)
+want("nesting: a non-dict record is declined, not certified safe",
+     mc.parent_is_nested("garbage"), False)
+want("nesting: an empty record is declined, not certified safe",
+     mc.parent_is_nested({}), False)
 
 # Human-proxy gate. `bin/mc` refuses a top-level issue because those are opened
 # by a person; Mika is the human typing hand, so it may. It must learn that
@@ -1218,6 +2601,19 @@ try:
     mc.fetch_issue_json = lambda _mc, key: {"id": "p", "parent_issue_id": "x"}
     rc2 = mc.main(["issue-create", "--title", "child", "--parent", "QUANT-1", "--stage", "1"])
     want("e2e: a nested parent is still refused", rc2, 2)
+
+    # The shape the "unreadable" label named and never tested. A lookup that
+    # comes back empty is not permission -- "could not check" is exactly the
+    # state in which PAS-37 -> 40 -> 42 happened -- so the create must be
+    # refused AND must never reach the multica call. Testing only the pure
+    # predicate cannot reach this: `parent_is_nested` answers False and the
+    # refusal is entirely in the caller.
+    del _raised[:]
+    mc.fetch_issue_json = lambda _mc, key: None
+    rc3 = mc.main(["issue-create", "--title", "child", "--parent", "QUANT-1", "--stage", "1"])
+    want("e2e: an unreadable parent refuses the create", rc3, 2)
+    want("e2e: an unreadable parent never reaches the multica call",
+         any(k[0] == "run" for k in _raised), False)
 finally:
     (mc.find_multica, mc.resolve_human_proxy,
      mc.fetch_issue_json, subprocess.run) = _saved
@@ -1533,7 +2929,7 @@ fi
 # a lint run recorded as test_run is history: `check` re-validating it would
 # report FAIL schema on events that were legal when written, and move the
 # "refused forever" problem from G14 onto the integrity checker.
-printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task" 2>/dev/null || true
+printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}'
 mkdir -p "$TT2/task"
 printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task/execution_trace.jsonl"
 if tw check --workspace "$TT2" >/dev/null 2>&1; then
@@ -1837,18 +3233,264 @@ else
   bad "a missing input produced no escalate_request"
 fi
 
-# cross-field constraints only fire when their premise holds
+# …and that escalation has to survive the gate that grades escalations. G13's
+# whitelist omitted the very reason codes the harness itself emits and
+# documents, so a run that correctly escalated failed G13 for it.
+G13="$(python3 -I gates/g13_blocked_reason.py --workspace "$CT" --json 2>/dev/null || true)"
+if printf '%s' "$G13" | grep -q 'contract_input_missing'; then
+  bad "G13 refused the escalation contract.py itself emits"
+else
+  ok "G13 accepts the reason codes the harness emits"
+fi
+
+# #32 — a workspace can hold several issues' contexts. Reading the first one
+# alphabetically meant a run on ZZZ-2 passed its contract on AAA-1's acceptance
+# criteria: the check looked at the wrong issue's answer sheet.
+CTX2="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CTX2/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init AAA-1 --id a --title "decoy" --agent orchestrator >/dev/null 2>&1
+bash bin/ctx set  AAA-1 --key acceptance --value "the decoy's criteria" >/dev/null 2>&1
+bash bin/ctx init ZZZ-2 --id z --title "the real one" --agent orchestrator >/dev/null 2>&1
+# The trace says this run is on ZZZ-2. ZZZ-2 has no acceptance on record.
+python3 -I tools/trace_writer.py emit --workspace "$CTX2" --phase P0 \
+  --actor plan --action task_started \
+  --data '{"issue_key":"ZZZ-2","agent":"plan","role":"plan"}' >/dev/null 2>&1 || true
+if python3 -I gates/contract.py --agent dev --phase pre \
+     --workspace "$CTX2" --no-escalate >/dev/null 2>&1; then
+  bad "contract pre passed on another issue's context"
+else
+  ok "contract reads this run's context, not the first alphabetically"
+fi
+unset QUANT_CONTEXT_DIR
+
+# cross-field constraints only fire when their premise holds. The plan facts
+# are on the `plan_finalized` event, so that is where the constraint points.
+# Assert on the *constraint name*, not on the exit code: dev's post phase also
+# requires code_changed/pr_created/writeback, and a missing output would make
+# this pass with the rule deleted.
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
   --action plan_finalized \
   --data '{"delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
-if python3 -I gates/contract.py --agent dev --phase post \
-     --workspace "$CT" --no-escalate >/dev/null 2>&1; then
-  bad "contract accepted complete_single_turn with three iterations"
-else
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
+  --action pr_created --data '{"url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"agent/dev/x","sha":"abc"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT" --phase P2 --actor dev \
+  --field pr_url --value "https://github.com/o/r/pull/1" --target DEV-1 --issue-id DEV-1 >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
   ok "contract cross-field constraint caught a single-turn plan with three iterations"
+else
+  bad "the single-turn constraint did not fire on three iterations: $(printf '%s' "$OUT" | tr -d '\n' | head -c 160)"
 fi
+
+# …and it must not fire on a plan that declared the other mode. `equals` was
+# ignored on metadata and trace_field, so the premise held for every mode and
+# a split delivery with three iterations was refused too.
+python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
+  --action plan_finalized \
+  --data '{"delivery_mode":"split_by_factor","recommended_mode":"split_by_factor","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
+  bad "a when:equals premise fired for a delivery_mode it does not name"
+else
+  ok "a when:equals premise holds only on a matching value"
+fi
+
+# `produces_required` is what THIS role leaves behind. It matched any event
+# with that action anywhere in the shared trace, so `--agent test --phase post`
+# passed on dev's test_run and the role produced nothing.
+CT3="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT3" --phase P3 --actor dev \
+  --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":5,"failed_count":0}' >/dev/null 2>&1
+# dev also writes back, so the *only* thing that can fail is the scoping.
+python3 -I tools/trace_writer.py writeback --workspace "$CT3" --phase P3 --actor dev \
+  --field test_report --value "t.log" --target T --issue-id T >/dev/null 2>&1
+if python3 -I gates/contract.py --agent test --phase post --workspace "$CT3" --no-escalate >/dev/null 2>&1; then
+  bad "test's post passed on dev's test_run"
+else
+  ok "produces_required is scoped to the role being checked"
+fi
+
+# Same for the handoff edge: it validated every `handoff_enqueued` in the
+# shared trace against THIS role's hand_off_to, so a run that had gone
+# orchestrator -> plan -> dev read as "handoff to ['plan'], outside
+# plan's hand_off_to" and every role failed on someone else's dispatch.
+#
+# Capture the output, then grep it. `contract.py` exits 1 on a missing
+# output, and under `pipefail` a `cmd | grep -q` would report the pipeline
+# as failed even when grep matched -- so the assertion would have taken the
+# else branch and passed for the wrong reason. That is the same shape as the
+# diagnostic pipelines elsewhere in this file.
+CT4="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P0 --actor orchestrator \
+  --action handoff_enqueued --data '{"next_agent":"plan","reason":"start"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P1 --actor plan \
+  --action handoff_enqueued --data '{"next_agent":"dev","reason":"plan done"}' >/dev/null 2>&1
+OUT="$(python3 -I gates/contract.py --agent plan --phase post --workspace "$CT4" --no-escalate 2>&1 || true)"
+if printf '%s' "$OUT" | grep -q "outside this role's hand_off_to"; then
+  bad "plan was charged with orchestrator's handoff"
+else
+  ok "the handoff edge is scoped to the role that emitted it"
+fi
+
+# `any_of` asked for `next_agent equals plan` and got any non-empty value, so
+# a dispatch straight to dev satisfied "routed through plan".
+CT5="$(mktemp -d)"
+python3 -I tools/trace_writer.py emit --workspace "$CT5" --phase P0 --actor orchestrator \
+  --action handoff_enqueued --data '{"next_agent":"finalize","reason":"close it"}' >/dev/null 2>&1
+if python3 -I gates/contract.py --agent orchestrator --phase post --workspace "$CT5" --no-escalate >/dev/null 2>&1; then
+  bad "any_of accepted a handoff to finalize as a route through plan or dev"
+else
+  ok "any_of honors its equals"
+fi
+
+# A contract that escapes the declared vocabulary is refused, not half-read.
+# Only inputs/produces kinds were validated, so a typo in a `when.kind`
+# silently disabled the rule instead of refusing the contract.
+CT6="$(mktemp -d)"
+# The template reader lives under HARNESS_DIR/scripts; without it the load
+# fails on that and the assertion never reaches the vocabulary check.
+mkdir -p "$CT6/agents/ghost" "$CT6/scripts"
+cp scripts/sync-agents.py "$CT6/scripts/sync-agents.py"
+cat > "$CT6/agents/ghost/contract.yaml" <<'YAML'
+name: ghost
+inputs_required: []
+produces_required: []
+hand_off_to:
+  - ghost
+cross_field_constraints:
+  - name: broken
+    when:
+      key: x
+      kind: trace_fieldz
+    then:
+      key: y
+      kind: metadata
+YAML
+if HARNESS_DIR="$CT6" python3 -I - <<'PY' >/dev/null 2>&1
+import sys
+sys.path.insert(0, ".")
+from gates import contract as c
+c.HARNESS_DIR = __import__("pathlib").Path(__import__("os").environ["HARNESS_DIR"])
+c.load_contract("ghost")
+PY
+then
+  bad "contract.py read a contract whose when.kind is not in the vocabulary"
+else
+  ok "contract.py refuses a contract that escapes its vocabulary"
+fi
+
+rm -rf "$CT" "$CT3" "$CT4" "$CT5" "$CT6"
 unset QUANT_CONTEXT_DIR
-rm -rf "$CT"
+
+# ── the four criticals: contracts that could not be satisfied at all ─────────
+# Each named a field nothing writes, so the role was refused before it began.
+# `issue.description` is not in the ctx schema (issue is additionalProperties:
+# false and carries key/id/title/created_at/updated_at); the writable,
+# schema-backed, actually-written equivalent is `shared.goal` -- 21 of 25 real
+# ctx documents have one.
+CT7="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT7/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init QUANT-900 --id x --title t --agent orchestrator >/dev/null 2>&1
+bash bin/ctx set QUANT-900 --key goal --value "ship the thing" >/dev/null 2>&1
+bash bin/ctx set QUANT-900 --key acceptance --value "it works" >/dev/null 2>&1
+
+# The question here is "is it satisfiable", so the exit code is the assertion.
+# (The constraint fixture above greps a *name*, because a missing output would
+# otherwise make it pass with the rule deleted.)
+if python3 -I gates/contract.py --agent orchestrator --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "orchestrator can start once the goal is on record"
+else
+  bad "orchestrator cannot start: $(python3 -I gates/contract.py --agent orchestrator --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+if python3 -I gates/contract.py --agent plan --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "plan can start once the goal is on record"
+else
+  bad "plan cannot start: $(python3 -I gates/contract.py --agent plan --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+# finalize's pre demanded `mr_url` (nothing writes that name; the PR URL is
+# recorded as `pr_url`) plus `merge_commit_sha` and `ac_checklist` -- and the
+# merge sha is recorded *by* finalize, in the pr_merged event it emits after
+# this check. Requiring the merge before the close-out is circular.
+python3 -I tools/trace_writer.py emit --workspace "$CT7" --phase P2 --actor dev \
+  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P2 --actor dev \
+  --field pr_url --value "https://github.com/o/r/pull/9" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
+python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P1 --actor plan \
+  --field ac_checklist --value "[\"a\",\"b\"]" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
+if python3 -I gates/contract.py --agent finalize --phase pre --workspace "$CT7" --no-escalate >/dev/null 2>&1; then
+  ok "finalize can start a close-out with what exists before the merge"
+else
+  bad "finalize cannot start a close-out: $(python3 -I gates/contract.py --agent finalize --phase pre --workspace "$CT7" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+# dev's single-turn rule must fire on the data that actually carries the plan
+# shape, and not on a plan that declared the other mode.
+
+# dev-debug is routed to by a failure -- a red test_run or a review that found
+# defects -- not by a `blocked_set`, whose reason-code whitelist has no entry
+# for a code defect. Its outputs also demanded code_changed + test_run, which
+# the instructions' own "this is a config problem, not code" outcome can never
+# produce, and a post failure bounces back to the role -- so the run parked.
+CT8="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$CT8/issue-context"
+mkdir -p "$QUANT_CONTEXT_DIR"
+bash bin/ctx init QUANT-901 --id x --title t --agent orchestrator >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P3 --actor test \
+  --action test_run --data '{"cmd":"pytest","exit_code":1,"log_path":"t.log","test_count":5,"failed_count":3}' >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
+  ok "dev-debug can start on the failure that routed it"
+else
+  bad "dev-debug cannot start: $(python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+python3 -I tools/trace_writer.py writeback --workspace "$CT8" --phase P4 --actor dev-debug \
+  --field finding --value "the config value was stale, not the code" --target QUANT-901 --issue-id QUANT-901 >/dev/null 2>&1
+if python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
+  ok "dev-debug can close out a non-code finding"
+else
+  bad "dev-debug cannot close out a non-code finding: $(python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
+fi
+
+rm -rf "$CT7" "$CT8"
+unset QUANT_CONTEXT_DIR
+
+# `bin/mc metadata set` is a dual-write: the issue record and the trace have to
+# agree. Plan's six keys went in through this verb and never reached the
+# trace, so `gates/contract.py --agent plan --phase post` -- which reads
+# writebacks -- reported all six missing and bounced a compliant run back to
+# Plan. Same rule as bin/post-comment's, and the half that was missing.
+CT9="$(mktemp -d)"
+MS9="$(mktemp -d)"
+cat > "$MS9/multica" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$MS9/multica"
+mkdir -p "$CT9/task"
+QUANT_WORKSPACE="$CT9" QUANT_AGENT=plan MULTICA_BIN="$MS9/multica" \
+  bash bin/mc metadata DEV-1 set --key delivery_mode --value complete_single_turn >/dev/null 2>&1
+if grep -q '"field": *"delivery_mode"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "bin/mc metadata set records the write on the trace"
+else
+  bad "bin/mc metadata set left no trace of the write"
+fi
+
+# …and it must not turn a non-role caller into one. An unrecognised actor is a
+# human, never a role that would then own someone else's outputs.
+QUANT_WORKSPACE="$CT9" QUANT_AGENT=not_a_role MULTICA_BIN="$MS9/multica" \
+  bash bin/mc metadata DEV-1 set --key recommended_mode --value split_by_ac >/dev/null 2>&1
+if grep -q '"actor": *"human"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+  ok "a metadata write by an unknown caller is recorded as human"
+else
+  bad "a metadata write invented a role for its actor"
+fi
+rm -rf "$CT9" "$MS9"
 
 # Bounce routing: a gate that stops a run and names nobody parks it. Every
 # gate must declare a BOUNCE_TARGET inside the closed enum, and finalize's
@@ -1970,9 +3612,121 @@ else
   bad "a cleared bypass still applies"
 fi
 
-# An expired bypass is history, not permission.
-python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor human \
-  --action gate_bypass_set --data '{"gate":"G3","reason":"stale","by":"nachuan","evidence":"HUM-3","expires_at":"2020-01-01"}' >/dev/null 2>&1
+# --gate accepts both spellings of a hard check, and `live_bypass` matches the
+# recorded name exactly. A set under one and a clear under the other therefore
+# revoked nothing while telling the operator it had — the deadlock this tool
+# exists to break, left in place by the tool meant to break it.
+bash bin/gate-bypass set QUANT-1 --gate H3 --reason "metadata path down" \
+    --by nachuan --evidence "HUM-5" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+bash bin/gate-bypass clear QUANT-1 --gate metadata_complete --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q 'metadata path down'; then
+  bad "clearing under the route name left the waiver live"
+else
+  ok "set and clear agree across the two spellings of a hard check"
+fi
+
+bash bin/gate-bypass set QUANT-1 --gate metadata_complete --reason "route name form" \
+    --by nachuan --evidence "HUM-6" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1
+bash bin/gate-bypass clear QUANT-1 --gate H3 --by nachuan \
+    --workspace "$BT" --no-metadata >/dev/null 2>&1
+BJ="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
+if printf '%s' "$BJ" | grep -q 'route name form'; then
+  bad "clearing under the check id left the waiver live"
+else
+  ok "clearing under the check id revokes a waiver recorded under the route name"
+fi
+
+# A gate name nothing will honour writes a bypass nothing will read, while the
+# command prints success. The operator walks away thinking the deadlock broke.
+if bash bin/gate-bypass set QUANT-1 --gate g3 --reason "typo" --by nachuan \
+     --evidence "HUM-7" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted a gate name outside the known set"
+else
+  ok "gate-bypass refuses a gate name it cannot honour"
+fi
+if bash bin/gate-bypass set QUANT-1 --gate G99 --reason "typo" --by nachuan \
+     --evidence "HUM-7" --expires-at 2099-12-31 --workspace "$BT" --no-metadata >/dev/null 2>&1; then
+  bad "gate-bypass accepted G99"
+else
+  ok "gate-bypass refuses an unknown G id"
+fi
+
+# The metadata half is the copy a *person* skimming the issue reads, and it is
+# one upserted key per class of record. Today the value is a single object, so
+# a second waiver overwrites the first: the record shows one live override
+# while `finalize` reports two. The key name stays (`archery_approvals` is the
+# one the issue record already uses) — it is the *value* that has to carry the
+# whole live set. `bin/mc metadata` exposes no read, so the value is projected
+# back out of the trace the command has just appended to. Its own workspace:
+# these writes are deliberately live, and they would otherwise be read as
+# waivers by the expiry fixtures that follow on $BT.
+MT="$(mktemp -d)"
+MS="$(mktemp -d)"
+cat > "$MS/multica" <<'STUB'
+#!/usr/bin/env bash
+log="$(dirname "$0")/writes.log"
+key=""; val=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --key)   key="${2:-}"; shift 2 ;;
+    --value) val="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '%s\t%s\n' "$key" "$val" >> "$log"
+exit 0
+STUB
+chmod +x "$MS/multica"
+
+MULTICA_BIN="$MS/multica" bash bin/gate-bypass set QUANT-1 --gate G3 --reason "first" \
+  --by nachuan --evidence "HUM-8" --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MULTICA_BIN="$MS/multica" bash bin/gate-bypass set QUANT-1 --gate H3 --reason "second" \
+  --by nachuan --evidence "HUM-9" --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MARK="$(grep -E '^gate_bypass\b' "$MS/writes.log" 2>/dev/null | tail -1 | cut -f2-)"
+if printf '%s' "$MARK" | grep -q 'G3' && printf '%s' "$MARK" | grep -q 'H3'; then
+  ok "every live waiver is in the metadata marker"
+else
+  bad "the metadata marker lost a live waiver: ${MARK:-<nothing written>}"
+fi
+
+MULTICA_BIN="$MS/multica" bash bin/prod-approve grant QUANT-1 --operation backfill \
+  --by nachuan --reason "first" --ticket T-1 --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MULTICA_BIN="$MS/multica" bash bin/prod-approve grant QUANT-1 --operation prod_ddl \
+  --by nachuan --reason "second" --ticket T-2 --expires-at 2099-12-31 --workspace "$MT" >/dev/null 2>&1
+MARK="$(grep -E '^archery_approvals\b' "$MS/writes.log" 2>/dev/null | tail -1 | cut -f2-)"
+if printf '%s' "$MARK" | grep -q 'backfill' && printf '%s' "$MARK" | grep -q 'prod_ddl'; then
+  ok "every live approval is in the metadata marker"
+else
+  bad "the metadata marker lost a live approval: ${MARK:-<nothing written>}"
+fi
+rm -rf "$MS" "$MT"
+
+# An expired bypass is history, not permission. Written straight onto the
+# trace rather than through `emit`, because that is what the record of a
+# waiver that was live when it was written and has since lapsed looks like:
+# `emit` refuses a past-dated expiry on purpose, and the read side still has
+# to treat one as history rather than as a hole.
+python3 -I - "$BT" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1]) / "task" / "execution_trace.jsonl"
+p.parent.mkdir(parents=True, exist_ok=True)
+seq = 1
+if p.is_file():
+    for line in p.read_text(encoding="utf-8").splitlines():
+        try:
+            seq = max(seq, int(json.loads(line).get("seq", 0)) + 1)
+        except Exception:
+            pass
+ev = {"ts": "2020-01-01T00:00:00+0000", "seq": seq, "phase": "M-1", "actor": "human",
+      "action": "gate_bypass_set",
+      "data": {"gate": "G3", "reason": "stale", "by": "nachuan",
+               "evidence": "HUM-3", "expires_at": "2020-01-01"}}
+with p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(ev, ensure_ascii=False, sort_keys=True) + "\n")
+PY
 BJ="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$BJ" | grep -q '"effective": *"fail"'; then
   ok "an expired bypass does not apply"
@@ -2152,6 +3906,1153 @@ if [ "$HONESTY" = "ok" ]; then
   ok "finalize: H6/H7, derived verification_level, unclear=reject, severity routing"
 else
   bad "finalize honesty checks: $HONESTY"
+fi
+
+# --- batch 4a · 证据按窗裁: seq 窗 / phase 窗 / 结论性 / 去重 ----------------
+# 证据不裁窗是假绿假红的系统源。一条陈旧的 pass 给新代码背书，一个 phase 借
+# 另一个 phase 的 action 过关，重复和失败的证据凑数——三处都是全 run 一锅数。
+WINDOW_A="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g07_verdict_external as g7
+from gates import g08_phase_sequence as g8
+from gates import g06_ac_completeness as g6
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G7 · 陈旧 pass 不得给后面背书。测试和审批都在 code_changed 之前，
+# 声称通过的 iteration_completed 在之后——那是旧代码的证据。
+stale = [
+    ev("test_run", "test", 1, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 2, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("code_changed", "dev", 3, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+]
+if g7.check(stale).passed:
+    bad.append("G7 let a pre-change test vouch for post-change code")
+
+# 同一条轨迹，证据在 code_changed 之后——这才是当前代码的证据，必须过。
+fresh = [
+    ev("code_changed", "dev", 1, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 3, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+]
+if not g7.check(fresh).passed:
+    bad.append("G7 refused a pass backed by post-change test and review")
+
+# plan_reviewed 是计划评审，不是工作通过声称——不该被要求 test_run + review 背书。
+plan_only = [
+    ev("plan_reviewed", "orchestrator", 1, phase="P2", verdict="approved",
+       findings_count=0, must_fix_count=0),
+]
+if not g7.check(plan_only).passed:
+    bad.append("G7 demanded test+review backing for a plan review")
+
+# G8 · phase 借用。P3 的 test_run 兼职 P4，P7 的 phase_completed 自证。
+borrow = [
+    ev("test_run", "test", 1, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=1, failed_count=0),
+    ev("phase_completed", "dev", 2, phase="P4"),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("handoff_enqueued", "dev", 4, phase="P6", next_agent="review",
+       reason="review it"),
+    ev("phase_completed", "finalize", 5, phase="P7"),
+]
+if g8.check(borrow).passed:
+    bad.append("G8 let P3 evidence satisfy P4 and phase_completed self-certify P7")
+
+# 每个 phase 自己出证据——这才是阶梯。
+own = [
+    ev("plan_drafted", "plan", 1, phase="P1", path="p.md", sections=3, ac_count=1),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=1, failed_count=0),
+    ev("review_verdict", "review", 4, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("handoff_enqueued", "dev", 6, phase="P6", next_agent="review",
+       reason="review it"),
+    ev("writeback", "finalize", 7, phase="P7", field="status_done",
+       value="done", target="multica", issue_id="K"),
+]
+if not g8.check(own).passed:
+    bad.append("G8 refused a ladder whose phases each carry their own evidence")
+
+# G6 · 证据要结论、去重、且在 PR 之前。两条失败 + 一条重复 + 一条 PR 之后补的
+# 凑成 ac_count=3，那是半交付被当整交付。
+plan = ev("plan_drafted", "dev", 1, phase="P1", path="p.md", sections=5, ac_count=3)
+fail1 = ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=1,
+           log_path="t.log", test_count=3, failed_count=3)
+fail2 = ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=1,
+           log_path="t.log", test_count=3, failed_count=3)
+pr = ev("pr_created", "dev", 4, phase="P6", url="https://x/pr/1",
+        target_branch="develop", source_branch="f", sha="abc")
+late = ev("test_run", "test", 5, phase="P3", cmd="pytest", exit_code=0,
+          log_path="t.log", test_count=3, failed_count=0)
+if g6.check([plan, fail1, fail2, pr, late]).passed:
+    bad.append("G6 counted failing and duplicate evidence and a post-PR backfill")
+
+# 三条真正结论、互不重复、都在 PR 之前——必须过。
+good = [
+    plan,
+    ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+       log_path="t.log", test_count=3, failed_count=0),
+    ev("review_verdict", "review", 3, phase="P4", verdict="approved",
+       findings_count=0, must_fix_count=0),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="pass",
+       iteration_count=1),
+    ev("pr_created", "dev", 5, phase="P6", url="https://x/pr/1",
+       target_branch="develop", source_branch="f", sha="abc"),
+]
+if not g6.check(good).passed:
+    bad.append("G6 refused three conclusive distinct pre-PR evidence points")
+
+# blocked_set ac_partial_needs_split 是明写的逃生口，不是装饰。
+blocked = [
+    plan, fail1, fail2,
+    ev("blocked_set", "dev", 4, phase="P7", reason_code="ac_partial_needs_split",
+       evidence="only 8 of 24 combos landed"),
+    ev("pr_created", "dev", 5, phase="P6", url="https://x/pr/1",
+       target_branch="develop", source_branch="f", sha="abc"),
+]
+if not g6.check(blocked).passed:
+    bad.append("G6 refused the documented ac_partial_needs_split escape")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_A" = "ok" ]; then
+  ok "windowed evidence: G7 seq / G8 phase / G6 conclusive+distinct+pre-PR"
+else
+  bad "windowed evidence (batch 4a): $WINDOW_A"
+fi
+
+# --- batch 4b · escalate 窗 / 撞墙收尾 / ctx 归属 --------------------------
+# escalate 是给「打到上限的那几次」的决定，不是整条轨迹的免检牌；撞墙收尾
+# 认得出工作；ctx 要认这一个 issue，工具进程不是待判角色。
+WINDOW_B="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g05_loop_breaker as g5
+from gates import g01_task_type as g1
+from gates import g17_ctx_coverage as g17
+from gates import verdict as vd
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G5 · 一次早期 escalate 不得永久关掉三振。它是给「已经打到上限的那几次」
+# 的决定，不是给整条轨迹的免检牌。
+early_escalate = [
+    ev("escalate_request", "orchestrator", 1, phase="P0", reason="infra_unavailable",
+       detail="runner is down"),
+    ev("iteration_completed", "dev", 2, phase="P5", verdict="fail", round=1),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="fail", round=2),
+    ev("iteration_completed", "dev", 4, phase="P5", verdict="fail", round=3),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="fail", round=4),
+    ev("iteration_completed", "dev", 6, phase="P5", verdict="fail", round=5),
+    ev("iteration_completed", "dev", 7, phase="P5", verdict="fail", round=6),
+]
+if g5.check(early_escalate).passed:
+    bad.append("G5 let an early escalate disarm three-strike for good")
+
+# 打到上限时才escalate——这是正确的决定，必须过。
+on_time = [
+    ev("iteration_completed", "dev", 1, phase="P5", verdict="fail", round=1),
+    ev("iteration_completed", "dev", 2, phase="P5", verdict="fail", round=2),
+    ev("iteration_completed", "dev", 3, phase="P5", verdict="fail", round=3),
+    ev("escalate_request", "dev", 4, phase="P7", reason="loop_limit",
+       detail="three strikes"),
+    ev("iteration_completed", "dev", 5, phase="P5", verdict="fail", round=4),
+]
+if not g5.check(on_time).passed:
+    bad.append("G5 refused an escalate raised at the limit")
+
+# attempt 字段不是整数时按 trace_writer 的口径忽略，不能炸门，也不能当数。
+mixed = [
+    ev("retry_attempt", "dev", 1, phase="P5", operation="uv sync", attempt=1),
+    ev("retry_attempt", "dev", 2, phase="P5", operation="uv sync", attempt="2"),
+    ev("retry_attempt", "dev", 3, phase="P5", operation="uv sync", attempt=True),
+]
+try:
+    r = g5.check(mixed)
+    if r.passed:
+        bad.append("G5 counted a bool attempt as a strike and passed")
+except Exception as exc:
+    bad.append(f"G5 crashed on a non-integer attempt: {exc!r}")
+
+# G1 · blocked/escalated 收尾是「认得出工作」的，不是 unknown。撞墙也是结论。
+blocked_run = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-1",
+       agent="dev", role="dev"),
+    ev("blocked_set", "dev", 2, phase="P7", reason_code="infra_unavailable",
+       evidence="no runner"),
+    ev("escalate_request", "orchestrator", 3, phase="P7", reason="loop_limit"),
+]
+if not g1.check(blocked_run).passed:
+    bad.append("G1 refused a blocked run as unidentified work")
+if g1.infer_task_type(blocked_run) == "unknown":
+    bad.append("G1 inferred unknown for a run that ended blocked")
+
+# verdict.py 是同一规则的第二份实现，两份必须同判。
+if vd.infer_task_type(blocked_run) != g1.infer_task_type(blocked_run):
+    bad.append("verdict.py and G1 disagree on the type of a blocked run")
+
+# 真的什么都没有——那才是 unknown。
+if g1.check([ev("context_read", "dev", 1, phase="P0", path="x")]).passed:
+    bad.append("G1 passed a trace with no identifying work at all")
+
+# G17 · ctx 要认这一个 issue，不是目录里第一份带 issue 键的 json。
+import json, tempfile, os
+from pathlib import Path as P
+td = tempfile.mkdtemp()
+os.makedirs(P(td) / "issue-context")
+other = {"issue": {"key": "QUANT-OTHER"}, "summary": {"per_agent": {}}, "agents": {}}
+mine = {"issue": {"key": "QUANT-901"}, "summary": {"per_agent": {}}, "agents": {}}
+(P(td) / "issue-context" / "a-other.json").write_text(json.dumps(other), encoding="utf-8")
+(P(td) / "issue-context" / "b-mine.json").write_text(json.dumps(mine), encoding="utf-8")
+
+work = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-901",
+       agent="dev", role="dev"),
+]
+doc = g17._find_ctx(td, work)
+if not doc or (doc.get("issue") or {}).get("key") != "QUANT-901":
+    bad.append("G17 picked up another issue's ctx document")
+
+# ocr 是二审进程，没有 ctx 段；判它「没写」是把工具当角色。dev 写了 judgement，
+# 所以这条红了就只能是 ocr 被点名。
+td2 = tempfile.mkdtemp()
+os.makedirs(P(td2) / "issue-context")
+wrote = {"issue": {"key": "QUANT-901"},
+         "summary": {"per_agent": {"dev": "changed a.py"}},
+         "agents": {"dev": {"notes": [{"text": "did the thing"}]}}}
+(P(td2) / "issue-context" / "mine.json").write_text(json.dumps(wrote), encoding="utf-8")
+ocr_verdict = [
+    ev("task_started", "orchestrator", 1, phase="P0", issue_key="QUANT-901",
+       agent="dev", role="dev"),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("review_verdict", "ocr", 3, phase="P4", verdict="approved_with_caveats",
+       findings_count=4, must_fix_count=0),
+]
+r = g17.check(ocr_verdict, workspace=td2)
+if not r.passed:
+    bad.append(f"G17 demanded a ctx judgement from ocr: {r.evidence[:80]}")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_B" = "ok" ]; then
+  ok "windowed evidence: G5 escalate-at-the-limit / G1 blocked-identified / G17 issue+actor"
+else
+  bad "windowed evidence (batch 4b): $WINDOW_B"
+fi
+
+# --- batch 4c · merge 声明对照 / 送达关联 / 派工计数 / 分支按 PR ----------------
+# 声明要对照真的那一次 merge；送达要关联到这一单；一次 handoff 派一个任务；
+# 分支只要求删掉真合掉的那条。
+WINDOW_C="$(python3 -I - <<'PY'
+
+import sys, json
+sys.path.insert(0, ".")
+from gates import g02_pr_lifecycle as g2
+from gates import g20_dispatch_mention as g20
+from gates import g23_assignment_dispatched as g23
+from gates import g27_branch_cleaned as g27
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+pr = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+        target_branch="develop", source_branch="f", sha="abc")
+test = ev("test_run", "test", 2, phase="P3", cmd="pytest", exit_code=0,
+          log_path="t", test_count=1, failed_count=0)
+
+# G2 · #49 phase_completed 自证不是 PR 之后的实证。
+if g2.check([pr, ev("phase_completed", "dev", 2, phase="P7")]).passed:
+    bad.append("G2 let a bare phase_completed stand as post-PR evidence")
+
+# G2 · #145 规范收尾 status_done=done / issue_status=done 是 merge 声明。
+for fld in ("status_done", "issue_status"):
+    wb = ev("writeback", "finalize", 3, phase="P7", field=fld, value="done",
+            target="multica", issue_id="K")
+    if g2.check([pr, test, wb]).passed:
+        bad.append(f"G2 did not treat {fld}=done as a merge claim")
+
+# G2 · #146 没有 pr_created 也要跑 merge 声明规则。
+wb_sha = ev("writeback", "finalize", 1, phase="P7", field="merge_commit_sha",
+            value="deadbeef", target="multica", issue_id="K")
+if g2.check([wb_sha]).passed:
+    bad.append("G2 skipped the merge-claim rule when there is no pr_created")
+
+# G2 · #147 声明要对照真的那一次 merge，不是「有过一次 merge」。
+pr_a = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+          target_branch="develop", source_branch="a", sha="aaa")
+merged_b = ev("pr_merged", "orchestrator", 2, phase="P7", url="https://x/pr/2",
+              merge_commit_sha="bbb")
+claim_a = ev("writeback", "dev", 3, phase="P7", field="merge_commit_sha",
+             value="aaa", target="multica", issue_id="K")
+if g2.check([pr_a, merged_b, claim_a, test]).passed:
+    bad.append("G2 accepted a merge sha of a PR that never merged")
+
+# 对照上了就必须过。
+merged_a = ev("pr_merged", "orchestrator", 4, phase="P7", url="https://x/pr/1",
+              merge_commit_sha="aaa")
+if not g2.check([pr_a, merged_b, test, merged_a, claim_a]).passed:
+    bad.append("G2 refused a merge sha that matches a real pr_merged")
+
+# G20 · #107 无 comment id 时，别处的 writeback 不得替这一单送达；
+#        #3 子串不算精确。
+h1 = ev("handoff_enqueued", "orchestrator", 1, phase="P6", next_agent="dev",
+        reason="do it")
+unrelated = ev("writeback", "plan", 2, phase="P7", field="comment",
+               value="totally-unrelated-note", target="multica", issue_id="K")
+if g20.check([h1, unrelated]).passed:
+    bad.append("G20 let an unrelated writeback deliver a handoff")
+mine = ev("writeback", "orchestrator", 2, phase="P7", field="comment",
+          value="c9", target="multica", issue_id="K")
+if not g20.check([h1, mine]).passed:
+    bad.append("G20 refused the dispatcher's own delivery writeback")
+
+h2 = ev("handoff_enqueued", "orchestrator", 1, phase="P6", next_agent="dev",
+        reason="do it", comment="beef")
+sub = ev("writeback", "plan", 2, phase="P7", field="comment",
+         value="dead-beef-cafe-unrelated", target="multica", issue_id="K")
+if g20.check([h2, sub]).passed:
+    bad.append("G20 let a substring match count as delivery")
+
+exact = ev("writeback", "plan", 2, phase="P7", field="comment", value="beef",
+           target="multica", issue_id="K")
+if not g20.check([h2, exact]).passed:
+    bad.append("G20 refused an exact comment-id delivery")
+
+# G23 · #111 一次 handoff 不得替两个任务派工；分配之前的 handoff 不算。
+alloc = ev("writeback", "plan", 5, phase="P1", field="assignment",
+           value=json.dumps({"items": [
+               {"task": "T1", "agent": "dev", "brief_ref": "b1"},
+               {"task": "T2", "agent": "dev", "brief_ref": "b2"},
+           ]}), target="multica", issue_id="K")
+one_hand = ev("handoff_enqueued", "orchestrator", 6, phase="P6",
+              next_agent="dev", reason="go")
+if g23.check([alloc, one_hand]).passed:
+    bad.append("G23 let one handoff dispatch two tasks")
+
+early_hand = ev("handoff_enqueued", "orchestrator", 1, phase="P6",
+                next_agent="dev", reason="go")
+if g23.check([early_hand, alloc]).passed:
+    bad.append("G23 counted a handoff from before the allocation")
+
+two_hands = [
+    ev("handoff_enqueued", "orchestrator", 6, phase="P6", next_agent="dev",
+       reason="go"),
+    ev("handoff_enqueued", "orchestrator", 7, phase="P6", next_agent="dev",
+       reason="and go"),
+]
+if not g23.check([alloc] + two_hands).passed:
+    bad.append("G23 refused two handoffs for two tasks")
+
+# G23 · #112 坏掉的 assignment 是发现，不是静默跳过。
+broken = ev("writeback", "plan", 1, phase="P1", field="assignment",
+            value="{not json", target="multica", issue_id="K")
+r = g23.check([broken])
+if r.passed:
+    bad.append("G23 silently skipped a malformed assignment and passed")
+
+# G27 · #113 只要求删掉「真合掉的那条」的分支。
+pr1 = ev("pr_created", "dev", 1, phase="P6", url="https://x/pr/1",
+         target_branch="develop", source_branch="feat/one", sha="a")
+pr2 = ev("pr_created", "dev", 2, phase="P6", url="https://x/pr/2",
+         target_branch="develop", source_branch="feat/two", sha="b")
+merged1 = ev("pr_merged", "finalize", 3, phase="P7", url="https://x/pr/1",
+             merge_commit_sha="m1")
+del1 = ev("branch_deleted", "finalize", 4, phase="P7", branch="feat/one",
+          url="https://x/pr/1")
+r = g27.check([pr1, pr2, merged1, del1])
+if not r.passed:
+    bad.append("G27 requires every created branch deleted once any PR merges: "
+               + r.evidence[:70])
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_C" = "ok" ]; then
+  ok "windowed evidence: G2 merge-identity / G20 correlate / G23 count / G27 by-PR"
+else
+  bad "windowed evidence (batch 4c): $WINDOW_C"
+fi
+
+# --- batch 4d · 章在证据之后 / 被取代的不计 / 取最新 ----------------------
+# phase_completed 不能先盖章后干活；data.phase 胡写不得跳过检查；被重规划
+# 取代的 plan、被改口的评审、被补上的 todo，都按最新的那一次算。
+WINDOW_D="$(python3 -I - <<'PY'
+
+import sys
+sys.path.insert(0, ".")
+from gates import g04_checklist_completeness as g4
+from gates import g16_plan_feasibility as g16
+from gates import finalize as fin
+
+bad = []
+
+def ev(action, actor, seq, phase="P5", **data):
+    return {"action": action, "actor": actor, "phase": phase, "seq": seq, "data": data}
+
+# G4 · #88 phase_completed 先、证据后 —— 橡皮章，等活干完了再补章。
+r = g4.check([
+    ev("phase_completed", "dev", 1, phase="P2"),
+    ev("code_changed", "dev", 2, phase="P2", files=["a.py"], diff_stat="1"),
+])
+if r.passed:
+    bad.append("G4 accepted evidence written after phase_completed")
+
+# 证据在先，章在后 —— 这才对。
+r = g4.check([
+    ev("code_changed", "dev", 1, phase="P2", files=["a.py"], diff_stat="1"),
+    ev("phase_completed", "dev", 2, phase="P2"),
+])
+if not r.passed:
+    bad.append("G4 refused evidence that preceded phase_completed")
+
+# G4 · #148 data.phase 是胡写的，整条检查被跳过。event 自己的 phase 才是准的。
+bogus = {"action": "phase_completed", "actor": "dev", "phase": "P2", "seq": 1,
+         "data": {"phase": "xx", "duration_sec": 1}}
+if g4.check([bogus]).passed:
+    bad.append("G4 skipped the whole check on a bogus data.phase")
+
+# G16 · #154 被取代的 plan 不该再被计。补救是重规划，而重规划留着旧事件。
+r = g16.check([
+    ev("plan_finalized", "plan", 1, phase="P1", delivery_mode="bogus",
+       recommended_mode="x", total_estimate_min=10, iteration_count=1),
+    ev("plan_finalized", "plan", 2, phase="P1",
+       delivery_mode="complete_single_turn",
+       recommended_mode="complete_single_turn", total_estimate_min=30,
+       iteration_count=1),
+])
+if not r.passed:
+    bad.append("G16 graded a superseded plan_finalized: " + r.evidence[:70])
+
+# finalize · #34 verification_level 也要按「每个来源取最新」。改过口的评审
+# 不得让后来的 full 成立。
+overturned = ev("review_verdict", "review", 1, phase="P4", verdict="approved",
+                findings_count=0, must_fix_count=0)
+later_no = ev("review_verdict", "review", 2, phase="P4", verdict="needs_changes",
+              findings_count=2, must_fix_count=2)
+test = ev("test_run", "test", 3, phase="P3", cmd="pytest", exit_code=0,
+          log_path="l", test_count=1, failed_count=0)
+level, note = fin.verification_level([overturned, later_no, test])
+if level == "full":
+    bad.append(f"verification_level called an overturned review full ({note})")
+
+# 改口之后又批回来 —— 取最新，必须是 full。
+reapproved = ev("review_verdict", "review", 4, phase="P4", verdict="approved",
+                findings_count=0, must_fix_count=0)
+level2, _ = fin.verification_level([overturned, later_no, test, reapproved])
+if level2 != "full":
+    bad.append(f"verification_level refused a re-approved review: {level2}")
+
+# finalize · #125 H6 取的是历史并集，todo 一开就永远关不上。
+open_then_closed = [
+    ev("writeback", "plan", 1, phase="P1", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+       target="K", issue_id="K"),
+    ev("writeback", "dev", 2, phase="P7", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":"docs/vol.md"}]',
+       target="K", issue_id="K"),
+]
+r = fin.check_kb_writeback_complete(open_then_closed, use_gh=False)
+if not r.get("passed"):
+    bad.append("H6 never closed a todo the later writeback filled in: "
+               + str(r.get("evidence"))[:70])
+
+# 真开着的还得红。
+still_open = [
+    ev("writeback", "plan", 1, phase="P1", field="kb_writeback_todo",
+       value='[{"phase":"pre_dev","topic":"vol","actual_path":""}]',
+       target="K", issue_id="K"),
+]
+r = fin.check_kb_writeback_complete(still_open, use_gh=False)
+if r.get("passed"):
+    bad.append("H6 passed a todo nobody filled in")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+if [ "$WINDOW_D" = "ok" ]; then
+  ok "windowed evidence: G4 ordering+data.phase / G16 latest plan / finalize latest verdict+todo"
+else
+  bad "windowed evidence (batch 4d): $WINDOW_D"
+fi
+
+# --- batch 5a · 证据写入的健壮性 ------------------------------------------
+# 一个坏字节不得打死所有门；action 不是字符串时 checker 要报伤不能自己炸；
+# 巨大 seq 不得 OOM；上限按字节不按字符。
+BT5="$(mktemp -d)"
+WINDOW_E="$(BT5="$BT5" python3 -I - <<'PY'
+
+import sys, json, os
+sys.path.insert(0, ".")
+from pathlib import Path
+from tools import trace_writer as tw
+
+bad = []
+td = Path(os.environ.get("BT5", "/tmp/tw-batch5"))
+td.mkdir(parents=True, exist_ok=True)
+tracedir = td / "task"
+tracedir.mkdir(exist_ok=True)
+p = tracedir / "execution_trace.jsonl"
+
+# #180 一个坏字节不得打死整个读取。坏行跳过，好行照读——这是 read_trace
+# 自己写的承诺（「one bad line must not blind every gate」），只是
+# read_text 严格解码在承诺兑现之前就先炸了。
+good = ('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":"task_started",'
+        '"data":{"issue_key":"K","agent":"dev","role":"dev"}}\n').encode("utf-8")
+bad_byte = b'{"ts":"t","seq":2,"phase":"P0","actor":"dev","action":"context_read","data":{"path":"\xff\xfe"}}\n'
+p.write_bytes(good + bad_byte)
+try:
+    evs = tw.read_trace(p)
+    if len(evs) < 1:
+        bad.append(f"#180 read_trace dropped the good line too: {len(evs)}")
+except Exception as exc:
+    bad.append(f"#180 read_trace raised {type(exc).__name__} on one bad byte")
+
+# check_trace 同样不许炸——它要报伤，不是跟着一起瞎。
+try:
+    probs = tw.check_trace(p)
+    kinds = {q.get("kind") for q in probs}
+    if not probs:
+        bad.append("#180 check_trace saw no damage in a trace with a bad byte")
+except Exception as exc:
+    bad.append(f"#180 check_trace raised {type(exc).__name__} on one bad byte")
+
+# #181 action 不是字符串时，checker 要报伤，不能自己 TypeError。
+p.write_text('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":["x"],"data":{}}\n',
+             encoding="utf-8")
+try:
+    probs = tw.check_trace(p)
+    if not any(q.get("kind") for q in probs):
+        bad.append("#181 check_trace saw no problem in an action=[] line")
+except Exception as exc:
+    bad.append(f"#181 check_trace raised {type(exc).__name__} on action=[]")
+
+# #182 一个巨大的 seq 不得让 list(range(...)) 把内存吃光。gap 检查要按
+# 「实际出现的 seq」而不是按数值区间铺开。
+p.write_text('{"ts":"t","seq":1,"phase":"P0","actor":"dev","action":"task_started",'
+             '"data":{"issue_key":"K","agent":"dev","role":"dev"}}\n'
+             '{"ts":"t","seq":999999999,"phase":"P0","actor":"dev","action":"context_read",'
+             '"data":{"path":"x"}}\n', encoding="utf-8")
+import resource
+try:
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    probs = tw.check_trace(p)
+    after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    grew = after - before
+    if grew > 200_000:  # >200MB resident growth
+        bad.append(f"#182 check_trace grew {grew}KB RSS on a large seq")
+    if not any(q.get("kind") == "seq_gap" for q in probs):
+        bad.append("#182 check_trace did not report the seq gap")
+except Exception as exc:
+    bad.append(f"#182 check_trace raised {type(exc).__name__} on a large seq")
+
+# #221 上限是字节，不是字符。16K 个中文字 = 48K 字节，不该从 16K 的缝里漏过去。
+payload = {"field": "note", "value": "中" * 8000,
+           "target": "multica", "issue_id": "K"}
+n_chars = len(json.dumps(payload, ensure_ascii=False))
+n_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+if n_bytes > tw.MAX_DATA_BYTES >= n_chars:
+    try:
+        tw._validate_event("P7", "dev", "writeback", payload, strict=True)
+        bad.append(f"#221 accepted {n_bytes} bytes because len() said {n_chars} chars")
+    except tw.TraceError:
+        pass  # correctly refused
+    except Exception as exc:
+        bad.append(f"#221 raised the wrong error: {type(exc).__name__}")
+
+print("ok" if not bad else "; ".join(bad))
+
+PY
+)"
+rm -rf "$BT5"
+if [ "$WINDOW_E" = "ok" ]; then
+  ok "trace_writer survives a bad byte, a non-string action, a large seq; limits by bytes"
+else
+  bad "trace_writer robustness (batch 5a): $WINDOW_E"
+fi
+
+# --- batch 5b · 二审结论可信 ---------------------------------------------
+# 「读不出报告」不是「零发现」；上一轮的报告不是本次结论；未知 severity 不
+# 降级；一条 finding 只算一次；事件要记所审 range；工具故障不是策略拒绝。
+TPRB_PY="$(mktemp)"
+cat > "$TPRB_PY" <<'PY'
+import sys, json, os, subprocess, tempfile, shutil
+from pathlib import Path
+
+bad = []
+TPR = Path("bin/third-party-review").resolve()
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"
+(ws / "task").mkdir(parents=True)
+repo = td / "repo"
+repo.mkdir()
+(repo / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+# A fake `ocr`: writes whatever the fixture says, so the script's whole path
+# runs without a network or an LLM.
+fakebin = td / "bin"
+fakebin.mkdir()
+ocr = fakebin / "ocr"
+ocr.write_text("""#!/usr/bin/env bash
+OUT=""
+REPO=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) OUT="${2:-}"; shift 2 ;;
+    --repo)   REPO="${2:-}"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$FAKE_OCR_FAIL" ]; then
+  echo "fake ocr: simulated tool failure" >&2
+  exit 3
+fi
+if [ -n "$FAKE_OCR_NOWRITE" ]; then
+  exit 0
+fi
+printf '%s' "$FAKE_OCR_JSON" > "$OUT"
+printf '%s' "$REPO" > "$FAKE_OCR_REPO_SEEN"
+exit 0
+""", encoding="utf-8")
+ocr.chmod(0o755)
+
+def run(args, env=None):
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["FAKE_OCR_REPO_SEEN"] = str(td / "repo-seen")
+    if env:
+        e.update(env)
+    return subprocess.run(["bash", str(TPR)] + args, capture_output=True,
+                          text=True, env=e, cwd=str(repo))
+
+def trace_events():
+    tr = ws / "task" / "execution_trace.jsonl"
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def verdict_event():
+    for ev in reversed(trace_events()):
+        if ev.get("action") == "review_verdict":
+            return ev
+    return None
+
+def reset_trace():
+    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+
+# #29 A report whose findings key is unreadable is a tooling error, not an
+# empty review. "Could not parse" and "found nothing" are two facts.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"findings": [{"severity": "critical"}]}'})
+if r.returncode != 2:
+    bad.append(f"#29 an unreadable findings key exited {r.returncode}, expected 2")
+
+# A genuinely empty review records an approval.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": []}'})
+ev = verdict_event()
+if r.returncode != 0:
+    bad.append(f"#29 an empty review exited {r.returncode}, expected 0")
+elif not ev or (ev.get("data") or {}).get("verdict") not in ("approved", "approved_with_caveats"):
+    bad.append(f"#29 an empty review did not record an approval: {(ev or {}).get('data')}")
+
+# #108 ocr succeeds but writes no report: the previous round's report is still
+# on disk and must not be graded as this round's conclusion.
+reset_trace()
+(ws / "task" / "ocr-report.json").write_text(
+    '{"comments": [{"severity": "critical", "category": "bug"}]}', encoding="utf-8")
+r = run([], env={"FAKE_OCR_NOWRITE": "1"})
+ev = verdict_event()
+if r.returncode != 2 or ev is not None:
+    bad.append(f"#108 a run that wrote no report exited {r.returncode} and recorded {ev}")
+(ws / "task" / "ocr-report.json").unlink(missing_ok=True)
+
+# #110 An unclassifiable severity must not be downgraded to low. A finding this
+# harness cannot place is a blocking one until someone maps it.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": [{"severity": "blocker", "category": "bug"}]}'})
+ev = verdict_event()
+d = (ev or {}).get("data") or {}
+if r.returncode == 0 or d.get("verdict") in ("approved", "approved_with_caveats"):
+    bad.append(f"#110 an unknown severity read as approved (rc={r.returncode}, data={d})")
+
+# #111 One finding is one finding. Counting it as a blocking severity and again
+# as a blocking category produced must_fix_count > findings_count.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": '{"comments": [{"severity": "critical", "category": "security"}]}'})
+d = (verdict_event() or {}).get("data") or {}
+if d.get("must_fix_count", 0) > d.get("findings_count", 0):
+    bad.append(f"#111 must_fix_count {d.get('must_fix_count')} > findings_count {d.get('findings_count')}")
+
+# #112 The event records which revision was reviewed, so a conclusion cannot be
+# attached to a different one.
+reset_trace()
+r = run(["--from", "main", "--to", "feature"],
+        env={"FAKE_OCR_JSON": '{"comments": []}'})
+d = (verdict_event() or {}).get("data") or {}
+if not (d.get("reviewed_from") or d.get("reviewed_to") or d.get("reviewed_commit")):
+    bad.append(f"#112 review_verdict records no range/head: {sorted(d)}")
+
+# #106 A truncated value flag is a usage error (2), not "the second opinion
+# refused the change" (1).
+r = run(["--from"])
+if r.returncode != 2:
+    bad.append(f"#106 a truncated --from exited {r.returncode}, expected 2")
+
+# #109 An ocr tool failure is a tooling error (2), not a policy refusal (1).
+reset_trace()
+r = run([], env={"FAKE_OCR_FAIL": "1"})
+if r.returncode != 2:
+    bad.append(f"#109 an ocr tool failure exited {r.returncode}, expected 2")
+
+# #109 (the other half) A report that is not valid JSON is a tooling error.
+# An uncaught json.loads exited 1, which the contract calls "the second
+# opinion refused the change" -- a tool fault read as a policy decision.
+reset_trace()
+r = run([], env={"FAKE_OCR_JSON": "{not json"})
+if r.returncode != 2:
+    bad.append(f"#109 an unparseable report exited {r.returncode}, expected 2")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+TPRB="$(python3 -I "$TPRB_PY")"
+rm -f "$TPRB_PY"
+if [ "$TPRB" = "ok" ]; then
+  ok "third-party-review: unreadable report, stale report, unknown severity, double-count, range, exit codes"
+else
+  bad "third-party-review (batch 5b): $TPRB"
+fi
+
+# --- batch 5c · 交付证据写准 ------------------------------------------------
+# 标题是必填的不能同时当证据；## 结论 查全文；/note 不是送达；--delegate 是
+# 派工要发 handoff_enqueued；成员回来关掉上一单；轨迹写进 workspace 不是 cwd。
+PC_PY="$(mktemp)"
+cat > "$PC_PY" <<'PY'
+import sys, json, os, subprocess, tempfile, shutil
+from pathlib import Path
+
+bad = []
+ROOT = Path(".").resolve()
+PC = ROOT / "bin" / "post-comment"
+td = Path(tempfile.mkdtemp())
+ws = td / "ws"
+ws.mkdir()
+repo = td / "repo"
+repo.mkdir()
+
+fakebin = td / "bin"
+fakebin.mkdir()
+(fakebin / "multica").write_text("""#!/usr/bin/env bash
+if [ "$1" = "issue" ] && [ "$2" = "comment" ] && [ "$3" = "add" ]; then
+  echo "comment-uuid-1"; exit 0
+fi
+if [ "$1" = "issue" ] && [ "$2" = "get" ]; then
+  echo '{"identifier":"QUANT-901","key":"QUANT-901","id":"QUANT-901","title":"t"}'
+  exit 0
+fi
+exit 0
+""", encoding="utf-8")
+(fakebin / "multica").chmod(0o755)
+
+(fakebin / "ctx").write_text("""#!/usr/bin/env bash
+STATE_FILE="$FAKE_CTX_STATE"
+CMD="$1"; shift
+case "$CMD" in
+  get)
+    STATE=""; [ -f "$STATE_FILE" ] && STATE="$(cat "$STATE_FILE")"
+    printf '{"key":"QUANT-901","id":"QUANT-901","state":"%s"}\n' "${STATE:-}"
+    exit 0 ;;
+  state)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --state) printf '%s' "${2:-}" > "$STATE_FILE"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+""", encoding="utf-8")
+(fakebin / "ctx").chmod(0o755)
+
+# No `mention` stub. post-comment calls `$HERE/mention`, not the one on PATH --
+# one path means one gate -- so a PATH stub here was dead code that let the
+# real bin/mention run and find no roster. Identity resolution is a fact about
+# the cached roster, so this fixture supplies one.
+ctxdir = td / "ctx"
+ctxdir.mkdir()
+(ctxdir / "roster.json").write_text(json.dumps({
+    "fetched_at": 1,
+    "agents": [
+        {"name": "Dev",  "id": "11111111-1111-1111-1111-111111111111", "archived": False},
+        {"name": "Test", "id": "22222222-2222-2222-2222-222222222222", "archived": False},
+    ],
+    "squads": [],
+}, ensure_ascii=False), encoding="utf-8")
+
+def run(args, body, agent="Dev"):
+    bodyf = td / "body.md"
+    bodyf.write_text(body, encoding="utf-8")
+    e = dict(os.environ)
+    e["PATH"] = f"{fakebin}:{e['PATH']}"
+    e["QUANT_WORKSPACE"] = str(ws)
+    e["QUANT_CONTEXT_DIR"] = str(ctxdir)
+    e["FAKE_CTX_STATE"] = str(td / "ctx-state.json")
+    return subprocess.run(
+        ["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
+         "--agent", agent] + args,
+        capture_output=True, text=True, env=e, cwd=str(repo))
+
+def trace_events():
+    tr = ws / "task" / "execution_trace.jsonl"
+    if not tr.is_file():
+        return []
+    out = []
+    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            out.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return out
+
+def reset():
+    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    (td / "ctx-state.json").unlink(missing_ok=True)
+
+# #24 The mandatory `## 结论` heading is Chinese. Counting the whole body means
+# a terminal comment whose reasoning is English always passes. The heading is
+# required, so it cannot also be the evidence for "this is in Chinese".
+reset()
+r = run(["--terminal"], "## 结论\nLGTM\n\nLooks fine.\n")
+if r.returncode == 0:
+    bad.append("#24 a terminal comment whose only Chinese is the required heading passed: " + r.stderr.strip()[-90:])
+
+reset()
+r = run(["--terminal"], "## 结论\n代码改完了，测试通过。\n")
+if r.returncode != 0:
+    bad.append("#24 real Chinese reasoning was refused: " + r.stderr.strip()[-90:])
+
+# #205 The non-terminal prohibition on `## 结论` is about the body, not line 1.
+reset()
+r = run([], "Dispatch to Dev.\n## 结论\nall done\n")
+if r.returncode == 0:
+    bad.append("#205 a non-terminal comment carried a heading on line 2: " + r.stderr.strip()[-90:])
+
+# #25 A /note wakes nobody, so it is not a delivery. A delivery writeback for
+# it fed G20's "the handoff reached the issue" check.
+reset()
+r = run(["--note"], "just a record, nobody mentioned here\n")
+actions = [e.get("action") for e in trace_events()]
+if "writeback" in actions:
+    bad.append(f"#25 a --note emitted a delivery writeback: {actions} (rc={r.returncode} {r.stderr.strip()[-60:]})")
+
+# #26 `--delegate` is a dispatch. G20/G23 read `handoff_enqueued`; the script
+# only wrote ctx state and a log entry, so a real dispatch read as "no
+# dispatch in this run" and G20 passed without inspecting anything.
+reset()
+r = run(["--delegate", "Dev"],
+        "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+actions = [e.get("action") for e in trace_events()]
+if "handoff_enqueued" not in actions:
+    bad.append(f"#26 --delegate emitted no handoff_enqueued: {actions}")
+
+# #27 The delegate's state is set in_progress and nothing in the sanctioned
+# path clears it, so every later dispatch to that agent is refused. The member
+# showing up again is what closes the previous one.
+reset()
+run(["--delegate", "Dev"],
+    "Go ahead, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+run([], "Done, moving on.\n", agent="Dev")     # the delegate reports back
+r = run(["--delegate", "Dev"],
+        "Another one, [@Dev](mention://agent/11111111-1111-1111-1111-111111111111)\n")
+if r.returncode != 0:
+    bad.append("#27 a second delegation was refused by a state nothing clears: "
+               + r.stderr.strip()[-90:])
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+PCB="$(python3 -I "$PC_PY")"
+rm -f "$PC_PY"
+if [ "$PCB" = "ok" ]; then
+  ok "post-comment: heading-as-evidence, note-is-not-delivery, delegate-is-a-handoff, state clears, workspace"
+else
+  bad "post-comment evidence (batch 5c): $PCB"
+fi
+
+# --- batch 7 · 药方要能抄 ------------------------------------------------------
+# 提示就是给 agent 抄的。少一个必填 flag、尖括号带空格，抄了就炸。
+RX_PY="$(mktemp)"
+cat > "$RX_PY" <<'PY'
+
+import sys, re, subprocess, tempfile, shutil
+sys.path.insert(0, ".")
+from pathlib import Path
+
+bad = []
+td = Path(tempfile.mkdtemp())
+
+# A remedy that cannot be copied is not a remedy. These three used to carry
+# commands that failed on the first flag -- a required one missing, or a bare
+# <placeholder with spaces> that bash reads as a redirection. Copy each one
+# and run it: the failure must not be a usage error.
+
+def hint_of(gate_mod, events):
+    import importlib
+    m = importlib.import_module(f"gates.{gate_mod}")
+    r = m.check(events, [])
+    return r.hint or ""
+
+# G18 -- prod-approve grant needs --expires-at; the hint omitted it.
+import importlib
+g18 = importlib.import_module("gates.g18_prod_op_approval")
+h = hint_of("g18_prod_op_approval", [
+    {"action": "prod_op_executed", "actor": "dev", "phase": "P7", "seq": 1,
+     "data": {"operation": "backfill", "by": "dev"}},
+])
+for flag in ("--operation", "--by", "--reason", "--ticket", "--expires-at"):
+    if flag not in h:
+        bad.append(f"G18 hint omits {flag}")
+else:
+    # copy it: fill the placeholders and run. A usage error is the failure
+    # this fixture is for.
+    cmd = re.search(r"`(bin/prod-approve grant[^`]*)`", h)
+    if not cmd:
+        bad.append("G18 hint carries no runnable prod-approve grant")
+    else:
+        filled = (cmd.group(1)
+                  .replace("<issue>", "K")
+                  .replace("<op>", "backfill")
+                  .replace("<you>", "human")
+                  .replace("…", "because")
+                  .replace("<ref>", "T-1")
+                  .replace("YYYY-MM-DD", "2099-12-31"))
+        r = subprocess.run(["bash", "-c", f"cd {td} && QUANT_WORKSPACE={td} "
+                            f"bash {Path('bin/prod-approve').resolve()} "
+                            + filled.split("prod-approve", 1)[1]],
+                           capture_output=True, text=True)
+        if r.returncode == 2 and "unrecognized" in (r.stderr + r.stdout):
+            bad.append("G18's remedy is not copyable: " + (r.stderr or r.stdout).strip()[:110])
+
+# G24 -- `--actor <the seat that closed: finalize or human>` is a redirection.
+g24 = importlib.import_module("gates.g24_finalize_monopoly")
+h24 = hint_of("g24_finalize_monopoly", [
+    {"action": "pr_merged", "actor": "finalize", "phase": "P7", "seq": 1,
+     "data": {"url": "https://x/pull/1", "merge_commit_sha": "abc"}},
+])
+if re.search(r"<[^>]* [^>]*>", h24):
+    bad.append("G24 hint has a bare <placeholder with spaces> bash will read as a redirect")
+if "tools/trace_writer.py" not in h24:
+    bad.append("G24 hint lost the writeback command")
+
+# G28 -- bin/mc issue-create requires --title; the hint omitted it.
+g28 = importlib.import_module("gates.g28_roadmap_advanced")
+h28 = getattr(g28, "GATE_STOPS", "")
+# pull the hint off a failing check
+r = g28.check([
+    {"action": "writeback", "actor": "orchestrator", "phase": "P7", "seq": 1,
+     "data": {"field": "stage", "value": "1", "target": "K", "issue_id": "K"}},
+], [])
+h28 = r.hint or ""
+if "issue-create" in h28 and "--title" not in h28:
+    bad.append("G28 hint omits --title, which issue-create requires")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+RX="$(python3 -I "$RX_PY")"
+rm -f "$RX_PY"
+if [ "$RX" = "ok" ]; then
+  ok "gate remedies are copyable: G18 flags, G24 placeholders, G28 --title"
+else
+  bad "gate remedies (batch 7): $RX"
+fi
+
+# --- G11/G12 判的是本角色自己的声明，不是共享前缀 ---------------------
+# 前缀把 29 道门列给每个人，判拼装 prompt 就人人已接线。对象是 seat 自己的
+# gates: 声明；G11 管「提到没有」，G12 管「有没有可抄可跑的调用」。
+GW_PY="$(mktemp)"
+cat > "$GW_PY" <<'PY'
+
+import sys, tempfile, shutil
+sys.path.insert(0, ".")
+from pathlib import Path
+from gates import g11_no_orphan_gates as g11
+from gates import g12_gates_wired as g12
+from gates._lib import owner_gate_claim
+
+bad = []
+td = Path(tempfile.mkdtemp())
+
+# The shared prefix lists all 29 gates for everybody. Grading the *assembled*
+# prompt made every owner read as wired for every gate it owns -- the false
+# green this whole pair of gates exists to refuse. The object is the seat's
+# own claim now.
+role = td / "agents" / "dev"
+role.mkdir(parents=True)
+(role / "agent.yaml").write_text("name: dev\n", encoding="utf-8")
+(role / "instructions.md").write_text("Just do the work.\n", encoding="utf-8")
+
+claim = owner_gate_claim(role)
+if g11._cited(claim, "G1", "gates.g01_task_type"):
+    bad.append("a brief that names nothing counts as citing G1")
+if g11._cited("the shared prefix says run G10 and G11", "G1", "gates.g01_task_type"):
+    bad.append("G1 is cited by the text G10 — a whole-token match must not see it")
+
+# The judge object is the seat's own prompt layers, not a claim in
+# agent.yaml. A `gates:` key there is documentation; wiring lives in the
+# text the seat actually ships.
+(role / "agent.yaml").write_text("name: dev\ngates: [G1, G2, G3]\n", encoding="utf-8")
+claim = owner_gate_claim(role)
+if g11._cited(claim, "G1", "gates.g01_task_type"):
+    bad.append("a gates: key in agent.yaml counts as wiring")
+
+# G12: naming a gate in prose is not invoking it. That division is the point —
+# G11 owns "is it mentioned", G12 owns "is there a command you can copy".
+if g12._invoked("I run G1 and check G2", "G1", "gates.g01_task_type"):
+    bad.append("G12 counted prose as an invocation")
+if not g12._invoked("run `python3 gates/g01_task_type.py --workspace .`", "G1",
+                    "gates.g01_task_type"):
+    bad.append("G12 did not count a real command as an invocation")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+GW="$(python3 -I "$GW_PY")"
+rm -f "$GW_PY"
+if [ "$GW" = "ok" ]; then
+  ok "G11/G12 grade the seat's own claim, not the shared prefix"
+else
+  bad "G11/G12 wiring (structural): $GW"
+fi
+
+# --- 反向断言：core 齐全也不得替 owner 背书 --------------------------------
+# core 前缀末尾的 bash 块把 29 道门全列成可抄命令，装配进每个 agent。判
+# assembled 就人人已接线。语料是 owner 自有层；self_test 走纯函数绕过了装配。
+GA_PY="$(mktemp)"
+cat > "$GA_PY" <<'PY'
+
+import sys, tempfile, shutil
+sys.path.insert(0, ".")
+from pathlib import Path
+from gates import g11_no_orphan_gates as g11
+from gates import g12_gates_wired as g12
+from gates._lib import (assemble_prompt, assemble_prompt_owner_layers,
+                        gate_mentioned)
+
+bad = []
+td = Path(tempfile.mkdtemp())
+
+# The regression this whole group is about: `prompts/_prefix.core.md` ends
+# with a bash block listing all 29 gates as copyable `python3 gates/gNN_*.py`
+# lines, and `assemble_prompt` puts that file in front of every agent. G11's
+# `_cited` and G12's `_invoked` graded that assembled text and answered yes
+# for every owner, for every gate -- both permanently green while nobody
+# wired anything. The self-tests could not see it because they feed the pure
+# matchers and never walk the assembly path.
+role = td / "agents" / "dev"
+role.mkdir(parents=True)
+(role / "agent.yaml").write_text(
+    "name: dev\nmultica:\n  AGENT_PREFIX_TIERS: [core]\n", encoding="utf-8")
+(role / "instructions.md").write_text("Just do the work.\n", encoding="utf-8")
+
+assembled = assemble_prompt(role)
+owners = assemble_prompt_owner_layers(role)
+
+# core's runbook is a glob over gates/*.py: it says "run them all" and names
+# no individual gate. That is deliberate -- a per-gate list in a file every
+# agent gets is what made every owner read as wired for every gate.
+if "gates/g*.py" not in assembled:
+    bad.append("core's close-out runbook is gone from the assembled prompt")
+if gate_mentioned(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("a brief that says nothing counts as citing G9")
+
+# The reverse assertion: this seat's own layer deliberately omits G9. G11
+# and G12 must FAIL, even though core's runbook is right there.
+if g11._cited(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G11 counted the shared runbook as the seat's citation of G9")
+if g12._invoked(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G12 counted the shared runbook as the seat's invocation of G9")
+
+# And when the seat does carry its own command line naming G9, both pass.
+(role / "instructions.md").write_text(
+    "Do the work.\n\n`for p in gates/g*.py; do python3 $p.py --workspace .;"
+    " done  # mine: G9 G12`\n", encoding="utf-8")
+owners = assemble_prompt_owner_layers(role)
+if not g11._cited(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G11 did not count the seat's own command line as citing G9")
+if not g12._invoked(owners, "G9", "gates.g09_plan_vs_diff"):
+    bad.append("G12 did not count the seat's own command line as invoking G9")
+if g12._invoked(owners, "G3", "gates.g03_metadata_writeback"):
+    bad.append("G12 counted a command naming G9 as invoking G3")
+
+# #203 / #48: one shape set. `G1` must not be cited by `G12`; a path mention
+# must count as a mention even with no command.
+if gate_mentioned("see G12 for details", "G1", "gates.g01_task_type"):
+    bad.append("G1 is cited by the text G12")
+if not gate_mentioned("gates/g09_plan_vs_diff without a command", "G9",
+                      "gates.g09_plan_vs_diff"):
+    bad.append("a path mention is not recognised as a mention")
+if g12._invoked("we push the diff in `code` and name G9", "G9",
+                "gates.g09_plan_vs_diff"):
+    bad.append("G12 counted prose with a stray backtick as a command")
+if g12._invoked("run python3 gates/g09_plan_vs_diff.py --workspace .", "G9",
+                "gates.g09_plan_vs_diff"):
+    pass
+else:
+    bad.append("G12 did not count a real command as an invocation")
+
+shutil.rmtree(td, ignore_errors=True)
+print("ok" if not bad else "; ".join(bad))
+
+PY
+GA="$(python3 -I "$GA_PY")"
+rm -f "$GA_PY"
+if [ "$GA" = "ok" ]; then
+  ok "G11/G12 ignore the shared core list; owner layers are the corpus"
+else
+  bad "G11/G12 corpus (root A): $GA"
 fi
 
 # End to end: a close-out that claims no code delivery while a merge landed is
@@ -2475,6 +5376,345 @@ if "$OR" --self-test >/dev/null 2>&1; then
 else
   bad "bin/orch-reconcile --self-test failed through the trampoline"
 fi
+
+# G28's producer and G28's consumer must agree on one shape. A feed that
+# writes something the gate cannot judge is worse than no feed: it looks
+# wired and is dead. QUANT-3 was this failure live — stages 1-3 complete,
+# the roadmap defined 13, nothing opened stage 4, every check green.
+RM_PY="/tmp/quant-roadmap-shape.$$.py"
+cat > "$RM_PY" <<'PY'
+import importlib, json, sys
+sys.path.insert(0, ".")
+sys.path.insert(0, "bin")
+orch = importlib.import_module("orch_reconcile")
+g28 = importlib.import_module("gates.g28_roadmap_advanced")
+
+def kids(stage, *statuses):
+    return {"stage": stage, "total": len(statuses), "done": 0,
+            "issues": [{"identifier": f"K-{stage}-{i}", "status": s}
+                       for i, s in enumerate(statuses)]}
+
+# 1. The producer's snapshot must round-trip through the gate's own decoder.
+children = {"stages": [kids(1, "done", "done"), kids(2, "done"),
+                       kids(3, "done", "done", "done")],
+            "total": 6, "unstaged": []}
+snap, skip = orch.roadmap_snapshot(children, 13)
+assert skip is None, skip
+assert snap == {"stages": {1: ["done", "done"], 2: ["done"],
+                           3: ["done", "done", "done"]},
+                "known_stages": 13}, snap
+assert g28.parse_snapshot(json.dumps(snap)) is not None, "gate cannot decode it"
+
+# 2. QUANT-3's shape must be a gap, not a rest state.
+gaps = g28.stage_gaps(snap["stages"], snap["known_stages"])
+assert gaps, "a finished stage with no successor was not a gap"
+
+# 3. The extent is not guessable. max(observed) would call stage 3 the end.
+snap, skip = orch.roadmap_snapshot(children, None)
+assert snap is None and skip, "an unknown extent was invented"
+
+# 4. One shape, not two. The hand-written form the tracker used to carry
+#    (identifiers in a flat map, key `known`) is not what the gate reads —
+#    which is the point: there is one producer shape and one consumer shape.
+legacy = {"1": [["QUANT-4", "done"]], "known": 13}
+assert g28.parse_snapshot(json.dumps(legacy)) is None, "legacy shape leaked in"
+
+# 5. The last stage completing is a legitimate end.
+snap, _ = orch.roadmap_snapshot(children, 3)
+assert g28.stage_gaps(snap["stages"], snap["known_stages"]) == []
+print("shape-ok")
+PY
+if RM_OUT="$(python3 -I "$RM_PY" 2>&1)" && printf '%s' "$RM_OUT" | grep -q 'shape-ok'; then
+  ok "roadmap-scan's snapshot is the shape G28 judges (QUANT-3 stops, extent not guessed)"
+else
+  bad "roadmap snapshot shape disagreed with G28: $RM_OUT"
+fi
+rm -f "$RM_PY"
+
+# A snapshot written with no recorded extent is not written at all. Guessing
+# max(observed stages) is how a roadmap that stopped early looks finished.
+EXT_PY="/tmp/quant-roadmap-extent.$$.py"
+cat > "$EXT_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+sys.path.insert(0, "bin")
+orch = importlib.import_module("orch_reconcile")
+assert orch._extent_for({}, None) is None
+assert orch._extent_for({"metadata": {"roadmap_stages": "13"}}, None) == 13
+assert orch._extent_for({"metadata": {"roadmap_stages": "zzz"}}, None) is None
+assert orch._extent_for({}, 7) == 7
+print("extent-ok")
+PY
+if EXT_OUT="$(python3 -I "$EXT_PY" 2>&1)" && printf '%s' "$EXT_OUT" | grep -q 'extent-ok'; then
+  ok "roadmap_stages is read, never inferred"
+else
+  bad "roadmap_stages resolution guessed an extent: $EXT_OUT"
+fi
+rm -f "$EXT_PY"
+
+# Twin-capsule guard. g03 and finalize H3 asked "was this PR's URL written
+# back?" in two places with two answers — g03 also accepted `comment` (which
+# holds a comment id, never a URL) — and the substring form of both let
+# /pr/10 vouch for /pr/1. One predicate in `_lib` now; this asserts the two
+# call sites still agree, so fixing one cannot silently leave the other.
+TWIN_PY="/tmp/quant-twin-capsule.$$.py"
+cat > "$TWIN_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+g03 = importlib.import_module("gates.g03_metadata_writeback")
+fx  = importlib.import_module("gates.finalize")
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+cases = {
+    "exact":     ([ev("pr_created", "dev", 1, url="https://x/pr/1")],
+                  [ev("writeback", "dev", 2, field="pr_url", value="https://x/pr/1")]),
+    "collision": ([ev("pr_created", "dev", 1, url="https://x/pr/1")],
+                  [ev("writeback", "dev", 2, field="pr_url", value="https://x/pr/10")]),
+    "none":      ([ev("pr_created", "dev", 1, url="https://x/pr/1")], []),
+}
+for label, (prs, writes) in cases.items():
+    a = g03.pr_url_written_back(prs, writes)
+    b = fx._lib.pr_url_written_back(prs, writes)
+    assert a == b, f"{label}: g03={a} H3={b} — the twins drifted"
+print("twin-ok")
+PY
+if TWIN_OUT="$(python3 -I "$TWIN_PY" 2>&1)" && printf '%s' "$TWIN_OUT" | grep -q 'twin-ok'; then
+  ok "g03 and finalize H3 answer the PR-url question identically"
+else
+  bad "g03 and H3 disagreed: $TWIN_OUT"
+fi
+rm -f "$TWIN_PY"
+
+# One predicate for whitelist expiry. g11's orphan allowances and g22's
+# planned hand-offs share `_lib.live_allowance`, so a malformed `expires_at`
+# can no longer be admitted by one and refused by the other.
+LIVE_PY="/tmp/quant-live-allowance.$$.py"
+cat > "$LIVE_PY" <<'PY'
+import datetime, importlib, sys
+sys.path.insert(0, ".")
+lib = importlib.import_module("gates._lib")
+today = datetime.date(2026, 10, 20)
+for raw, want_live in [("2026-10-21", True), ("2020-01-01", False),
+                       ("", False), (None, False), ("9999-99-99", False),
+                       ("zzz", False)]:
+    live, problems = lib.live_allowance([{"target": "ghost", "expires_at": raw}], today)
+    assert bool(live) is want_live, f"{raw!r}: live={bool(live)}"
+    if not want_live:
+        assert problems, f"{raw!r}: refused but not reported"
+print("live-ok")
+PY
+if LIVE_OUT="$(python3 -I "$LIVE_PY" 2>&1)" && printf '%s' "$LIVE_OUT" | grep -q 'live-ok'; then
+  ok "whitelist expiry is one rule: malformed or missing is a finding, never immortal"
+else
+  bad "whitelist expiry handling drifted: $LIVE_OUT"
+fi
+rm -f "$LIVE_PY"
+
+# ── bypass semantics: one rule, three consumers ────────────────────────────
+# A human override is a second fact about what to DO, never a rewrite of what
+# the gate DECIDED. `passed` stays the gate's verdict; `effective` is the
+# runner's signal. Three places answered "did this gate pass?" and, with a
+# bypass in force, gave three answers: run_cli said effective=pass, finalize
+# let the close-out through, and G15/verdict still failed and vetoed.
+BYP_PY="/tmp/quant-bypass-semantics.$$.py"
+cat > "$BYP_PY" <<'PY'
+import datetime, importlib, sys
+sys.path.insert(0, ".")
+lib = importlib.import_module("gates._lib")
+g15 = importlib.import_module("gates.g15_finalize_hard")
+vd  = importlib.import_module("gates.verdict")
+fx  = importlib.import_module("gates.finalize")
+
+NOW = "2026-10-20T00:00:00Z"
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+def bypass(gate="H1", expires_at="2099-01-01"):
+    return ev("gate_bypass_set", "human", 1, gate=gate, expires_at=expires_at,
+              reason="human decided", evidence="signed off")
+
+# A development run with an unmerged PR: H1 fails, and the only thing that
+# keeps it open is a handoff.
+# H1 checks the URL against PR_URL_RE; a shapeless stub like https://x/pr/1
+# fails on the URL and never reaches the rule under test. Every other hard
+# check is satisfied so H1 is the ONLY failure -- otherwise the fixture goes
+# red on H2 and the bypass rule under test is never what decided it.
+import json as _json
+prs = [ev("pr_created", "dev", 1, url="https://github.com/o/r/pull/1",
+          target_branch="develop", source_branch="agent/x", sha="abc")]
+wb  = [ev("writeback", "dev", 2, field="pr_url",
+          value="https://github.com/o/r/pull/1",
+          target="multica", issue_id="QUANT-1")]
+code = [ev("code_changed", "dev", 3, files=["a.py"], diff_stat={"additions": 1, "deletions": 0})]
+failing = code + prs + wb + [
+    ev("review_verdict", "ocr", 4, verdict="approved", reviewer="ocr",
+       findings_count=0, must_fix_count=0, severity_counts={}, category_counts={}),
+    ev("review_verdict", "review", 5, verdict="approved", reviewer="review",
+       findings_count=0, must_fix_count=0),
+    ev("writeback", "test", 6, field="ac_judgements",
+       value=_json.dumps([{"ac_id": "A1", "verdict": "pass", "reason": "ok",
+                           "evidence_ref": "task/proof.txt"}]),
+       target="multica", issue_id="QUANT-1"),
+]
+
+# ── #133: G15 must not fail a check a human overrode ──────────────────────
+res15 = g15.check(failing + [bypass("H1")])
+assert res15.passed, f"G15 still failed a bypassed H1: {res15.evidence}"
+detail = res15.detail or {}
+h1 = next((r for r in detail.get("checks", []) if r.get("name") == "H1"), None)
+assert h1 and h1.get("bypassed"), "G15 swallowed the override -- it must be visible"
+# The check's own verdict is not rewritten. `passed` is what H1 decided;
+# `effective` is what a runner acts on. Collapsing the two is how an audit
+# trail stops showing what the gate actually found.
+assert h1.get("passed") is False, "H1's own verdict was rewritten by the override"
+assert h1.get("effective") == "pass", f"H1 bypassed but effective={h1.get('effective')!r}"
+
+# ── #148: verdict must act on `effective`, not raw `passed` ───────────────
+payloads = vd.run_gates(failing + [bypass("H1")], ".")
+by_id = {g["gate"]: g for g in payloads}
+h15 = by_id.get("G15") or {}
+assert h15.get("effective") == "pass", \
+    f"verdict did not compute effective for a bypassed gate: {h15}"
+comp = vd.compute(failing + [bypass("H1")], ".")
+# Derived from the events, not from gate payloads: the override is on H1,
+# *inside* G15, and never sets `bypassed` on the gate itself.
+assert comp.get("live_bypasses"), \
+    f"verdict hid the override from its report: {sorted(comp)}"
+assert any(str(b.get("gate")) == "H1" for b in comp["live_bypasses"]), \
+    f"the H1 override is missing from the list: {comp['live_bypasses']}"
+# ...and without the override the same run must fail. A bypass that turns
+# every gate green is not an escape hatch, it is a delete key.
+res_no = g15.check(failing)
+assert not res_no.passed, f"G15 passed with no bypass on a failing run: {res_no.evidence}"
+
+print("bypass-ok")
+PY
+if BYP_OUT="$(python3 -I "$BYP_PY" 2>&1)" && printf '%s' "$BYP_OUT" | grep -q 'bypass-ok'; then
+  ok "a bypass is one rule: gate keeps its verdict, runners act on effective"
+else
+  bad "bypass semantics disagreed across consumers: $BYP_OUT"
+fi
+rm -f "$BYP_PY"
+
+# #40 — Layer 2 must not be skipped in silence. `ac = ... if ac_items else None`
+# meant a development close-out with no ac_judgements at all got `ac_failed =
+# False`: the AC layer was never asked and looked like it passed.
+AC_PY="/tmp/quant-ac-layer2.$$.py"
+cat > "$AC_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+fx = importlib.import_module("gates.finalize")
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+# A development run that wrote its metadata back and never judged an AC.
+dev = [
+    ev("code_changed", "dev", 1, files=["a.py"], diff_stat={"additions": 1, "deletions": 0}),
+    ev("pr_created", "dev", 2, url="https://github.com/o/r/pull/1",
+       target_branch="develop", source_branch="agent/x", sha="abc"),
+    ev("pr_merged", "finalize", 3, url="https://github.com/o/r/pull/1",
+       merge_commit_sha="deadbeef"),
+    ev("branch_deleted", "finalize", 4, branch="agent/x",
+       url="https://github.com/o/r/pull/1"),
+    ev("writeback", "dev", 5, field="pr_url", value="https://github.com/o/r/pull/1",
+       target="multica", issue_id="QUANT-1"),
+    ev("writeback", "finalize", 6, field="status_done", value="done",
+       target="multica", issue_id="QUANT-1"),
+]
+ac = fx.layer2_verdict(dev)
+assert ac is not None, "no ac_judgements read as 'nothing to grade' -- Layer 2 vanished"
+assert not ac["passed"], f"a close-out that never judged its ACs passed Layer 2: {ac}"
+print("ac-ok")
+PY
+if AC_OUT="$(python3 -I "$AC_PY" 2>&1)" && printf '%s' "$AC_OUT" | grep -q 'ac-ok'; then
+  ok "Layer 2 is not skipped in silence: no AC judgements is a finding"
+else
+  bad "Layer 2 vanished without ac_judgements: $AC_OUT"
+fi
+rm -f "$AC_PY"
+
+# #38 — `handed = has(events, "handoff_enqueued")` is a global boolean: one
+# handoff anywhere vouched for every unmerged PR. Without a correlation field
+# on the event (it carries only next_agent/reason) the honest rule is a count:
+# a handoff covers exactly one unmerged PR. Sixteen open PRs and one handoff
+# is not "everything was handed off".
+HND_PY="/tmp/quant-h1-handed.$$.py"
+cat > "$HND_PY" <<'PY'
+import importlib, sys
+sys.path.insert(0, ".")
+fx = importlib.import_module("gates.finalize")
+
+def ev(action, actor, seq, **data):
+    return {"action": action, "actor": actor, "phase": "P7", "seq": seq, "data": data}
+
+def pr(n):
+    return ev("pr_created", "dev", n, url=f"https://github.com/o/r/pull/{n}",
+              target_branch="develop", source_branch=f"agent/{n}", sha="a")
+
+def ho(n, who, pr_url=None, branch=None):
+    d = {"next_agent": who, "reason": "over"}
+    if pr_url:
+        d["pr_url"] = pr_url
+    if branch:
+        d["source_branch"] = branch
+    return ev("handoff_enqueued", "dev", n, **d)
+
+U1 = "https://github.com/o/r/pull/1"
+U2 = "https://github.com/o/r/pull/2"
+
+cases = [
+    # A handoff that NAMES the PR covers it.
+    ("named-by-url",   [pr(1), ho(2, "review", pr_url=U1)], True),
+    ("named-by-branch", [pr(1), ho(2, "review", branch="agent/1")], True),
+    # A routing handoff names nobody. It is not a statement about a PR, and
+    # treating it as one is what quietly closed H1: a dispatch fires on every
+    # hand-off, so almost any real trace exempted every unmerged PR.
+    ("unrelated-dispatch-does-not-exempt",
+     [pr(1), ho(2, "dev", pr_url="https://github.com/o/r/pull/99")], False),
+    ("bare-dispatch-does-not-exempt",
+     [pr(1), ho(2, "dev")], False),
+    ("one-handoff-does-not-exempt-two-prs",
+     [pr(1), pr(2), ho(3, "review", pr_url=U1)], False),
+    ("two-named-handoffs-cover-two-prs",
+     [pr(1), pr(2), ho(3, "review", pr_url=U1), ho(4, "review", pr_url=U2)], True),
+    ("no-handoff-no-merge", [pr(1)], False),
+]
+for label, events, want in cases:
+    got = fx.check_pr_status(events, use_gh=False)["passed"]
+    assert got is want, f"{label}: passed={got}, expected {want}"
+print("handed-ok")
+PY
+if HND_OUT="$(python3 -I "$HND_PY" 2>&1)" && printf '%s' "$HND_OUT" | grep -q 'handed-ok'; then
+  ok "H1: a handoff covers one unmerged PR, not every PR in the run"
+else
+  bad "H1 handed scoping wrong: $HND_OUT"
+fi
+rm -f "$HND_PY"
+
+# #161 — the circuit breaker must open even when it cannot count. The counter
+# write used to end `|| true`, so a read-only or full block directory meant
+# `already_blocked` never tripped and EVERY later Stop was blocked with no way
+# out — the exact wedge the breaker exists to prevent. A Stop hook's trade-off
+# is fail-open.
+BRK="$(mktemp -d)"
+export QUANT_CONTEXT_DIR="$BRK"
+mkdir -p "$BRK/.stop-blocks"
+printf '4\n' > "$BRK/.stop-blocks/${MULTICA_TASK_ID:-probe}"
+chmod 500 "$BRK/.stop-blocks"
+BRK_OUT="$(printf '{"hook_event_name":"Stop"}' \
+  | MULTICA_TASK_ID=probe-task MULTICA_AGENT_NAME=dev bash hooks/require-context.sh 2>&1)"
+BRK_RC=$?
+chmod 700 "$BRK/.stop-blocks"
+if [ "$BRK_RC" -eq 0 ]; then
+  ok "an unwritable block counter opens the circuit rather than wedging"
+else
+  bad "require-context blocked with an unwritable counter (rc=$BRK_RC): $BRK_OUT"
+fi
+unset QUANT_CONTEXT_DIR
 
 # ── plan intake ──────────────────────────────────────────────────────────────
 # Reads a description against the section-name contract and reports gaps. Two

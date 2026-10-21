@@ -35,7 +35,9 @@ from gates._lib import (  # noqa: E402
     BOUNCE_TARGETS,
     Case,
     GateResult,
-    assemble_prompt,
+    live_allowance,
+    assemble_prompt_owner_layers,
+    gate_mentioned,
     iter_agent_dirs,
     iter_gate_modules,
     run_cli,
@@ -55,24 +57,27 @@ _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _cited(text: str, gate_id: str, module_name: str) -> bool:
-    """A prompt cites a gate by its id or by its module path.
+    """A prompt cites a gate by id, by dotted module, or by path.
 
-    `mod.__name__` is dotted (`gate.g09_plan_vs_diff`) while prompts write the
-    path form (`gates/g09_plan_vs_diff.py`); both are accepted.
+    One predicate with G12's, over `_lib.gate_mentioned`. The id match is a
+    whole token: `gate_id in text` let `G1` be cited by `G10`-`G19` and `G2`
+    by `G20`-`G29`.
     """
-    return gate_id in text or module_name in text or module_name.replace(".", "/") in text
+    return gate_mentioned(text, gate_id, module_name)
 
 
 def find_orphans(gate_specs: list[dict], prompts: dict[str, str],
                  whitelist: list[dict], today: str) -> list[dict]:
     """Pure: which (gate, owner) pairs are unwired?"""
     out: list[dict] = []
-    allowed = {
-        (w.get("gate"), w.get("owner")): w
-        for w in whitelist
-        if not _DATE_RE.match(str(w.get("expires_at", "")))
-        or str(w.get("expires_at", "")) >= today
-    }
+    # The date question is `_lib.live_allowance`, shared with g22's planned
+    # hand-offs -- the same rule, one place. A malformed expiry used to fall
+    # through `not _DATE_RE.match(...)` and be admitted forever; a missing one
+    # sorted lexicographically as "still valid". Neither is admitted now, and
+    # both are reported rather than dropped in silence.
+    today_d = _dt.date.fromisoformat(today) if _DATE_RE.match(today) else _dt.date.today()
+    live, _expiry_problems = live_allowance(whitelist, today_d)
+    allowed = {(w.get("gate"), w.get("owner")): w for w in live}
     for spec in gate_specs:
         gid = spec["gate_id"]
         mod = spec["module"]
@@ -127,7 +132,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
     prompts: dict[str, str] = {}
     for d in iter_agent_dirs():
         try:
-            prompts[d.name] = assemble_prompt(d)
+            prompts[d.name] = assemble_prompt_owner_layers(d)
         except Exception as exc:  # noqa: BLE001 - a broken template is a finding
             problems.append(f"cannot assemble prompt for {d.name}: {exc}")
 
@@ -135,13 +140,11 @@ def check(events: list[dict], workspace=None) -> GateResult:
     for o in orphans:
         problems.append(f"{o['gate']} is not wired into owner {o['owner']!r}: {o['why']}")
 
-    for w in _ALLOWED_ORPHAN_OWNERS:
-        exp = str(w.get("expires_at", ""))
-        if _DATE_RE.match(exp) and exp < today:
-            problems.append(
-                f"orphan allowance for {w.get('gate')}/{w.get('owner')} expired on {exp} "
-                f"(issue {w.get('issue_id')}) — wire it or renew it explicitly"
-            )
+    _live, expiry_problems = live_allowance(
+        _ALLOWED_ORPHAN_OWNERS,
+        _dt.date.fromisoformat(today) if _DATE_RE.match(today) else _dt.date.today(),
+    )
+    problems.extend(expiry_problems)
 
     if problems:
         return GateResult(
@@ -203,6 +206,17 @@ def self_test() -> list[Case]:
              {"dev": "nothing", "test": wired["test"]},
              [{"gate": "G9", "owner": "dev", "issue_id": "Q-1",
                "expires_at": "2020-01-01", "reason": "stale"}], False),
+        # A time-box only boxes time if a malformed box is not a missing lid.
+        # `not _DATE_RE.match(...)` used to let an absent or unparseable
+        # expires_at through the `or` and admit the allowance forever.
+        make("allowance-malformed-expiry-is-not-admitted",
+             {"dev": "nothing", "test": wired["test"]},
+             [{"gate": "G9", "owner": "dev", "issue_id": "Q-1",
+               "expires_at": "9999-99-99", "reason": "typo"}], False),
+        make("allowance-missing-expiry-is-not-admitted",
+             {"dev": "nothing", "test": wired["test"]},
+             [{"gate": "G9", "owner": "dev", "issue_id": "Q-1",
+               "reason": "no box at all"}], False),
     ] + [
         # Bounce routing: a gate that stops a run and names nobody parks it.
         _bounce_case("bounce-named", "dev", True),

@@ -32,6 +32,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gates._lib import (  # noqa: E402
+    _as_date,
     Case,
     GateResult,
     run_cli,
@@ -61,6 +62,16 @@ def _today(now=None) -> str:
     return now or _dt.datetime.now(_dt.timezone.utc).date().isoformat()
 
 
+def _today_date(now=None) -> "_dt.date":
+    """`_today` as a date. One comparison type, no lexicographic accident."""
+    import datetime as _d
+    raw = _today(now)
+    try:
+        return _d.date.fromisoformat(raw)
+    except ValueError:
+        return _d.datetime.now(_d.timezone.utc).date()
+
+
 def approval_for(events: list[dict], operation: str, before_seq: int | None = None,
                  now=None) -> dict | None:
     """The live human approval for `operation`, if one exists.
@@ -80,7 +91,12 @@ def approval_for(events: list[dict], operation: str, before_seq: int | None = No
             continue
         if before_seq is not None and (e.get("seq") or 0) >= before_seq:
             continue
-        if str(d.get("expires_at", "")) < today:
+        # A date, not a string to sort. `"9999-99-99"` and `"zzz"` both sort
+        # after the present lexicographically and made a malformed approval
+        # immortal -- the same defect as g11's #128 and g22's #140. A
+        # malformed expiry is not a live approval.
+        exp = _as_date(d.get("expires_at"))
+        if exp is None or exp < _today_date(now):
             continue
         live = dict(d)
         live["seq"] = e.get("seq")
@@ -129,8 +145,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
             gate=GATE_ID, passed=False,
             evidence="; ".join(problems),
             hint="`bin/prod-approve grant <issue> --operation <op> --by <you> "
-                 "--reason \"…\" --ticket <ref>` — and run it before the "
-                 "operation, not after",
+                 "--reason \"…\" --ticket <ref> --expires-at YYYY-MM-DD` — "
+                 "every flag is required, and run it before the operation, "
+                 "not after",
             detail={"problems": problems, "executed": len(executed),
                     "approved_ops": sorted(approved_ops), "bounce_to": "human"},
         )
@@ -192,6 +209,26 @@ def self_test() -> list[Case]:
         make("failed-attempt-still-needs-approval",
              [ev("prod_op_executed", "dev", 1,
                  operation="backfill", target="positions/x", exit_code=1)], False),
+        # A malformed `expires_at` is not a live approval. `str(x) < today`
+        # sorted "9999-99-99" and "zzz" after the present and made a typo'd
+        # approval immortal -- the same defect as g11's #128 and g22's #140.
+        make("malformed-expiry-is-not-live",
+             [ev("prod_op_executed", "dev", 1,
+                 operation="backfill", target="positions/x", exit_code=0),
+              ev("prod_op_approved", "human", 2, operation="backfill",
+                 by="HUM-1", reason="r", ticket="T",
+                 expires_at="9999-99-99")], False),
+        make("garbage-expiry-is-not-live",
+             [ev("prod_op_executed", "dev", 1,
+                 operation="backfill", target="positions/x", exit_code=0),
+              ev("prod_op_approved", "human", 2, operation="backfill",
+                 by="HUM-1", reason="r", ticket="T",
+                 expires_at="zzz")], False),
+        make("missing-expiry-is-not-live",
+             [ev("prod_op_executed", "dev", 1,
+                 operation="backfill", target="positions/x", exit_code=0),
+              ev("prod_op_approved", "human", 2, operation="backfill",
+                 by="HUM-1", reason="r", ticket="T")], False),
     ]
 
 

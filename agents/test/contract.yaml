@@ -1,6 +1,12 @@
 name: test
 
 inputs_required:
+  # Test's entire purpose is verifying a change "against its acceptance
+  # criteria". With only pr_url required, a run with no criteria on record
+  # designed cases against whatever it inferred.
+  - key: shared.acceptance
+    kind: ctx_field
+    from: orchestrator
   - key: pr_url
     kind: metadata
     from: dev

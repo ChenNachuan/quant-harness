@@ -21,13 +21,20 @@ hand_off_to:
 # self-contained change reaches Dev with neither an iteration plan nor a
 # `delivery_mode`, and that is the `legacy_reconcile` shape, not a gap. What
 # must hold *when* a mode was declared is below.
+#
+# Both sides read the `plan_finalized` event, which is where the plan shape
+# actually lives (see tools/trace_writer.py ACTION_SCHEMA). They used to read
+# `kind: metadata`, and `bin/mc metadata` never becomes a writeback -- so the
+# premise was never satisfied, the rule never ran, and a single-turn plan with
+# three iterations was accepted. When and then naming the same action resolve
+# to the same event.
 cross_field_constraints:
   - name: single-turn-is-one-iteration
     when:
-      key: delivery_mode
-      kind: metadata
+      key: plan_finalized.delivery_mode
+      kind: trace_field
       equals: complete_single_turn
     then:
-      key: iteration_count
-      kind: metadata
+      key: plan_finalized.iteration_count
+      kind: trace_field
       max: 1

@@ -99,10 +99,13 @@ def _looks_like_map_entry(payload: str) -> bool:
         return False
     key, _, val = payload.partition(":")
     key = key.strip()
+    val = val.strip()
     if not _KEY_RE.match(key):
         return False
     # A value that looks like a URL or a time is a scalar in prose, not a key.
-    return not key.startswith("http")
+    # The guard tested `key`, which never starts with "http" -- it was
+    # measuring the wrong side of the colon and never refused anything.
+    return not val.startswith("http")
 
 
 def parse_template(text: str, path: str) -> dict:
@@ -247,7 +250,28 @@ HARNESS_DIR_PREFIXES = ("bin", "gates", "tools", "rules", "schemas")
 _HARNESS_PATH_RE = re.compile(
     r"(?<![\w./$-])(" + "|".join(HARNESS_DIR_PREFIXES) + r")/"
 )
-_HARNESS_PATH_LEFTOVER_RE = _HARNESS_PATH_RE
+
+#: `./bin/ctx` names the same file as `bin/ctx`. The idempotency lookbehind
+#: above also refuses it, so it was neither rewritten nor reported -- it sailed
+#: through to Multica as a relative path, which resolves against the per-run
+#: workdir and finds nothing. Normalise the `./` away first.
+_HARNESS_DOT_SLASH_RE = re.compile(
+    r"(?<![\w./$-])\./(" + "|".join(HARNESS_DIR_PREFIXES) + r")/"
+)
+
+#: The leftover guard is **its own pattern**, not the rewrite's alias. After
+#: `re.sub` the rewrite pattern cannot match by construction, so an alias is a
+#: guard that can never fire -- which is exactly how `./bin/ctx` reached Multica
+#: with no error at all.
+#:
+#: Structurally different on purpose: it allows the `./` prefix the rewrite's
+#: idempotency lookbehind refuses. `./bin/ctx` and `bin/ctx` name the same
+#: file; `foo/bin/ctx` and `/usr/bin/env` name other programs and are left
+#: alone, because `bin/` there is someone else's directory.
+_HARNESS_PATH_LEFTOVER_RE = re.compile(
+    r"(?<![\w./$-])((?:\./)?(?:"
+    + "|".join(HARNESS_DIR_PREFIXES) + r")/)"
+)
 
 
 def harness_root() -> str:
@@ -284,7 +308,34 @@ def harness_root() -> str:
 
 def rewrite_harness_paths(text: str) -> str:
     """`bin/ctx` -> `$HARNESS_ROOT/bin/ctx`. Idempotent."""
+    text = _HARNESS_DOT_SLASH_RE.sub(r"\1/", text)
     return _HARNESS_PATH_RE.sub(r"$HARNESS_ROOT/\1/", text)
+
+
+def postprocess_instructions(text: str, label: str) -> str:
+    """Rewrite harness paths, substitute the root, and refuse a leftover.
+
+    The single place this happens. It used to live inside `assemble_prompt`,
+    so agent prompts got it and squad prompts did not -- and squads/dev-team.md
+    is exactly the file that tells a leader to run `bin/ctx` and
+    `bin/post-comment`. Left relative, those resolve against the per-run
+    workdir, which has no `bin/`, and a run invents its own: the failure the
+    rewrite exists to prevent, in the one path that never got it.
+    """
+    out = rewrite_harness_paths(text)
+    out = out.replace("@HARNESS_ROOT@", harness_root())
+    leftover = _HARNESS_PATH_LEFTOVER_RE.search(out)
+    if leftover:
+        raise SyncError(
+            f"{label}: relative harness path survived assembly at "
+            f"{leftover.group(0)!r} — it must be rewritten to $HARNESS_ROOT/…"
+        )
+    if "@HARNESS_ROOT@" in out:
+        raise SyncError(
+            f"{label}: @HARNESS_ROOT@ was not substituted; "
+            f"resolved to {harness_root()!r}"
+        )
+    return out
 
 
 def assemble_prompt(agent_dir: Path, tiers: list[str]) -> str:
@@ -308,23 +359,8 @@ def assemble_prompt(agent_dir: Path, tiers: list[str]) -> str:
         parts.append(f.read_text(encoding="utf-8").rstrip() + "\n")
     instr = agent_dir / "instructions.md"
     parts.append(instr.read_text(encoding="utf-8").rstrip() + "\n")
-    text = rewrite_harness_paths("\n".join(parts))
-    text = text.replace("@HARNESS_ROOT@", harness_root())
-
-    # An unsubstituted path or token reaching Multica is the bug this rewrite
-    # exists to prevent, so it is a hard error here rather than a note.
-    leftover = _HARNESS_PATH_LEFTOVER_RE.search(text)
-    if leftover:
-        raise SyncError(
-            f"{agent_dir.name}: relative harness path survived assembly at "
-            f"{leftover.group(0)!r} — it must be rewritten to $HARNESS_ROOT/…"
-        )
-    if "@HARNESS_ROOT@" in text:
-        raise SyncError(
-            f"{agent_dir.name}: @HARNESS_ROOT@ was not substituted; "
-            f"resolved to {harness_root()!r}"
-        )
-    return text
+    # The same post-processing every prompt gets, including squad prompts.
+    return postprocess_instructions("\n".join(parts), agent_dir.name)
 
 
 def load_agents() -> list[dict]:
@@ -413,7 +449,11 @@ def load_squads() -> list[dict]:
             ip = p.parent / meta["instructions"]
             if not ip.is_file():
                 raise SyncError(f"{p}: instructions file {ip} not found")
-            instructions = ip.read_text(encoding="utf-8")
+            # Same helper the agent path uses. A squad prompt is a prompt: it
+            # names the same tools and resolves them the same way.
+            instructions = postprocess_instructions(
+                ip.read_text(encoding="utf-8"), f"squad {meta['name']}"
+            )
 
         out.append(
             {
@@ -432,10 +472,40 @@ def load_squads() -> list[dict]:
 # ── reconciliation ───────────────────────────────────────────────────────────
 
 
+def _index(records: list, label: str) -> dict:
+    """name -> record, skipping archived ones and refusing a duplicate name.
+
+    A dict comprehension silently keeps the last of a duplicated name and keeps
+    archived records, so a workspace holding an archived `Dev` beside the live
+    one can resolve to the archived id: the script then updates a record no
+    agent runs, prints success, and the live agent keeps its stale prompt.
+    `bin/mention` already excludes `archived_at`; this is the same rule.
+    """
+    out: dict = {}
+    seen_archived: set[str] = set()
+    for r in records or []:
+        name = r.get("name") or ""
+        if not name:
+            continue
+        if r.get("archived_at"):
+            seen_archived.add(name)
+            continue
+        if name in out:
+            raise SyncError(f"duplicate live {label} name {name!r} on the server")
+        out[name] = r
+    for name in sorted(seen_archived):
+        if name in out:
+            raise SyncError(
+                f"{label} {name!r} exists both archived and live — fix the "
+                f"server record before syncing"
+            )
+    return out
+
+
 def resolve_ids() -> tuple[dict, dict, dict]:
-    agents = {a["name"]: a for a in run_json(["agent", "list", "--output", "json"])}
-    skills = {s["name"]: s for s in run_json(["skill", "list", "--output", "json"])}
-    squads = {s["name"]: s for s in run_json(["squad", "list", "--output", "json"])}
+    agents = _index(run_json(["agent", "list", "--output", "json"]), "agent")
+    skills = _index(run_json(["skill", "list", "--output", "json"]), "skill")
+    squads = _index(run_json(["squad", "list", "--output", "json"]), "squad")
     return agents, skills, squads
 
 
@@ -451,13 +521,50 @@ def main() -> int:
     ap.add_argument("--verbose", action="store_true", help="echo every CLI call")
     args = ap.parse_args()
 
-    agents = load_agents()
+    agents_all = load_agents()
+    agents = agents_all
     squads = load_squads()
 
+    # Uniqueness is not a --check-only concern. Every lookup in the apply path
+    # is keyed on `server_name`, so two templates that share one (the classic
+    # copy-paste of an agent dir where only `name:` was edited) both resolve to
+    # the same live record and the last silently wins. Checked before anything
+    # is written, on every path.
+    names = [a["name"] for a in agents]
+    if len(names) != len(set(names)):
+        raise SyncError("duplicate harness agent names")
+    servers = [a["server_name"] for a in agents]
+    if len(servers) != len(set(servers)):
+        dup = sorted({n for n in servers if servers.count(n) > 1})
+        raise SyncError(f"duplicate multica.server_name: {dup}")
+    sq_servers = [sq["server_name"] for sq in squads]
+    if len(sq_servers) != len(set(sq_servers)):
+        dup = sorted({n for n in sq_servers if sq_servers.count(n) > 1})
+        raise SyncError(f"duplicate squad server_name: {dup}")
+
+    # #168 `multica.squad` is required and then never read, so a typo passes
+    # and the agent is silently left unmanaged. Cross-check it here: the squad
+    # must exist, and it must list this agent as a member.
+    by_name = {a["name"]: a for a in agents}
+    for a in agents:
+        want = str(a["squad"])
+        sq = next((q for q in squads if q["name"] == want), None)
+        if sq is None:
+            raise SyncError(
+                f"agent {a['name']}: multica.squad names {want!r}, which is "
+                f"not a squad template under squads/"
+            )
+        # Leader is not a member -- squads/dev-team.yaml leads with orchestrator
+        # and lists the other six under `members:`. Either seat counts as
+        # belonging to the squad; neither is silence.
+        if a["name"] not in sq["members"] and a["name"] != sq["leader"]:
+            raise SyncError(
+                f"agent {a['name']}: claims squad {want!r} but is neither its "
+                f"leader ({sq['leader']!r}) nor in its members list "
+                f"{sq['members']}"
+            )
+
     if args.check_only:
-        names = [a["name"] for a in agents]
-        if len(names) != len(set(names)):
-            raise SyncError("duplicate harness agent names")
         for sq in squads:
             if sq["leader"] not in names:
                 raise SyncError(f"squad {sq['name']}: leader {sq['leader']!r} has no template")
@@ -471,7 +578,13 @@ def main() -> int:
         # disappears without anyone noticing.
         for a in agents:
             first = PROMPTS_DIR / f"_prefix.{a['tiers'][0]}.md"
-            head = first.read_text(encoding="utf-8").strip().splitlines()[0]
+            prefix_text = first.read_text(encoding="utf-8").strip()
+            if not prefix_text:
+                raise SyncError(
+                    f"{first} is empty — a silent empty prefix is how a tier "
+                    f"disappears without anyone noticing"
+                )
+            head = prefix_text.splitlines()[0]
             if a["instructions"].lstrip().splitlines()[0] != head:
                 raise SyncError(
                     f"{a['name']}: assembled prompt does not begin with "
@@ -482,6 +595,12 @@ def main() -> int:
             # `$HARNESS_ROOT/…`; comparing against the raw file would flag every
             # prompt that ends by naming a tool. Compare like for like.
             tail = rewrite_harness_paths(tail)
+            if not tail.strip():
+                raise SyncError(
+                    f"{a['name']}: instructions.md is empty — an empty brief "
+                    f"passes an endswith('') check and assembles to a prompt "
+                    f"with nothing in it"
+                )
             if not a["instructions"].rstrip().endswith(tail[-80:]):
                 raise SyncError(
                     f"{a['name']}: assembled prompt does not end with its instructions.md"
@@ -555,7 +674,16 @@ def main() -> int:
         else:
             print(f"  keep   skills [{', '.join(a['skills'])}]")
 
-    all_agent_templates = load_agents()
+    # The unfiltered list, kept from the load above. `load_agents()` was being
+    # called a second time here to rebuild what the `--only` filter had thrown
+    # away -- a full re-read and re-assemble of every prompt for a list that
+    # already existed.
+    all_agent_templates = agents_all
+
+    # --only narrows agents; it left every squad to reconcile regardless, so
+    # `--only dev` still rewrote descriptions on squads nobody asked about.
+    if args.only:
+        squads = [s for s in squads if s["name"] == args.only]
 
     for sq in squads:
         print(f"\nsquad {sq['name']}  ->  {sq['server_name']}")
@@ -575,7 +703,13 @@ def main() -> int:
         else:
             print("  keep   description")
 
-        if sq["instructions"] and (live.get("instructions") or "") != sq["instructions"]:
+        # `if sq["instructions"] and …` short-circuited the empty case to
+        # `keep`, so a squad whose `instructions:` key was removed left the old
+        # prompt live while the run claimed it was unchanged. An absent key and
+        # an unchanged prompt are different facts.
+        if not sq["instructions"].strip():
+            print("  skip   instructions (template carries none)")
+        elif (live.get("instructions") or "") != sq["instructions"]:
             apply(
                 "set instructions",
                 ["squad", "update", sid, "--instructions", sq["instructions"]],
@@ -600,6 +734,32 @@ def main() -> int:
 
         members_now = run_json(["squad", "member", "list", sid, "--output", "json"])
         roles_now = {m["member_id"]: m.get("role") or "member" for m in members_now}
+
+        # Drift, both ways. The template is the reviewed roster; a member that
+        # was removed from it and is still on the server is drift this run has
+        # to report. There is no `member remove` verb documented anywhere in
+        # this repo, and this script never invents one -- so it says so instead
+        # of printing a success line for a reconciliation that never happened.
+        want_ids: set = set()
+        for mname in sq["members"]:
+            tmpl0 = next((t for t in all_agent_templates if t["name"] == mname), None)
+            if tmpl0 is not None:
+                live0 = live_agents.get(tmpl0["server_name"])
+                if live0 is not None:
+                    want_ids.add(live0["id"])
+        extras = [mid for mid in roles_now if mid not in want_ids]
+        if extras:
+            names = [
+                (next((t["name"] for t in all_agent_templates
+                       if live_agents.get(t["server_name"], {}).get("id") == mid), mid))
+                for mid in extras
+            ]
+            raise SyncError(
+                f"squad {sq['name']}: server has member(s) {names} that the "
+                f"template does not list — remove them on the server, or add "
+                f"them back to the template; this script adds and updates but "
+                f"does not delete"
+            )
 
         for mname in sq["members"]:
             tmpl = next((t for t in all_agent_templates if t["name"] == mname), None)

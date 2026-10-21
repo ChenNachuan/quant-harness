@@ -220,7 +220,10 @@ there rather than waiting. A gate failure you cannot fix is an
 `bin/gate-bypass` is a **human** escape hatch, not an agent tool. It exists so
 a person can override a gate that is wrong — on the record, with a reason, an
 evidence pointer and an expiry. Do not use it to get past a failure you did
-not diagnose.
+not diagnose. This is enforced, not just said: `hooks/guard-command.py` refuses
+your Bash call to it (and to `bin/prod-approve grant`), and `trace_writer`
+refuses `gate_bypass_*` and `prod_op_approved` for any actor but `human`. If a
+gate is wrong, say so in a comment and let a person decide.
 
 ## Failure
 

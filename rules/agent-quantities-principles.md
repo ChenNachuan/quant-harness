@@ -445,7 +445,7 @@ memory, which is what makes it idempotent and restartable.
 | Subcommand | Decides |
 | --- | --- |
 | `reconcile-mr-merged` | a merge landed → record the sha, dispatch finalize |
-| `maybe-dispatch-next-dev` | dependency topology → the next dev to wake |
+| `compute-next-iteration` | dependency topology → the next iteration to wake |
 | `maybe-dispatch-finalize` | everything merged → dispatch finalize |
 | `stuck-scan` | an in-flight run went quiet → poke it |
 | `finalize-stale-scan` | finalize 反复失败 → 幂等升人(G24 兜底) |
@@ -563,6 +563,16 @@ So a person can override a gate. On the record, and not easily abused:
 `--evidence` (a comment id or an issue ref) and refuses to write without them.
 A silent override is worse than the deadlock it was meant to fix.
 
+**Only a person can write one.** `gate_bypass_set` and `gate_bypass_cleared`
+are refused at the write door for any actor but `human`, and
+`hooks/guard-command.py` refuses an agent that tries to reach `bin/gate-bypass`
+or `prod-approve grant` at all. Both halves matter: the writer stops the
+careless, the call-site stops the deliberate. `--gate` takes a hard check's id
+(`H3`) or its route name (`metadata_complete`) and folds the two into one
+before writing, because `live_bypass` matches the recorded string exactly — a
+set under one spelling and a clear under the other used to revoke nothing.
+A name the harness does not know is refused rather than recorded.
+
 **It expires.** `--expires-at YYYY-MM-DD` is required and must be in the
 future. A bypass with no end date is a permanent hole wearing an escape hatch's
 clothes — the same mistake as an orphan allowance with no `expires_at`, and it
@@ -570,7 +580,10 @@ is rejected for the same reason.
 
 **It writes both carriers.** The append-only trace (which the gates read) and
 the issue metadata `gate_bypass` key (which a person skimming the issue reads).
-One command, both. `--no-metadata` records the trace alone, for offline use.
+One command, both. The metadata value is every waiver in force, not just the
+one just written — it is an upsert, and a single object made a second waiver
+erase the first from the only place a person looks. `--no-metadata` records the
+trace alone, for offline use.
 
 **It does not rewrite the verdict.** The gate still reports what it found:
 `passed: false`. Alongside it, `effective: pass` and the `bypassed` block say
@@ -584,10 +597,12 @@ bin/gate-bypass clear QUANT-11 --gate G3 --by nachuan
 ```
 
 The trace actions are `gate_bypass_set` (`gate`, `reason`, `by`, `evidence`,
-`expires_at`) and `gate_bypass_cleared` (`gate`, `by`). `live_bypass` in
-`gates/_lib.py` is the single reader: live means set for this gate, not cleared
-since, and not past its expiry. A cleared or expired entry is history, not
-permission.
+`expires_at`) and `gate_bypass_cleared` (`gate`, `by`), and only `human` may
+emit either. `live_bypass` in `gates/_lib.py` is the single reader: live means
+**set by a person**, set for this gate, not cleared since, and not past its
+expiry. The actor is checked here as well as at the writer, because a trace is
+append-only and the reader cannot assume the writer was this code. A cleared or
+expired entry is history, not permission.
 
 `gates/finalize.py` surfaces every override currently in force in its report and
 its `live_bypasses` JSON field. **An override nobody sees is a hole.** A hard
