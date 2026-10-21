@@ -24,6 +24,14 @@ set -euo pipefail
 file="${1:?component-rows.sh <_COMPONENTS file>}"
 [ -f "$file" ] || { echo "component-rows: no such file: $file" >&2; exit 2; }
 
+# Leading and trailing whitespace gone, everything else byte-for-byte intact.
+trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
 while IFS= read -r row || [ -n "$row" ]; do
   row="${row%%$'\r'}"
   [ -z "${row// /}" ] && continue
@@ -35,11 +43,18 @@ while IFS= read -r row || [ -n "$row" ]; do
 $row
 EOFROW
 
-  name="$(printf '%s' "$name" | xargs)"
-  repo="$(printf '%s' "$repo" | xargs)"
-  ref="$(printf '%s' "$ref" | xargs)"
-  plugin_subpath="$(printf '%s' "$plugin_subpath" | xargs)"
-  build_cmd="$(printf '%s' "$build_cmd" | xargs)"
+  # Trim whitespace with parameter expansion, not `xargs`. `xargs` is a
+  # command-line builder: it strips quotes (`make CFLAGS="-O2 -g"` became
+  # `make CFLAGS=-O2 -g`, a different command), collapses runs of whitespace
+  # (a literal tab in an awk program is gone), and dies outright on an
+  # unmatched quote (`xargs: unterminated quote`, exit 1) -- a tool crash
+  # where a row was meant to be read. The daemon's own split never ran
+  # build_cmd through xargs at all; this was a regression in the extraction.
+  name="$(trim "$name")"
+  repo="$(trim "$repo")"
+  ref="$(trim "$ref")"
+  plugin_subpath="$(trim "$plugin_subpath")"
+  build_cmd="$(trim "$build_cmd")"
   [ "$repo" = "-" ] && repo=""
   [ "$ref" = "-" ] && ref=""
   [ "$plugin_subpath" = "-" ] && plugin_subpath=""

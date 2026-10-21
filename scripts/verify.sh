@@ -166,6 +166,60 @@ else
   bad "the shared _COMPONENTS parser refused the shipped file: $COMP_ROWS"
 fi
 
+# A build-cmd is a command line, not a token. `xargs` was trimming it: it
+# strips quotes (`make CFLAGS="-O2 -g"` became `make CFLAGS=-O2 -g` -- a
+# different command), collapses runs of whitespace, and dies on an unmatched
+# quote with `xargs: unterminated quote` and exit 1, a tool crash where a row
+# was meant to be read. Trim whitespace; do not rewrite the command.
+ROWCMP_PY="$(mktemp)"
+cat > "$ROWCMP_PY" <<'RCMPY'
+import subprocess, tempfile
+from pathlib import Path
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+td = Path(tempfile.mkdtemp())
+
+def parse(row):
+    f = td / "one"
+    f.write_text(row + "\n", encoding="utf-8")
+    r = subprocess.run(["bash", "scripts/component-rows.sh", str(f)],
+                       capture_output=True, text=True)
+    fields = r.stdout.rstrip("\n").split("\t") if r.returncode == 0 else []
+    return r.returncode, (fields[4] if len(fields) > 4 else "")
+
+cases = [
+    ('comp|r|f|-|make CFLAGS="-O2 -g"', 'make CFLAGS="-O2 -g"'),
+    ('comp|r|f|-|printf "a\\tb" && make', 'printf "a\\tb" && make'),
+    ('comp|r|f|-|awk -F"\\t" "{print}"', 'awk -F"\\t" "{print}"'),
+    ('comp|r|f|-|echo "unclosed && make', 'echo "unclosed && make'),
+    ('comp|r|f|-|make   all', 'make   all'),
+    ('comp|r|f|-|   spaced   ', 'spaced'),
+]
+for row, expect in cases:
+    rc, cmd = parse(row)
+    want("build-cmd survives intact (%r)" % expect[:28], (rc, cmd), (0, expect))
+
+want("a name/repo/ref is still trimmed",
+     parse("  n  |  r  |  f  |  -  |  -  ")[:2], (0, ""))
+
+print("row-field problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+RCMPY
+if RCOUT="$(python3 -I "$ROWCMP_PY" 2>&1)"; then
+  ok "a build-cmd is read as a command line, not tokenised"
+else
+  bad "component row field handling: $RCOUT"
+fi
+rm -f "$ROWCMP_PY"
+
 # The parser is the only reader, so what it does to a short row is what the
 # daemon does. A two-field row must be a hard error, not a dropped component.
 SHORT_TMP="$(mktemp)"
