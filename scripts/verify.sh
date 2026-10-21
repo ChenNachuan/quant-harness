@@ -432,6 +432,72 @@ fi
 rm -f "$O_PY"
 
 
+# A row the parser refuses must stop the run, not truncate the list.
+# `while … done < <(parser)` swallows the parser's non-zero exit -- the loop
+# sees EOF and finishes cleanly -- so a malformed row dropped every component
+# after it and the run still reported success. That is worse than the old
+# warn-and-skip: at least then the rest assembled.
+ROWFIX_PY="$(mktemp)"
+cat > "$ROWFIX_PY" <<'RFPY'
+import re, subprocess, tempfile, os
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+td = Path(tempfile.mkdtemp())
+rows = td / "_COMPONENTS"
+rows.write_text(
+    "good1|https://example.invalid/a.git|main|-|-\n"
+    "BROKEN\n"
+    "good2|https://example.invalid/b.git|main|-|-\n",
+    encoding="utf-8")
+
+# The parser itself: one bad row is a hard error, and the rows after it are
+# not silently dropped from its output either -- it stops and says so.
+p = subprocess.run(["bash", "scripts/component-rows.sh", str(rows)],
+                   capture_output=True, text=True)
+want("the parser refuses a malformed row", p.returncode != 0)
+want("the parser names the row", "BROKEN" in (p.stderr + p.stdout))
+want("the parser emits no row after a bad one", "good2" not in p.stdout)
+
+# The consuming loop must see the failure. A process substitution hides it;
+# the reader has to check the parse before trusting the stream.
+dh = Path("harness/daemon/daemon-harness.sh").read_text(encoding="utf-8")
+want("daemon-harness honours the parser's exit status",
+     "if ! \"$ROW_PARSER\"" in dh or "if ! \"$ROW_PARSER\"" in dh.replace("'$ROW_PARSER'", '"$ROW_PARSER"'),
+     "the parse result is read without checking whether parsing succeeded")
+# Only the parser feed matters. A process substitution elsewhere (listing
+# version dirs) is fine; the one that swallows an exit status is the one that
+# reads the parse. Match the line itself -- taking "everything after the last
+# mention of ROW_PARSER" let the mutated form through, because the mutation
+# mentions ROW_PARSER on that very line.
+dh_code = "\n".join(
+    ln for ln in dh.splitlines() if not ln.lstrip().startswith("#")
+)
+swallows = re.search(r"done\s*<\s*<\(.*ROW_PARSER", dh_code)
+want("daemon-harness does not feed the loop from a process substitution",
+     swallows is None,
+     "a non-zero parser exit is swallowed by %r"
+     % (swallows.group(0) if swallows else ""))
+want("daemon-harness refuses a partial component set",
+     "partial component set" in dh)
+
+print("row-parse problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+RFPY
+if RFOUT="$(python3 -I "$ROWFIX_PY" 2>&1)"; then
+  ok "a malformed _COMPONENTS row stops the run instead of truncating it"
+else
+  bad "component row failure handling: $RFOUT"
+fi
+rm -f "$ROWFIX_PY"
+
 # --- M: sync-agents, one rewrite and two-way reconciliation --------------
 M_PY="$(mktemp)"
 cat > "$M_PY" <<'MPY'

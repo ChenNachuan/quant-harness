@@ -238,6 +238,17 @@ if [[ ! -f "$ROW_PARSER" ]]; then
 fi
 
 if [[ -f "$COMPONENTS_FILE" ]]; then
+  # Read the parse first and honour its exit status. `while … done < <(parser)`
+  # swallows a non-zero exit: the loop just sees EOF and finishes cleanly, so a
+  # malformed row used to truncate the component list at that point and the run
+  # still reported success -- strictly worse than the old warn-and-skip. A row
+  # the parser refuses is a row the daemon must not silently lose.
+  ROW_TMP="$(mktemp)"
+  if ! "$ROW_PARSER" "$COMPONENTS_FILE" > "$ROW_TMP"; then
+    rm -f "$ROW_TMP"
+    echo "daemon-harness: _COMPONENTS has a malformed row; refusing to assemble a partial component set" >&2
+    exit 1
+  fi
   while IFS=$'\t' read -r name repo ref plugin_subpath build_cmd || [[ -n "$name" ]]; do
     [[ -z "${name// /}" ]] && continue
     if ! sha="$(resolve_sha "$repo" "$ref")" || [[ -z "$sha" ]]; then
@@ -291,7 +302,8 @@ if [[ -f "$COMPONENTS_FILE" ]]; then
 
     record_component "$name" "$sha" "ok" "" "$plugin_subpath"
     log "component ${name} ready at ${sha}"
-  done < <("$ROW_PARSER" "$COMPONENTS_FILE")
+  done < "$ROW_TMP"
+  rm -f "$ROW_TMP"
 else
   log "no _COMPONENTS file; assembling nothing"
 fi
