@@ -76,6 +76,29 @@ MAX_HUMAN_DECISION_CHARS = 500
 # pattern; `format: date-time` is an annotation this validator does not read.
 TS_PATTERN = r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
 
+def roll_recent(rows: list) -> list:
+    """The recent window: at most MAX_RECENT_COMMENTS rows, humans kept longer.
+
+    One rule, one implementation. `_recent_into` used `humans[-5:] +
+    agents[-3:]`, which reserved five slots for humans whether or not any
+    human had spoken -- an all-agent conversation kept 3 of 8 and the other
+    five sat empty. `enforce_caps` used `rows[-8:]`, which let a crowd of
+    human rows fill all eight. Both were in this file, and neither is the
+    documented "≤ 8 rows, human rows kept longer".
+
+    Humans take their slots first (up to MAX_RECENT_HUMAN); whatever is left
+    goes to agents. The window is never over the ceiling and never throws
+    away a slot a human did not use.
+    """
+    humans = [r for r in rows if isinstance(r, dict) and r.get("human")]
+    agents = [r for r in rows if not (isinstance(r, dict) and r.get("human"))]
+    kept_humans = humans[-MAX_RECENT_HUMAN:]
+    slots_left = MAX_RECENT_COMMENTS - len(kept_humans)
+    kept = kept_humans + agents[-slots_left:] if slots_left > 0 else kept_humans
+    kept.sort(key=lambda r: (r.get("at") if isinstance(r, dict) else "") or "")
+    return kept
+
+
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$")
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -312,9 +335,11 @@ def enforce_caps(doc: dict) -> dict:
                         lost = True
         else:
             rows = blk.get("comments")
-            if isinstance(rows, list) and len(rows) > MAX_RECENT_COMMENTS:
-                blk["comments"] = rows[-MAX_RECENT_COMMENTS:]
-                lost = True
+            if isinstance(rows, list):
+                rolled = roll_recent(rows)
+                if len(rolled) < len(rows):
+                    blk["comments"] = rolled
+                    lost = True
 
     recent = doc.get("recent_comments")
     if isinstance(recent, dict):
@@ -855,12 +880,8 @@ def _recent_into(key: str, args: argparse.Namespace) -> int:
         "comment": args.comment,
         "content": args.text,
     })
-    # Human rows are kept longer than agent rows: a person's own words do not
-    # get evicted before an agent's status line.
-    humans = [r for r in rows if r.get("human")]
-    agents = [r for r in rows if not r.get("human")]
-    block["comments"] = (humans[-MAX_RECENT_HUMAN:] + agents[-(MAX_RECENT_COMMENTS - MAX_RECENT_HUMAN):])
-    block["comments"].sort(key=lambda r: r.get("at") or "")
+    # The same roll enforce_caps applies. One rule, one implementation.
+    block["comments"] = roll_recent(rows)
     write_doc(key, doc)
     return 0
 

@@ -1674,6 +1674,68 @@ else
   ok "post-comment refuses a delegation to an unresolvable name"
 fi
 
+# --- the recent window: 8 rows, humans kept longer ------------------------
+# The rule in rules/agent-quantities-principles.md is "≤ 8 rows, human rows
+# kept longer". Splitting the budget as `humans[-5:] + agents[-3:]` reserved
+# five slots for humans whether or not any human spoke, so an all-agent
+# conversation kept 3 of 8 and the other 5 sat empty. The two ends of the
+# file also disagreed: enforce_caps kept 8, the writer kept 3.
+WIN_PY="$(mktemp)"
+cat > "$WIN_PY" <<'WINPY'
+import sys
+sys.path.insert(0, ".")
+from bin import ctx
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: got %r, want %r" % (label, got, expected))
+
+def rows(n_agents, n_humans):
+    out = [{"at": "2026-01-01T00:00:00Z", "author": f"a{i}", "human": False,
+            "comment": None, "content": "x"} for i in range(n_agents)]
+    out += [{"at": "2026-01-01T00:00:01Z", "author": "h", "human": True,
+             "comment": None, "content": "x"} for _ in range(n_humans)]
+    return out
+
+def window(rs):
+    """The roll the writer applies, as a pure function of the rows."""
+    doc = {"recent_comments": {"comments": list(rs)}}
+    ctx.enforce_caps(doc)
+    return doc["recent_comments"]["comments"]
+
+want("all agent rows fill the window",
+     len(window(rows(20, 0))), 8)
+want("all human rows fill the window",
+     len(window(rows(0, 20))), 5)
+want("humans are kept and agents fill the rest",
+     len(window(rows(20, 2))), 8)
+want("the humans survive the roll",
+     sum(1 for r in window(rows(20, 2)) if r.get("human")), 2)
+want("a full human crowd is still bounded",
+     sum(1 for r in window(rows(20, 20)) if r.get("human")), 5)
+want("the window is never over the ceiling",
+     all(len(window(rows(a, h))) <= 8
+         for a in range(0, 12, 3) for h in range(0, 12, 3)), True)
+
+# The writer's own roll must agree with enforce_caps -- one rule, one window.
+want("enforce_caps keeps the most recent rows",
+     [r["author"] for r in window(rows(10, 0))[-1:]], ["a9"])
+
+print("window problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+WINPY
+if WINOUT="$(python3 -I "$WIN_PY" 2>&1)"; then
+  ok "the recent window fills all 8 slots and keeps humans longer"
+else
+  bad "recent window: $WINOUT"
+fi
+rm -f "$WIN_PY"
+
 # --- _resolve_agent_uuid: a duplicated or archived name is not a target ----
 RA_PY="$(mktemp)"
 cat > "$RA_PY" <<'RAPY'
