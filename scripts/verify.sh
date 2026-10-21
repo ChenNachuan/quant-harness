@@ -1492,6 +1492,11 @@ except ctx.CtxError as e:
     want("validate accepts a document at exactly the caps", False,
          str(e).replace("\n", " ")[:150])
 
+# The caps live in two places -- `bin/ctx.py`'s constants and the schema's
+# maxItems/maxLength -- because a JSON file cannot import Python. That is
+# acceptable only while something refuses the drift; without this, changing
+# MAX_NOTE_CHARS silently leaves `ctx validate` enforcing the old number.
+
 # enforce_caps must roll what the schema bounds. A write that truncates and
 # then validates has to land inside the contract -- and a roll that lost
 # content must raise `stale`, the same signal the other caps use.
@@ -1538,8 +1543,65 @@ if LOUT="$(python3 -I "$L_PY" 2>&1)"; then
   ok "context caps are a contract the validator enforces"
 else
   bad "context caps: $LOUT"
+
+
 fi
 rm -f "$L_PY"
+
+DRC_PY="$(mktemp)"
+cat > "$DRC_PY" <<'DRCPY'
+import json, sys
+sys.path.insert(0, ".")
+from bin import ctx
+
+bad = []
+def want(label, got, expected):
+    ok = (got == expected)
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s: schema=%r const=%r" % (label, got, expected))
+
+P = json.load(open("schemas/issue-context.schema.json"))["properties"]
+pairs = [
+    ("recent_comments.comments.maxItems",
+     P["recent_comments"]["properties"]["comments"].get("maxItems"), ctx.MAX_RECENT_COMMENTS),
+    ("recent_comments.content.maxLength",
+     P["recent_comments"]["properties"]["comments"]["items"]["properties"]["content"].get("maxLength"),
+     ctx.MAX_RECENT_CHARS),
+    ("agents.notes.maxItems",
+     P["agents"]["additionalProperties"]["properties"]["notes"].get("maxItems"),
+     ctx.MAX_NOTES_PER_AGENT),
+    ("agents.notes.text.maxLength",
+     P["agents"]["additionalProperties"]["properties"]["notes"]["items"]["properties"]["text"].get("maxLength"),
+     ctx.MAX_NOTE_CHARS),
+    ("log.maxItems", P["log"].get("maxItems"), ctx.MAX_LOG_ENTRIES),
+    ("log.summary.maxLength",
+     P["log"]["items"]["properties"]["summary"].get("maxLength"), ctx.MAX_LOG_SUMMARY_CHARS),
+    ("human_decisions.maxItems",
+     P["summary"]["properties"]["human_decisions"].get("maxItems"), ctx.MAX_HUMAN_DECISIONS),
+    ("human_decisions.text.maxLength",
+     P["summary"]["properties"]["human_decisions"]["items"]["properties"]["text"].get("maxLength"),
+     ctx.MAX_HUMAN_DECISION_CHARS),
+    ("summary.global.maxLength",
+     P["summary"]["properties"]["global"].get("maxLength"), ctx.MAX_GLOBAL_SUMMARY_CHARS),
+    ("summary.per_agent.maxLength",
+     P["summary"]["properties"]["per_agent"]["additionalProperties"].get("maxLength"),
+     ctx.MAX_SUMMARY_CHARS),
+]
+for label, got, expected in pairs:
+    want("cap " + label, got, expected)
+
+print("cap drift: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+DRCPY
+if DROUT="$(python3 -I "$DRC_PY" 2>&1)"; then
+  ok "the schema's caps match bin/ctx.py's constants"
+else
+  bad "cap drift: $DROUT"
+fi
+rm -f "$DRC_PY"
 
 unset QUANT_CONTEXT_DIR
 
