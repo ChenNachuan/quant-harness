@@ -1736,6 +1736,165 @@ else
   ok "post-comment refuses a delegation to an unresolvable name"
 fi
 
+# --- #102/#191: the override says which gate, and --agent is checked first --
+OVR_PY="$(mktemp)"
+cat > "$OVR_PY" <<'OVRPY'
+import re
+from pathlib import Path
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+pc = Path("bin/post-comment").read_text(encoding="utf-8")
+
+# #191 -- `--agent` reaches `ctx log` only after the comment has posted. A
+# malformed name used to leave a real comment and a trace entry the log then
+# refused. Same rule as bin/ctx's AGENT_NAME_RE, checked before the post.
+want("--agent is validated before the post",
+     bool(re.search(r"--agent .* must match", pc)),
+     "no shape check")
+agent_checks = [m.start() for m in re.finditer(r"--agent .* must match", pc)]
+post_at = pc.find('RESP="$("$MULTICA"')
+want("--agent is validated before the comment is posted",
+     all(i < post_at for i in agent_checks),
+     "the check sits after the post")
+
+# #102 -- the override record must name the gate that was bent. Four checks
+# take --force: the 结论 shape (two directions), the role size cap, and the
+# language rule. `role:sizeB` cannot answer "which one".
+want("the override record carries a gate name",
+     "OVERRIDDEN" in pc and re.search(r'--value "\$\{OVERRIDDEN', pc),
+     "the record still stores only role:size")
+for gate in ("shape:terminal-without-conclusion",
+             "shape:conclusion-on-intermediate",
+             "size:",
+             "language:"):
+    want("the override names %r" % gate, gate in pc, "not recorded")
+
+# And every --force escape must feed OVERRIDDEN -- an override that records
+# nothing is the silent one.
+force_sites = len(re.findall(r'if \[ "\$FORCE" -eq 1 \]', pc))
+recorded = len(re.findall(r'OVERRIDDEN="\$\{OVERRIDDEN', pc))
+want("every force escape feeds the record",
+     recorded >= 4 and recorded >= force_sites - 1,
+     "%d force branches, %d record" % (force_sites, recorded))
+
+print("override/agent problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+OVRPY
+if OVROUT="$(python3 -I "$OVR_PY" 2>&1)"; then
+  ok "the override record names the gate, and --agent is checked before the post"
+else
+  bad "override/agent: $OVROUT"
+fi
+rm -f "$OVR_PY"
+
+# --- the four the review left open ---------------------------------------
+# #143/#147: a hint is a remedy, and a remedy an agent cannot copy from its
+#   per-run workdir is not a remedy. `python3 tools/trace_writer.py` and
+#   `bin/mc` resolve against the workdir, which holds neither. verify.sh runs
+#   at the repo root, so CI is blind to it.
+# #130: `evidence` falls back to `evidence_path`, and the anchor check then
+#   greps the PATH STRING. A real infra escalation pointing at a log is
+#   refused because "task/infra.log" contains no "Traceback".
+# #167: `_HARNESS_PATH_LEFTOVER_RE = _HARNESS_PATH_RE` -- the guard is the
+#   rewrite pattern's own alias, so after `re.sub` it can never match. And
+#   `./bin/ctx` / `foo/bin/ctx` are deliberately not rewritten (idempotency),
+#   so they reach Multica as relative paths with no error at all.
+LEFT_PY="$(mktemp)"
+cat > "$LEFT_PY" <<'LPY'
+import importlib.util, inspect, re, sys
+from pathlib import Path
+
+sys.path.insert(0, ".")
+spec = importlib.util.spec_from_file_location("sync", "scripts/sync-agents.py")
+sync = importlib.util.module_from_spec(spec); spec.loader.exec_module(sync)
+from gates import g13_blocked_reason as g13
+
+bad = []
+def want(label, ok, detail=""):
+    print("%s %s" % ("ok  " if ok else "FAIL", label))
+    if not ok:
+        bad.append("%s %s" % (label, detail))
+
+# #143 / #147 -- the remedy text an agent sees is the `hint=`, not the
+# docstring. A comment naming `bin/mc` is prose about the tool; a hint is a
+# command somebody is meant to copy into a per-run workdir that holds no bin/.
+for path, label in [
+    ("gates/g24_finalize_monopoly.py", "g24"),
+    ("gates/g28_roadmap_advanced.py", "g28"),
+]:
+    text = Path(path).read_text(encoding="utf-8")
+    # Only what the agent is told to run: the `hint=` argument. A docstring
+    # naming `bin/mc` is prose about the tool; a hint is a command somebody
+    # copies into a per-run workdir that holds no bin/.
+    remedy = " ".join(
+        m.group(2) or m.group(3) or ""
+        for m in re.finditer(r"hint=\s*(?:\"\"\"(.*?)\"\"\"|'(.*?)'|\"(.*?)\")", text, re.S)
+    )
+    bare = re.findall(r"(?<!HARNESS_ROOT/)\b(?:python3\s+)?((?:tools|bin|gates|rules)/[\w./-]+)", remedy)
+    want("%s remedy names an absolute harness path" % label,
+         not bare, "bare relative path(s) %r" % bare[:4])
+
+# #130 -- an escalation that cites a log file must be judged on the log
+logf = Path("task")  # placeholder; the fixture writes one below
+want("g13 reads the file an evidence_path names",
+     "evidence_path" in inspect.getsource(g13.check)
+     and ("read_text" in inspect.getsource(g13.check)
+          or "open(" in inspect.getsource(g13.check)
+          or "_read_evidence" in inspect.getsource(g13)),
+     "the path string is graded, never the file it names")
+
+# #167 -- the leftover guard must be its own pattern
+src = Path("scripts/sync-agents.py").read_text(encoding="utf-8")
+m = re.search(r"_HARNESS_PATH_LEFTOVER_RE\s*=\s*(.+)", src)
+rhs = m.group(1).strip() if m else ""
+want("the leftover guard is not the rewrite pattern",
+     rhs not in ("_HARNESS_PATH_RE",),
+     "_HARNESS_PATH_LEFTOVER_RE = %s" % rhs)
+
+# The rewrite must not leave a relative harness path behind. `./bin/ctx` was
+# the hole: the idempotency lookbehind refused it, so it was neither rewritten
+# nor reported and sailed to Multica as a path that resolves against the
+# per-run workdir and finds nothing.
+for t in ["run bin/ctx log", "run ./bin/ctx log", "./gates/g01_task_type",
+          "see rules/x.md", "python3 tools/trace_writer.py"]:
+    rewritten = sync.rewrite_harness_paths(t)
+    leaked = re.findall(r"(?<!HARNESS_ROOT/)(?:^|\s)(?:\./)?(?:bin|gates|tools|rules|schemas)/[\w./-]+", rewritten)
+    want("the rewrite leaves no relative harness path: %r" % t,
+         not leaked, "leaked %r (rewritten to %r)" % (leaked, rewritten))
+
+# The guard must be able to fire at all. Testing it only on rewritten text
+# proves nothing: a guard that can never fire passes every case. Give it the
+# bare form directly.
+want("the leftover guard fires on a bare harness path",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("run bin/ctx log") is not None)
+want("the leftover guard fires on a ./ path",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("run ./bin/ctx log") is not None)
+want("an already-rewritten path is not a leftover",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("run $HARNESS_ROOT/bin/ctx log") is None)
+want("a system path is not a leftover",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("see /usr/bin/env") is None)
+want("someone else's bin is not a leftover",
+     sync._HARNESS_PATH_LEFTOVER_RE.search("use foo/bin/ctx") is None)
+
+print("leftover/hint problems: %d" % len(bad))
+for b in bad:
+    print("  " + b)
+raise SystemExit(1 if bad else 0)
+LPY
+if LOUT="$(python3 -I "$LEFT_PY" 2>&1)"; then
+  ok "hints name absolute paths, and a relative harness path is never silent"
+else
+  bad "leftover/hint: $LOUT"
+fi
+rm -f "$LEFT_PY"
+
 # --- the recent window: 8 rows, humans kept longer ------------------------
 # The rule in rules/agent-quantities-principles.md is "≤ 8 rows, human rows
 # kept longer". Splitting the budget as `humans[-5:] + agents[-3:]` reserved

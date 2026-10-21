@@ -174,7 +174,7 @@ def check(events: list[dict], workspace=None) -> GateResult:
             gate=GATE_ID, passed=False,
             evidence="; ".join(problems),
             hint="read docs/ROADMAP.md's stage table and open the next stage's "
-                 "sub-issues with bin/mc issue-create --title \"...\" "
+                 "sub-issues with $HARNESS_ROOT/bin/mc issue-create --title \"...\" "
                  "--parent <tracker> --stage <n>. --title is required; "
                  "without it issue-create refuses before it talks to the "
                  "tracker. A finished stage with no successor is how a "

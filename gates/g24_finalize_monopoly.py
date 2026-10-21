@@ -114,13 +114,13 @@ def check(events: list[dict], workspace=None) -> GateResult:
             evidence=f"{len(merges)} merge(s) on the trace with no close-out "
                      f"writeback — the close is missing its evidence",
             hint="NOT a refusal to close: the work is closed, one write is "
-                 "missing. Add it and re-run -- python3 tools/trace_writer.py "
+                 "missing. Add it and re-run -- python3 $HARNESS_ROOT/tools/trace_writer.py "
                  "writeback --workspace . --actor finalize --field status_done "
                  "--value done --target <key> --issue-id <id>. --actor is the "
                  "seat that closed: use `human`, not `finalize`, when a "
                  "person closed it — recording the wrong seat mis-attributes "
                  "the close and destroys the auditability this gate exists for. "
-                 "`bin/mc status <key> done` moves the issue record and is "
+                 "`$HARNESS_ROOT/bin/mc status <key> done` moves the issue record and is "
                  "not the evidence, so it does not count. "
                  "See agents/finalize/instructions.md step 5.",
             detail={"merges": len(merges), "dones": 0, "bounce_to": "finalize"},

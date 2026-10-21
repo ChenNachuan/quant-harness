@@ -250,7 +250,28 @@ HARNESS_DIR_PREFIXES = ("bin", "gates", "tools", "rules", "schemas")
 _HARNESS_PATH_RE = re.compile(
     r"(?<![\w./$-])(" + "|".join(HARNESS_DIR_PREFIXES) + r")/"
 )
-_HARNESS_PATH_LEFTOVER_RE = _HARNESS_PATH_RE
+
+#: `./bin/ctx` names the same file as `bin/ctx`. The idempotency lookbehind
+#: above also refuses it, so it was neither rewritten nor reported -- it sailed
+#: through to Multica as a relative path, which resolves against the per-run
+#: workdir and finds nothing. Normalise the `./` away first.
+_HARNESS_DOT_SLASH_RE = re.compile(
+    r"(?<![\w./$-])\./(" + "|".join(HARNESS_DIR_PREFIXES) + r")/"
+)
+
+#: The leftover guard is **its own pattern**, not the rewrite's alias. After
+#: `re.sub` the rewrite pattern cannot match by construction, so an alias is a
+#: guard that can never fire -- which is exactly how `./bin/ctx` reached Multica
+#: with no error at all.
+#:
+#: Structurally different on purpose: it allows the `./` prefix the rewrite's
+#: idempotency lookbehind refuses. `./bin/ctx` and `bin/ctx` name the same
+#: file; `foo/bin/ctx` and `/usr/bin/env` name other programs and are left
+#: alone, because `bin/` there is someone else's directory.
+_HARNESS_PATH_LEFTOVER_RE = re.compile(
+    r"(?<![\w./$-])((?:\./)?(?:"
+    + "|".join(HARNESS_DIR_PREFIXES) + r")/)"
+)
 
 
 def harness_root() -> str:
@@ -287,6 +308,7 @@ def harness_root() -> str:
 
 def rewrite_harness_paths(text: str) -> str:
     """`bin/ctx` -> `$HARNESS_ROOT/bin/ctx`. Idempotent."""
+    text = _HARNESS_DOT_SLASH_RE.sub(r"\1/", text)
     return _HARNESS_PATH_RE.sub(r"$HARNESS_ROOT/\1/", text)
 
 

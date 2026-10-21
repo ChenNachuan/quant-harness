@@ -70,8 +70,27 @@ def check(events: list[dict], workspace=None) -> GateResult:
         seen += 1
         d = e.get("data") or {}
         reason = str(d.get("reason_code", "")).strip()
-        evidence = str(d.get("evidence", "") or d.get("evidence_path", "") or "")
         where = f"{e.get('action')}#seq={e.get('seq')}"
+        # A claim can put its proof inline (`evidence`) or point at a file
+        # (`evidence_path`). The two are not interchangeable: grading the path
+        # string meant an escalation that cited `task/infra.log` failed the
+        # anchor rule because "task/infra.log" contains no "Traceback" -- the
+        # one escalation shape this harness itself produces. Read the file;
+        # the path is a pointer, not the evidence.
+        inline = str(d.get("evidence", "") or "")
+        path = str(d.get("evidence_path", "") or "")
+        evidence = inline
+        if not evidence.strip() and path:
+            try:
+                evidence = Path(path).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                evidence = ""
+            if not evidence.strip():
+                problems.append(
+                    f"{where}: evidence_path {path!r} is not readable evidence"
+                )
+                bounce_to = bounce_to or str(e.get("actor") or "") or None
+                continue
 
         if reason not in BLOCKED_REASONS:
             problems.append(f"{where}: reason_code {reason!r} is not on the whitelist")
