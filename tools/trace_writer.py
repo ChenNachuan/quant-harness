@@ -43,6 +43,12 @@ import re
 import sys
 from pathlib import Path
 
+# Shared predicate with G14: one copy of the integer-count rule, not two.
+# `gates/_lib.py` imports `trace_writer` lazily (in `load_writer`), so there
+# is no circular import at module level.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gates._lib import is_int_count  # noqa: E402
+
 # ── closed enums ─────────────────────────────────────────────────────────────
 # Adding an action means adding it here AND to ACTION_SCHEMA. A gate that
 # references an action the writer will not emit is an orphan (G11).
@@ -360,11 +366,11 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
                     f"not test_run."
                 )
         raw = data.get("test_count")
-        # Not `int(...)`: that turns True into 1 and 3.9 into 3, and the
-        # message says "an integer". A bool or a float is malformed evidence.
+        # Shared predicate with G14 (`gates/_lib.py:is_int_count`): one copy
+        # of the integer-count rule. A bool or a float is malformed evidence.
         # An honest 0 is a fact: a pytest run that collected no tests really
         # happened. G14 judges whether it counts; the writer records it.
-        if isinstance(raw, bool) or not isinstance(raw, int):
+        if not is_int_count(raw):
             raise TraceError(
                 f"test_run.test_count must be an integer, got {raw!r}"
             )
