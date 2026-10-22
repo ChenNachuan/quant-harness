@@ -23,6 +23,7 @@ Usage:
   trace_writer.py test-run --workspace . --phase P3 --actor dev \\
       --cmd "pytest tests/ -q" --exit-code 0 --log-path task/pytest.log \\
       --test-count 41 --failed-count 0
+  trace_writer.py classify --cmd "ruff check ."    # → code_compiled
   trace_writer.py read  --workspace . [--json]
   trace_writer.py check --workspace . [--json]
   trace_writer.py actions
@@ -117,6 +118,77 @@ EVENT_FIELDS = ("ts", "seq", "phase", "actor", "action", "data")
 
 MAX_DATA_BYTES = 16 * 1024
 
+# ── command-shape classification ──────────────────────────────────────────────
+# The action of an event must match the shape of the command that produced it.
+# `pytest` / `unittest` collect test cases → `test_run`. `ruff` / `mypy` /
+# `pyright` lint or type-check → `code_compiled`. Classify by looking at what
+# the command *is*, not by its exit code or by `test_count` — a pytest run that
+# collected 0 tests is still a test run (G14 will refuse it), while `ruff check`
+# is never one.
+
+#: Tokens that identify a test-runner command (case-sensitive, matched as a
+#: path-component so `pytest-cov` or `ruff-plugin` does not false-positive).
+_TEST_TOOLS = frozenset({
+    "pytest", "py.test", "unittest",
+    "jest", "mocha", "vitest",
+    "go",  # go test
+    "cargo",  # cargo test
+})
+
+#: Tokens that identify a lint / static-analysis command.
+_LINT_TOOLS = frozenset({
+    "ruff", "mypy", "pyright", "pylint", "flake8",
+    "black", "isort", "autopep8",
+    "eslint", "tsc", "prettier",
+    "golangci-lint", "staticcheck", "gofmt",
+})
+
+
+def _extract_tool_token(cmd: str) -> str:
+    """Return the first meaningful tool token from a shell command string.
+
+    Skips wrappers (`uv run`, `python -m`, `python3 -m`, `env X=1`).
+    Matches by path component so `uv run pytest-cov` is not `pytest`.
+    """
+    tokens = cmd.strip().split()
+    wrappers = {"uv", "run", "python", "python3", "python2", "env", "-m"}
+    for i, tok in enumerate(tokens):
+        if tok in wrappers or tok.startswith("-"):
+            continue
+        # `go test` / `cargo test` — the subcommand is the real signal
+        if tok in ("go", "cargo") and i + 1 < len(tokens):
+            return f"{tok} {tokens[i + 1]}"
+        return tok
+    return ""
+
+
+def classify_command(cmd: str) -> str:
+    """Return the action a command's evidence belongs to.
+
+    Returns `"test_run"` for test runners that collect cases, `"code_compiled"`
+    for lint / type-check / format tools. Raises `TraceError` for a command that
+    matches neither — the agent must record it with an explicit action.
+    """
+    tool_token = _extract_tool_token(cmd).lower()
+    # `go test` is a test run; bare `go build` / `go vet` is not.
+    if tool_token.startswith("go "):
+        if tool_token == "go test":
+            return "test_run"
+        return "code_compiled"
+    if tool_token.startswith("cargo "):
+        return "test_run" if tool_token == "cargo test" else "code_compiled"
+    # Path-component match: `pytest` matches, `pytest-cov` does not.
+    bare = tool_token.split("/")[-1]
+    if bare in _TEST_TOOLS:
+        return "test_run"
+    if bare in _LINT_TOOLS:
+        return "code_compiled"
+    raise TraceError(
+        f"cannot classify command shape: {cmd!r}\n"
+        f"  Known test runners: {', '.join(sorted(_TEST_TOOLS))}\n"
+        f"  Known lint tools:   {', '.join(sorted(_LINT_TOOLS))}\n"
+        f"  Record it with an explicit --action instead."
+    )
 
 
 class TraceError(Exception):
@@ -269,6 +341,21 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
     # when written must not make the integrity checker fail forever. The
     # schema-shape checks above still apply to both paths.
     if strict and action == "test_run":
+        # First: classify by command shape. A lint command is never a test_run,
+        # regardless of test_count or exit code. This catches `uv run ruff check`
+        # even if someone passes test_count=42 by mistake.
+        cmd_str = data.get("cmd")
+        if isinstance(cmd_str, str) and cmd_str.strip():
+            try:
+                shape = classify_command(cmd_str)
+            except TraceError:
+                shape = None
+            if shape == "code_compiled":
+                raise TraceError(
+                    f"command {cmd_str!r} is a lint/static check, not a test run.\n"
+                    f"  Record it as `code_compiled` (tool, status, exit_code) — "
+                    f"not test_run."
+                )
         raw = data.get("test_count")
         # Not `int(...)`: that turns True into 1 and 3.9 into 3, and the
         # message says "an integer". A bool or a float is malformed evidence.
@@ -533,14 +620,30 @@ def cmd_emit(a: argparse.Namespace) -> int:
 
 
 def cmd_test_run(a: argparse.Namespace) -> int:
-    data = {
-        "cmd": a.cmd,
-        "exit_code": a.exit_code,
-        "log_path": a.log_path,
-        "test_count": a.test_count,
-        "failed_count": a.failed_count,
-    }
-    ev = emit_event(a.workspace, a.phase, a.actor, "test_run", data)
+    # Classify by command shape. A lint command passed to `test-run` is
+    # a mistake — emit it as `code_compiled` instead so the trace is honest.
+    try:
+        shape = classify_command(a.cmd)
+    except TraceError:
+        shape = "test_run"  # unknown commands fall through to test_run
+
+    if shape == "code_compiled":
+        tool = _extract_tool_token(a.cmd).split()[0] if _extract_tool_token(a.cmd) else "unknown"
+        data = {
+            "status": "ok" if a.exit_code == 0 else "failed",
+            "tool": tool,
+            "exit_code": a.exit_code,
+        }
+        ev = emit_event(a.workspace, a.phase, a.actor, "code_compiled", data)
+    else:
+        data = {
+            "cmd": a.cmd,
+            "exit_code": a.exit_code,
+            "log_path": a.log_path,
+            "test_count": a.test_count,
+            "failed_count": a.failed_count,
+        }
+        ev = emit_event(a.workspace, a.phase, a.actor, "test_run", data)
     print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
     return 0
 
@@ -581,6 +684,12 @@ def cmd_check(a: argparse.Namespace) -> int:
 def cmd_actions(_a: argparse.Namespace) -> int:
     for act in ALLOWED_ACTIONS:
         print(f"{act}\t{','.join(ACTION_SCHEMA[act])}")
+    return 0
+
+
+def cmd_classify(a: argparse.Namespace) -> int:
+    shape = classify_command(a.cmd)
+    print(shape)
     return 0
 
 
@@ -634,6 +743,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.set_defaults(func=cmd_check)
 
     sub.add_parser("actions", help="print the closed action enum").set_defaults(func=cmd_actions)
+
+    cl = sub.add_parser("classify", help="classify a command as test_run or code_compiled")
+    cl.add_argument("--cmd", required=True, help="command string to classify")
+    cl.set_defaults(func=cmd_classify)
     return p
 
 
