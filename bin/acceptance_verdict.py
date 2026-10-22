@@ -106,7 +106,7 @@ def validate_items(raw: list) -> list[dict]:
 
 
 def emit_writeback(workspace: str, issue_id: str, items: list[dict],
-                   actor: str, phase: str = "P5") -> int:
+                   actor: str, phase: str = "P3") -> int:
     """Write the record as a writeback trace event via trace_writer."""
     root = Path(__file__).resolve().parent.parent
     tw = root / "tools" / "trace_writer.py"
@@ -149,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--items-file", help="file containing the JSON array")
     p.add_argument("--actor", default="test",
                    help="trace actor (default: test — the seat that judges ACs)")
-    p.add_argument("--phase", default="P5", help="trace phase (default: P5)")
+    p.add_argument("--phase", default="P3", help="trace phase (default: P3)")
     ns = p.parse_args(argv)
 
     raw = None
