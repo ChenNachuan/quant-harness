@@ -158,9 +158,14 @@ echo "component rows"
 # agreed until they did not. A disagreement drops a component silently.
 if COMP_ROWS="$(bash scripts/component-rows.sh harness/daemon/_COMPONENTS 2>&1)"; then
   rows=$(printf '%s\n' "$COMP_ROWS" | grep -c . || true)
-  printf '%s\n' "$COMP_ROWS" | while IFS=$'\t' read -r name repo ref _ _; do
-    ok "row '$name' -> $repo@$ref"
-  done
+  # `printf '%s\n' "$empty"` emits one empty line, which read then reported as
+  # `row '' -> @`. Only real rows count.
+  if [ "$rows" -gt 0 ]; then
+    printf '%s\n' "$COMP_ROWS" | while IFS=$'\t' read -r name repo ref _ _; do
+      [ -n "$name" ] || continue
+      ok "row '$name' -> $repo@$ref"
+    done
+  fi
   note "component rows parsed: $rows"
 else
   bad "the shared _COMPONENTS parser refused the shipped file: $COMP_ROWS"
@@ -2408,36 +2413,38 @@ fi
 
 # bin/mc's closed set: out-of-set verbs and flags exit 2 and print the set.
 #
-# `MULTICA_BIN=/bin/false` on every one of these. Without it the command dies
-# at `find_multica` with "multica CLI not found" and the assertion calls that a
-# refusal -- so the test would pass with the STATUS_VALUES check deleted. The
-# stub makes the lookup succeed and fail later, so the exit code can only come
-# from the check under test.
-MC_EARLY="MULTICA_BIN=/bin/false"
-if env $MC_EARLY bash bin/mc create x >/dev/null 2>&1; then
-  bad "mc accepted an out-of-set verb"
-else
-  ok "mc refuses an out-of-set verb"
-fi
-if env $MC_EARLY bash bin/mc status QUANT-1 'done' --allow-duplicate >/dev/null 2>&1; then
-  bad "mc accepted an out-of-set flag"
-else
-  ok "mc refuses an out-of-set flag"
-fi
-# Assert on the REASON, not just the exit code. An exit code alone cannot tell
-# "the closed set refused it" from "the CLI lookup failed" -- and the latter
-# would pass even with the STATUS_VALUES check deleted. The stub already pins
-# the lookup; the message pins which check fired.
-MC_OUT="$(env $MC_EARLY bash bin/mc status QUANT-1 frobnicated 2>&1 || true)"
-case "$MC_OUT" in
-  *"status must be one of"*) ok "mc refuses a status outside the closed set" ;;
-  *) bad "mc refused frobnicated for the wrong reason: $(printf '%s' "$MC_OUT" | tr '\n' ' ' | head -c 120)" ;;
-esac
-if bash bin/mc issue-get >/dev/null 2>&1; then
-  bad "mc accepted a missing positional"
-else
-  ok "mc refuses a missing positional"
-fi
+# A stub binary that exists on every platform. `MULTICA_BIN=/bin/false` was
+# the old pin, and on macOS `/bin/false` is not a file -- `find_multica` then
+# fell through to `which("multica")`, found nothing, and refused with
+# "multica CLI not found". That is exit 2 too, so the two fixtures that only
+# looked at the exit code went green while the check under test never ran;
+# only the one that asserted the reason caught it. Make the stub a real file.
+MC_STUB="$(mktemp)"
+printf '#!/bin/sh\nexit 1\n' > "$MC_STUB"
+chmod +x "$MC_STUB"
+trap 'rm -f "$MC_STUB"' EXIT
+MC_EARLY="MULTICA_BIN=$MC_STUB"
+
+# Every one of these asserts the REASON. An exit code alone cannot tell "the
+# closed set refused it" from "the CLI lookup failed" -- the latter would pass
+# with the check under test deleted.
+mc_refuses() {  # mc_refuses <expected-substring> <args...>
+  local want="$1"; shift
+  local out rc=0
+  out="$(env $MC_EARLY bash bin/mc "$@" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    bad "mc accepted: $*"
+    return
+  fi
+  case "$out" in
+    *"$want"*) ok "mc refuses: $want" ;;
+    *) bad "mc refused $* for the wrong reason: $(printf '%s' "$out" | tr '\n' ' ' | head -c 120)" ;;
+  esac
+}
+mc_refuses "unknown verb" create x
+mc_refuses "does not take extra arguments" status QUANT-1 'done' --allow-duplicate
+mc_refuses "status must be one of" status QUANT-1 frobnicated
+mc_refuses "needs <key>" issue-get
 
 # `issue-create` is the only verb that makes a record, and it is narrow on
 # purpose. Three refusals, three reasons: no `--parent` (top-level issues are
