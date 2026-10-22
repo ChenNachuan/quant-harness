@@ -16,7 +16,10 @@ not against the files this diff touched. A run of one file among many is a real
 run, and so is `pytest tests/unit/` when the diff touched one file; a two-sided
 window called both of those drift and cost the gate its credibility. What is
 refused is claiming more cases than exist. A `test_run` that collected zero is
-refused too: that is not a test run, and lint belongs in `code_compiled`.
+refused too: that collected nothing, and a run with no tests is not a test run.
+Mislabeling a lint command as `test_run` is refused by the trace writer's
+pairing rule, not here — this gate judges the outcome, the writer guards the
+label.
 
 Refuses: a test file outside the workspace · no `assert` in a test file · no
 import of any module under test · reported cases_run larger than the suite
@@ -31,7 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, events_with, is_int_count, run_cli  # noqa: E402
 
 GATE_ID = "G14"
 
@@ -186,12 +189,9 @@ def check(events: list[dict], workspace=None) -> GateResult:
     for e in runs:
         d = e.get("data") or {}
         raw_count = d.get("test_count")
-        # An integer, not "whatever int() accepts". `int(True or 0)` is 1, so
-        # `test_count: true` read as one collected test; `int("3")` is 3, so a
-        # string passed as a count. Same predicate `trace_writer` applies at
-        # emit -- one payload must not be refused on the way in and accepted
-        # on the way out.
-        if isinstance(raw_count, bool) or not isinstance(raw_count, int):
+        # Shared predicate with `trace_writer` — one payload must not be
+        # refused on the way in and accepted on the way out.
+        if not is_int_count(raw_count):
             problems.append(
                 f"test_run#seq={e.get('seq')} has a non-integer test_count "
                 f"({raw_count!r})"

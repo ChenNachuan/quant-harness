@@ -229,7 +229,8 @@ refused the same way an unbacked pass is.
 
 **拦什么.** A test file outside the workspace. A test file with no `assert`. A
 test that does not import the module under test. A `test_count` that claims
-more cases than the touched test files define.
+more cases than the touched test files define. A `test_run` with
+`test_count=0` — a run that collected no tests is not a test run.
 
 **怎么实现.** AST parse of the test files the trace touched (`code_changed`):
 real path inside the workspace, at least one `assert`, an import of the target
@@ -238,10 +239,14 @@ module, and `cases_run` **not larger than** the count of `def test_` the
 a subset (`pytest tests/unit/test_a.py` out of a touched pair) and it may
 execute a superset (`pytest tests/unit/` while the diff touched one file).
 Neither is inflation. What is refused is claiming more cases than exist.
-A `test_run` with `test_count=0` is refused too — that collected nothing, and
-lint or static checks do not belong in `test_run`; record them as
-`code_compiled` with `tool` naming the checker. A test file that merely
-re-states the self-check the agent already ran is flagged.
+A test file that merely re-states the self-check the agent already ran is
+flagged.
+
+**分类归属.** Mislabeling a lint or static check as `test_run` is refused by
+the trace writer's pairing rule (`tools/trace_writer.py`), not by G14 — the
+writer guards the label at the door. G14 judges the outcome: a `test_run`
+that collected zero tests is refused here because a run with no tests is not
+a test run. Record lint as `code_compiled` with `tool` naming the checker.
 
 **对应文件.** `gates/g14_test_authenticity.py`.
 

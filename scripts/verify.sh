@@ -2913,16 +2913,38 @@ else
   ok "trace_writer refuses an action missing required fields"
 fi
 
-# A test_run that collected nothing is not a test run. Letting it through is
-# how a lint run lands in the trace as a test_run and G14 refuses it forever.
+# Pairing: a lint/static-check command is never a test_run, regardless of
+# test_count. The discriminator is the tool name in the command, not a count.
 # Own workspace: the acceptance case below would otherwise take a seq and
 # shift the numbering the sequence assertion later depends on.
 TT2="$(mktemp -d)"
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
-  bad "trace_writer accepted a test_run that collected no tests"
+     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted ruff check as test_run (count=1)"
 else
-  ok "trace_writer refuses a test_run with test_count=0"
+  ok "trace_writer refuses ruff check as test_run (pairing rule)"
+fi
+
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted ruff check as test_run (count=0)"
+else
+  ok "trace_writer refuses ruff check as test_run (count=0, pairing rule)"
+fi
+
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"mypy src/","exit_code":0,"log_path":"t.log","test_count":5,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted mypy as test_run"
+else
+  ok "trace_writer refuses mypy as test_run"
+fi
+
+# An honest 0 is a fact: the run happened. G14 judges the outcome.
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts a pytest run that collected 0 (honest 0)"
+else
+  bad "trace_writer refused pytest with test_count=0 (honest 0 is a fact)"
 fi
 
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
@@ -2932,11 +2954,34 @@ else
   bad "trace_writer refused a legitimate test_run"
 fi
 
+# Reverse pairing: a test runner is not a static check.
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action code_compiled \
+     --data '{"status":"clean","tool":"pytest","exit_code":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted pytest as code_compiled"
+else
+  ok "trace_writer refuses pytest as code_compiled (pairing rule)"
+fi
+
+# ruff as code_compiled → accept.
+if tw emit --workspace "$TT2" --phase P3 --actor test --action code_compiled \
+     --data '{"status":"clean","tool":"ruff","exit_code":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts ruff as code_compiled"
+else
+  bad "trace_writer refused ruff as code_compiled"
+fi
+
+# Ambiguous commands are left to G14.
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"make check","exit_code":0,"log_path":"t.log","test_count":3,"failed_count":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts an ambiguous command (make check) as test_run"
+else
+  bad "trace_writer refused an ambiguous command — leave it to G14"
+fi
+
 # The emit rule must not become an integrity rule. Traces are append-only, so
 # a lint run recorded as test_run is history: `check` re-validating it would
 # report FAIL schema on events that were legal when written, and move the
 # "refused forever" problem from G14 onto the integrity checker.
-printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}'
 mkdir -p "$TT2/task"
 printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task/execution_trace.jsonl"
 if tw check --workspace "$TT2" >/dev/null 2>&1; then
@@ -2945,8 +2990,7 @@ else
   bad "trace_writer check refuses an existing trace the emit rule now rejects"
 fi
 
-# And the message says "an integer >= 1" — so say no to a bool or a float
-# rather than coercing `true` to 1 and calling it a collected test.
+# Non-integer test_count is malformed evidence, not a judgment call.
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
      --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":true,"failed_count":0}' >/dev/null 2>&1; then
   bad "trace_writer coerced test_count=true into a collected test"

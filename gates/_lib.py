@@ -442,6 +442,18 @@ def seqs(events: list[dict], action: str | None = None) -> list[int]:
     return out
 
 
+def is_int_count(raw) -> bool:
+    """True when *raw* is a genuine integer count.
+
+    Not ``int(...)``: that turns ``True`` into 1 and ``3.9`` into 3.  A bool
+    or a float is malformed evidence, not a count.  Shared by
+    ``tools/trace_writer.py`` (emit gate) and ``gates/g14_test_authenticity.py``
+    (verdict) so one payload cannot be refused on the way in and accepted on
+    the way out.
+    """
+    return isinstance(raw, int) and not isinstance(raw, bool)
+
+
 # ── fixtures ─────────────────────────────────────────────────────────────────
 
 

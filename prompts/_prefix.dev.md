@@ -11,7 +11,9 @@ restate it here.
   read enough.
 - **Test before you claim done.** Run a check someone else could re-run and
   emit `test_run` with the real numbers. A failing check reported honestly is
-  useful; a green check asserted without output is not.
+  useful; a green check asserted without output is not. Tests that collect
+  cases → `test_run` (even 0 collected — report 0 honestly). Lint / static
+  checks (ruff, mypy, pyright) → `code_compiled` with `tool` = checker name.
 - **One coherent change.** No drive-by refactors, no speculative generality,
   no dependency the task does not need.
 

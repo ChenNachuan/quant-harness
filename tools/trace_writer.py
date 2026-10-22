@@ -23,6 +23,8 @@ Usage:
   trace_writer.py test-run --workspace . --phase P3 --actor dev \\
       --cmd "pytest tests/ -q" --exit-code 0 --log-path task/pytest.log \\
       --test-count 41 --failed-count 0
+  trace_writer.py code-compile --workspace . --phase P3 --actor test \\
+      --tool ruff --status clean --exit-code 0
   trace_writer.py read  --workspace . [--json]
   trace_writer.py check --workspace . [--json]
   trace_writer.py actions
@@ -39,6 +41,10 @@ import os
 import re
 import sys
 from pathlib import Path
+
+# Shared predicate: one definition, not two hand-copied ones.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from gates._lib import is_int_count  # noqa: E402
 
 # ── closed enums ─────────────────────────────────────────────────────────────
 # Adding an action means adding it here AND to ACTION_SCHEMA. A gate that
@@ -117,6 +123,88 @@ EVENT_FIELDS = ("ts", "seq", "phase", "actor", "action", "data")
 
 MAX_DATA_BYTES = 16 * 1024
 
+# ── command-shape pairing ─────────────────────────────────────────────────────
+# The action label must match the shape of the command that produced it.
+# `pytest` / `unittest` collect test cases → `test_run`. `ruff` / `mypy` /
+# `pyright` lint or type-check → `code_compiled`. The discriminator is the
+# tool name in the command, not `test_count` — a count is evidence of what
+# happened, not a label for what kind of run it was.
+
+#: Commands that collect and run test cases.
+TEST_RUNNERS = frozenset({
+    "pytest", "py.test", "unittest", "nose", "nose2",
+    "jest", "mocha", "vitest", "karma",
+})
+
+#: Commands that lint, type-check, or format. Never a test run.
+STATIC_CHECKERS = frozenset({
+    "ruff", "mypy", "pyright", "pylint", "flake8", "pyflakes", "pycodestyle",
+    "black", "isort", "autopep8", "yapf",
+    "eslint", "tslint", "tsc", "prettier", "standard",
+    "golangci-lint", "staticcheck", "gofmt", "golint",
+    "shellcheck", "hadolint", "rubocop", "clippy",
+})
+
+#: Prefixes and wrappers to strip before looking for the real tool token.
+_WRAPPER_TOKENS = frozenset({
+    "uv", "run", "python", "python3", "python2", "python3.11", "python3.12",
+    "env", "-m", "timeout", "time", "nice", "nohup", "exec", "sudo",
+    "poetry", "pipenv", "tox", "hatch",
+})
+
+
+def _extract_tool_token(cmd: str) -> str:
+    """Return the first real tool token from a shell command string.
+
+    Strips wrappers (``uv run``, ``python -m``, ``env …``, ``timeout N``,
+    ``time``, ``nice``, etc.) and flags, then returns the first remaining
+    token's basename. Returns empty string if nothing identifiable.
+    """
+    tokens = cmd.strip().split()
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _WRAPPER_TOKENS or tok.startswith("-"):
+            # `timeout 30 pytest` — timeout's duration is its mandatory arg
+            if tok == "timeout":
+                skip_next = True
+            continue
+        return tok.split("/")[-1]
+    return ""
+
+
+def _pairing_mismatch(action: str, data: dict) -> str | None:
+    """Return a refusal message when action label and command shape disagree.
+
+    Returns None when they agree, when the command is ambiguous (``make
+    check``, ``./scripts/ci.sh``, ``tox``), or when the data does not carry
+    a command/tool field to judge. Ambiguous commands are left for G14.
+    """
+    if action == "test_run":
+        cmd = data.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return None
+        tool = _extract_tool_token(cmd)
+        if tool in STATIC_CHECKERS:
+            return (
+                f"cmd {cmd!r} is a static check ({tool}), not a test run.\n"
+                f"  Record lint and static checks as code_compiled "
+                f"(tool={tool!r}, status, exit_code) — not test_run."
+            )
+    elif action == "code_compiled":
+        tool = data.get("tool")
+        if not isinstance(tool, str) or not tool.strip():
+            return None
+        bare = tool.split("/")[-1]
+        if bare in TEST_RUNNERS:
+            return (
+                f"tool {tool!r} is a test runner, not a static check.\n"
+                f"  Record test runs as test_run (cmd, exit_code, log_path, "
+                f"test_count, failed_count) — not code_compiled."
+            )
+    return None
 
 
 class TraceError(Exception):
@@ -259,29 +347,26 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
         )
     if action in ("gate_bypass_set", "prod_op_approved"):
         _check_expiry(data.get("expires_at"), strict=strict)
-    # A test_run that collected nothing is not a test run. Letting it through
-    # is how `uv run ruff check` ends up in the trace as a test_run and G14
-    # spends the rest of the issue's life refusing a fact nobody claimed.
-    # Refuse at the door and name where lint belongs.
+    # Pairing: the action label must match the command shape. A lint command
+    # recorded as test_run is a mislabel, regardless of test_count. An honest
+    # 0 from pytest is still test_run — the run happened; G14 judges whether
+    # it counted as a test run.
     #
     # `strict` is the emit path only. `check_trace` re-validates every line of
     # an existing trace, and a trace is append-only: an event that was legal
     # when written must not make the integrity checker fail forever. The
     # schema-shape checks above still apply to both paths.
-    if strict and action == "test_run":
+    if strict:
+        mismatch = _pairing_mismatch(action, data)
+        if mismatch:
+            raise TraceError(mismatch)
+    if action == "test_run":
         raw = data.get("test_count")
-        # Not `int(...)`: that turns True into 1 and 3.9 into 3, and the
-        # message says "an integer". A bool or a float is malformed evidence.
-        if isinstance(raw, bool) or not isinstance(raw, int):
+        # Shared predicate with G14 — one payload must not be refused on the
+        # way in and accepted on the way out.
+        if not is_int_count(raw):
             raise TraceError(
-                f"test_run.test_count must be an integer >= 1, got {raw!r}"
-            )
-        if raw < 1:
-            raise TraceError(
-                f"test_run.test_count={raw}: a run that collected no tests "
-                f"is not a test run.\n"
-                f"  Lint and static checks are `code_compiled` "
-                f"(tool, status, exit_code) — not test_run."
+                f"test_run.test_count must be an integer, got {raw!r}"
             )
     # Bytes, not characters. `len()` on `ensure_ascii=False` counts code
     # points, and this module deliberately carries non-ASCII evidence (Chinese
@@ -545,6 +630,13 @@ def cmd_test_run(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_code_compile(a: argparse.Namespace) -> int:
+    data = {"status": a.status, "tool": a.tool, "exit_code": a.exit_code}
+    ev = emit_event(a.workspace, a.phase, a.actor, "code_compiled", data)
+    print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
 def cmd_writeback(a: argparse.Namespace) -> int:
     data = {"field": a.field, "value": a.value, "target": a.target, "issue_id": a.issue_id}
     ev = emit_event(a.workspace, a.phase, a.actor, "writeback", data)
@@ -612,6 +704,15 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--test-count", type=int, required=True, dest="test_count")
     t.add_argument("--failed-count", type=int, required=True, dest="failed_count")
     t.set_defaults(func=cmd_test_run)
+
+    cc = sub.add_parser("code-compile", help="emit code_compiled with its evidence")
+    ws(cc)
+    cc.add_argument("--phase", default="P3")
+    cc.add_argument("--actor", required=True)
+    cc.add_argument("--tool", required=True, help="checker name: ruff, mypy, etc.")
+    cc.add_argument("--status", required=True, help="clean, warnings, or errors")
+    cc.add_argument("--exit-code", type=int, required=True, dest="exit_code")
+    cc.set_defaults(func=cmd_code_compile)
 
     w = sub.add_parser("writeback", help="emit writeback for an issue metadata write")
     ws(w)
