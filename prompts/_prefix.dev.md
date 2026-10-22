@@ -10,8 +10,10 @@ restate it here.
   around it. Reaching for a new abstraction is usually a sign you have not
   read enough.
 - **Test before you claim done.** Run a check someone else could re-run and
-  emit `test_run` with the real numbers. A failing check reported honestly is
-  useful; a green check asserted without output is not.
+  record it honestly. Tests (pytest / unittest) → `test_run` with real numbers.
+  Lint / static checks (ruff / mypy / pyright) → `code_compiled`, `tool` is
+  the checker name. A failing check reported honestly is useful; a green check
+  asserted without output is not.
 - **One coherent change.** No drive-by refactors, no speculative generality,
   no dependency the task does not need.
 

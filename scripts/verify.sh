@@ -2913,30 +2913,73 @@ else
   ok "trace_writer refuses an action missing required fields"
 fi
 
-# A test_run that collected nothing is not a test run. Letting it through is
-# how a lint run lands in the trace as a test_run and G14 refuses it forever.
-# Own workspace: the acceptance case below would otherwise take a seq and
+# Pairing validation: the action label must match the command shape.
+# A lint command recorded as test_run is a mislabel; a test runner recorded
+# as code_compiled is the reverse. Both are refused at the door.
+# Own workspace: the acceptance cases below would otherwise take a seq and
 # shift the numbering the sequence assertion later depends on.
 TT2="$(mktemp -d)"
+
+# 1. ruff check → test_run, test_count=1 → Reject (main hole: was accepted)
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted a lint command as test_run with test_count=1"
+else
+  ok "trace_writer refuses lint-as-test_run regardless of test_count"
+fi
+
+# 2. uv run ruff check . → test_run, test_count=0 → Reject, message names code_compiled
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
      --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
-  bad "trace_writer accepted a test_run that collected no tests"
+  bad "trace_writer accepted a lint command as test_run"
 else
-  ok "trace_writer refuses a test_run with test_count=0"
+  ok "trace_writer refuses lint-as-test_run"
 fi
 
+# 3. mypy / pyright → test_run → Reject
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":3,"failed_count":0}' >/dev/null 2>&1; then
-  ok "trace_writer accepts a real test_run"
+     --data '{"cmd":"uv run mypy src/","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted mypy as test_run"
 else
-  bad "trace_writer refused a legitimate test_run"
+  ok "trace_writer refuses mypy-as-test_run"
 fi
 
-# The emit rule must not become an integrity rule. Traces are append-only, so
+# 4. pytest collects 0 → test_run, test_count=0 → Accept (honest 0 is a fact)
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"uv run pytest tests/unit/test_nothing.py -q","exit_code":5,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts honest test_count=0 from pytest"
+else
+  bad "trace_writer refused an honest test_count=0 from pytest"
+fi
+
+# 5. ruff → code_compiled → Accept, event has no test_count
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action code_compiled \
+     --data '{"status":"ok","tool":"ruff","exit_code":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts lint as code_compiled"
+else
+  bad "trace_writer refused lint as code_compiled"
+fi
+
+# 6. pytest → code_compiled → Reject, message names test_run
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action code_compiled \
+     --data '{"status":"ok","tool":"pytest","exit_code":0}' >/dev/null 2>&1; then
+  bad "trace_writer accepted pytest as code_compiled"
+else
+  ok "trace_writer refuses pytest-as-code_compiled"
+fi
+
+# 7. make check → test_run → Accept (ambiguous, don't guess)
+if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
+     --data '{"cmd":"make check","exit_code":0,"log_path":"t.log","test_count":3,"failed_count":0}' >/dev/null 2>&1; then
+  ok "trace_writer accepts ambiguous command shapes"
+else
+  bad "trace_writer refused an ambiguous command shape"
+fi
+
+# 8. The emit rule must not become an integrity rule. Traces are append-only, so
 # a lint run recorded as test_run is history: `check` re-validating it would
 # report FAIL schema on events that were legal when written, and move the
 # "refused forever" problem from G14 onto the integrity checker.
-printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}'
 mkdir -p "$TT2/task"
 printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task/execution_trace.jsonl"
 if tw check --workspace "$TT2" >/dev/null 2>&1; then
@@ -2945,8 +2988,7 @@ else
   bad "trace_writer check refuses an existing trace the emit rule now rejects"
 fi
 
-# And the message says "an integer >= 1" — so say no to a bool or a float
-# rather than coercing `true` to 1 and calling it a collected test.
+# 10. test_count=true → Reject (malformed evidence, behavior unchanged)
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
      --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":true,"failed_count":0}' >/dev/null 2>&1; then
   bad "trace_writer coerced test_count=true into a collected test"

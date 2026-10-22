@@ -429,6 +429,17 @@ def events_with(events: list[dict], action: str) -> list[dict]:
     return [e for e in events if e.get("action") == action]
 
 
+def is_int_count(raw) -> bool:
+    """True if raw is a real integer count — not a bool, not a float.
+
+    `int(True)` is 1 and `int(3.9)` is 3, so coercing with `int()` would
+    accept `test_count: true` as one collected test. Shared by the writer
+    (emit path) and G14 (judgment path) so one payload is never refused
+    on the way in and accepted on the way out.
+    """
+    return isinstance(raw, int) and not isinstance(raw, bool)
+
+
 def has(events: list[dict], action: str) -> bool:
     return bool(events_with(events, action))
 
