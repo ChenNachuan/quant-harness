@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Acceptance-verdict record emitter. Thin trampoline: see acceptance_verdict.py.
+#
+# `python3 -I` keeps a planted json.py in the caller's working directory from
+# shadowing the stdlib while we parse the judgement items.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/acceptance_verdict.py" "$@"

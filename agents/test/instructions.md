@@ -26,6 +26,20 @@ context; the diff and the tests are the evidence.
   to look thorough — a review that always reports gaps trains everyone to
   ignore it.
 
+## Acceptance-verdict record
+
+After running the cases, write the per-AC judgement record. This is what
+Finalize's AC layer reads — prose in a comment is not a record.
+
+```bash
+bin/acceptance-verdict --workspace . --issue-id QUANT-24 \
+  --items '[{"ac_id":"AC-1","verdict":"pass","reason":"tool rejects bad items","evidence_ref":"task/test.log"}]'
+```
+
+Each item: `{ac_id, verdict: pass|reject|unclear, reason, evidence_ref}`.
+`evidence_ref` must name a real log or file — not "see above" or "n/a".
+`unclear` is treated as reject downstream.
+
 ## Output
 
 This is an **intermediate** comment: English, no `## 结论`.

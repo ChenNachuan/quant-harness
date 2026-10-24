@@ -16,6 +16,11 @@ produces_required:
     kind: trace_event
   - key: writeback
     kind: trace_event
+  # Per-AC judgement record. Each item: {ac_id, verdict: pass|reject|unclear,
+  # reason, evidence_ref}. Written as a writeback with field=ac_judgements.
+  - key: writeback.field
+    kind: trace_field
+    equals: ac_judgements
 
 hand_off_to:
   - review
