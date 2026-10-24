@@ -15,6 +15,12 @@ python3 tools/trace_writer.py emit \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
+Two recording paths, one per check type:
+- **Tests** (pytest / unittest) → `test_run`, numbers honest. `test_count=0`
+  is still `test_run` — G14 judges it, the writer records it.
+- **Lint / static checks** (ruff / mypy / pyright / flake8 / pylint) →
+  `code_compiled`, `tool` is the checker name. Never `test_run`.
+
 The trace is append-only. Actions are a closed set; `seq` and `ts` are assigned
 by the writer, never by you. A rejected event is the wrong event — fix it, do
 not write the file by hand.

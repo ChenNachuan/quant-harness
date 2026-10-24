@@ -9,7 +9,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from tools.trace_writer import ACTION_SCHEMA, TraceError, emit_event  # noqa: E402
+from tools.trace_writer import (  # noqa: E402
+    ACTION_SCHEMA,
+    TraceError,
+    classify_command,
+    emit_event,
+)
 
 
 class TestActionSchema(unittest.TestCase):
@@ -95,6 +100,168 @@ class TestHumanOnlyActions(unittest.TestCase):
     def test_a_date_expiry_is_accepted(self):
         ev = emit_event(self.ws, "P7", "human", "prod_op_approved", self.prod)
         self.assertEqual(ev["data"]["expires_at"], "2099-01-01")
+
+
+class TestClassifyCommand(unittest.TestCase):
+    """Command-shape classification: what the command *is*, not what it returns."""
+
+    def test_pytest_is_test_run(self):
+        self.assertEqual(classify_command("uv run pytest tests/ -q"), "test_run")
+
+    def test_unittest_is_test_run(self):
+        self.assertEqual(classify_command("python3 -m unittest discover"), "test_run")
+
+    def test_ruff_is_code_compiled(self):
+        self.assertEqual(classify_command("uv run ruff check ."), "code_compiled")
+
+    def test_mypy_is_code_compiled(self):
+        self.assertEqual(classify_command("uv run mypy src/"), "code_compiled")
+
+    def test_pyright_is_code_compiled(self):
+        self.assertEqual(classify_command("pyright --project ."), "code_compiled")
+
+    def test_flake8_is_code_compiled(self):
+        self.assertEqual(classify_command("flake8 src/"), "code_compiled")
+
+    def test_go_test_is_test_run(self):
+        self.assertEqual(classify_command("go test ./..."), "test_run")
+
+    def test_go_build_is_code_compiled(self):
+        self.assertEqual(classify_command("go build ./..."), "code_compiled")
+
+    def test_bare_pytest_is_test_run(self):
+        self.assertEqual(classify_command("pytest"), "test_run")
+
+    def test_ambiguous_command_returns_none(self):
+        """Ambiguous shapes are not judged — leave to G14."""
+        for cmd in ("make check", "tox", "./scripts/ci.sh", "git push origin main"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(classify_command(cmd))
+
+    def test_pytest_cov_is_not_pytest(self):
+        """Path-component match: `pytest-cov` is not `pytest`."""
+        self.assertIsNone(classify_command("pytest-cov --help"))
+
+    def test_env_prefix_is_skipped(self):
+        """`FOO=1 ruff check .` classifies as `ruff`, not `FOO=1`."""
+        self.assertEqual(classify_command("FOO=1 ruff check ."), "code_compiled")
+        self.assertEqual(classify_command("PATH=/usr/bin pytest tests/"), "test_run")
+
+    def test_timeout_wrapper_is_skipped(self):
+        self.assertEqual(classify_command("timeout 30 pytest tests/"), "test_run")
+
+    def test_bare_go_is_not_test_run(self):
+        """Bare `go` is not a test runner; `go test` is."""
+        self.assertIsNone(classify_command("go"))
+        self.assertEqual(classify_command("go test ./..."), "test_run")
+
+
+class TestPairingValidation(unittest.TestCase):
+    """Action label must match command shape — wrong pairings refused at the door."""
+
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="tw-pair-")
+
+    def _lint_test_run_data(self):
+        return {
+            "cmd": "uv run ruff check .",
+            "exit_code": 0,
+            "log_path": "task/ruff.log",
+            "test_count": 1,
+            "failed_count": 0,
+        }
+
+    def test_lint_cmd_as_test_run_is_refused(self):
+        with self.assertRaises(TraceError) as ctx:
+            emit_event(self.ws, "P2", "dev", "test_run", self._lint_test_run_data())
+        self.assertIn("code_compiled", str(ctx.exception))
+
+    def test_mypy_cmd_as_test_run_is_refused(self):
+        data = dict(self._lint_test_run_data(), cmd="uv run mypy src/")
+        with self.assertRaises(TraceError):
+            emit_event(self.ws, "P2", "dev", "test_run", data)
+
+    def test_pyright_cmd_as_test_run_is_refused(self):
+        data = dict(self._lint_test_run_data(), cmd="pyright --project .")
+        with self.assertRaises(TraceError):
+            emit_event(self.ws, "P2", "dev", "test_run", data)
+
+    def test_lint_cmd_with_nonzero_test_count_is_still_refused(self):
+        """Classification is by command shape, not test_count."""
+        data = self._lint_test_run_data()
+        data["test_count"] = 42  # lie about it — still refused
+        with self.assertRaises(TraceError):
+            emit_event(self.ws, "P2", "dev", "test_run", data)
+
+    def test_env_prefix_lint_as_test_run_is_refused(self):
+        """`FOO=1 ruff check .` is still a lint command."""
+        data = dict(self._lint_test_run_data(), cmd="FOO=1 ruff check .")
+        with self.assertRaises(TraceError):
+            emit_event(self.ws, "P2", "dev", "test_run", data)
+
+    def test_lint_as_code_compiled_succeeds(self):
+        data = {"status": "ok", "tool": "ruff", "exit_code": 0}
+        ev = emit_event(self.ws, "P2", "dev", "code_compiled", data)
+        self.assertEqual(ev["action"], "code_compiled")
+        self.assertNotIn("test_count", ev["data"])
+
+    def test_pytest_as_code_compiled_is_refused(self):
+        """Reverse pairing: a test runner recorded as code_compiled."""
+        data = {"status": "ok", "tool": "pytest", "exit_code": 0}
+        with self.assertRaises(TraceError) as ctx:
+            emit_event(self.ws, "P2", "dev", "code_compiled", data)
+        self.assertIn("test_run", str(ctx.exception))
+
+    def test_pytest_with_zero_count_accepted(self):
+        """Honest 0 is a fact — G14 judges it, the writer records it."""
+        data = {
+            "cmd": "uv run pytest tests/unit/test_nothing.py -q",
+            "exit_code": 5,
+            "log_path": "task/pytest.log",
+            "test_count": 0,
+            "failed_count": 0,
+        }
+        ev = emit_event(self.ws, "P2", "dev", "test_run", data)
+        self.assertEqual(ev["action"], "test_run")
+        self.assertEqual(ev["data"]["test_count"], 0)
+
+    def test_pytest_with_tests_succeeds(self):
+        data = {
+            "cmd": "uv run pytest tests/unit/test_real.py -q",
+            "exit_code": 0,
+            "log_path": "task/pytest.log",
+            "test_count": 5,
+            "failed_count": 0,
+        }
+        ev = emit_event(self.ws, "P2", "dev", "test_run", data)
+        self.assertEqual(ev["action"], "test_run")
+        self.assertEqual(ev["data"]["test_count"], 5)
+
+    def test_make_check_as_test_run_accepted(self):
+        """Ambiguous command shapes are not judged."""
+        data = {
+            "cmd": "make check",
+            "exit_code": 0,
+            "log_path": "task/make.log",
+            "test_count": 3,
+            "failed_count": 0,
+        }
+        ev = emit_event(self.ws, "P2", "dev", "test_run", data)
+        self.assertEqual(ev["action"], "test_run")
+
+    def test_non_integer_test_count_refused(self):
+        """Malformed evidence: `test_count: true` is not an integer."""
+        for bad in (True, False, 3.9, "3", None):
+            with self.subTest(test_count=bad):
+                data = {
+                    "cmd": "pytest",
+                    "exit_code": 0,
+                    "log_path": "t.log",
+                    "test_count": bad,
+                    "failed_count": 0,
+                }
+                with self.assertRaises(TraceError):
+                    emit_event(self.ws, "P2", "dev", "test_run", data)
 
 
 if __name__ == "__main__":
