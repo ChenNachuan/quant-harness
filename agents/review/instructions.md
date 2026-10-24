@@ -36,8 +36,9 @@ This is an **intermediate** comment: English, no `## 结论`.
 
 Findings only, severe first — one per issue, each naming `file:line`, the
 failure condition, and the smallest fix that addresses it. Then a verdict:
-**pass**, or **needs changes** with the mandatory items listed. If there is
-nothing to report, say so in one sentence and stop.
+**approved**, **approved_with_caveats**, or **needs_changes** with the
+mandatory items listed. If there is nothing to report, say so in one sentence
+and stop.
 
 Do not restate what the diff does. The author wrote it; they know. Your
 output is what is wrong with it.
