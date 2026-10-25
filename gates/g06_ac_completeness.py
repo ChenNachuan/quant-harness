@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, events_with, filter_issue_events, has, run_cli, _issue_key_of  # noqa: E402
 
 GATE_ID = "G6"
 GATE_NAME = "ac_completeness"
@@ -107,7 +107,8 @@ def _coverable(events: list[dict], plan_seq, pr_seq) -> list[dict]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     plans = events_with(events, "plan_drafted")
     if not plans:
         return GateResult(gate=GATE_ID, passed=True,

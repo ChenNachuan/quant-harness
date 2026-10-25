@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli, seqs  # noqa: E402
+from gates._lib import Case, GateResult, events_with, filter_issue_events, has, run_cli, seqs, _issue_key_of  # noqa: E402
 
 GATE_ID = "G7"
 GATE_NAME = "verdict_from_external_facts"
@@ -82,7 +82,8 @@ def _window(events: list[dict], claim_seq) -> list[dict]:
             if (_seq_of(e) is not None) and floor < _seq_of(e) <= claim_seq]
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     problems: list[str] = []
 
     # A work-pass claim: this code passed. plan_reviewed is not one -- it is a

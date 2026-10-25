@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, events_with, filter_issue_events, has, run_cli, _issue_key_of  # noqa: E402
 
 GATE_ID = "G5"
 GATE_NAME = "loop_failure_breaker"
@@ -78,7 +78,8 @@ def _escalated_at_or_after(events: list[dict], limit_seq) -> bool:
     return False
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     problems: list[str] = []
 
     by_op: dict[str, list[dict]] = defaultdict(list)
@@ -145,6 +146,11 @@ def self_test() -> list[Case]:
         return {"action": "iteration_completed", "actor": "dev", "phase": "P5",
                 "data": {"round": n, "verdict": "fail"}}
 
+    task_a = {"action": "task_started", "actor": "dev", "phase": "M-1",
+              "data": {"issue_key": "AAA-1", "agent": "dev", "role": "dev"}}
+    task_b = {"action": "task_started", "actor": "dev", "phase": "M-1",
+              "data": {"issue_key": "BBB-2", "agent": "dev", "role": "dev"}}
+
     return [
         Case("two-strikes-ok", [retry("pytest", 1), retry("pytest", 2)], True),
         Case("three-strikes-no-escalate",
@@ -155,6 +161,9 @@ def self_test() -> list[Case]:
              [round_(1), round_(2), round_(3), round_(4)], False),
         Case("four-rounds-escalated",
              [round_(1), round_(2), round_(3), round_(4), esc], True),
+        Case("issue-scoped-ignores-prior-rounds",
+             [task_a, round_(1), round_(2), round_(3), round_(4),
+              task_b, round_(1), round_(2)], True),
     ]
 
 

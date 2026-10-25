@@ -32,6 +32,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import os
 import re
 import pkgutil
 import sys
@@ -425,6 +426,227 @@ def read_events(workspace: str | Path | None = None, trace: str | Path | None = 
     return w.read_trace(w.trace_path(workspace))
 
 
+def _assembly_roots() -> list[Path]:
+    """Roots that may hold the assembled ``quant-context.env``, best first.
+
+    daemon-harness.sh writes that file next to the assembled ``bin/``, i.e. at
+    the assembly root (HARNESS_ROOT).  ``Path(__file__).parent.parent`` is that
+    root only when the assembled ``gates/`` copy is imported — importing the
+    checkout's copy (tests, ``python3 gates/gNN_*.py`` from the repo) points at
+    the checkout, which never owns the file.  The daemon names the assembly
+    root in the environment, so honour those names before falling back to the
+    running file's own tree.
+    """
+    out: list[Path] = []
+    for name in ("HARNESS_ROOT", "MULTICA_TASK_WORKSPACES_ROOT", "MULTICA_WORKSPACE_DIR"):
+        v = os.environ.get(name)
+        if v:
+            out.append(Path(v).expanduser())
+    out.append(Path(__file__).resolve().parent.parent)
+    return out
+
+
+def _ctx_dir() -> Path:
+    """Resolve the directory holding issue-context files.
+
+    Reuses ``bin/ctx``'s resolution order: ``$QUANT_CONTEXT_DIR``, then
+    ``quant-context.env`` at the assembly root (HARNESS_ROOT — written by
+    daemon-harness.sh next to ``bin/``), then the per-user fallback.  Passing
+    ``workspace`` alone does not reach the real docs — they live at
+    ``HARNESS_ROOT/issue-context/``.
+    """
+    env = os.environ.get("QUANT_CONTEXT_DIR")
+    if env:
+        return Path(env).expanduser()
+    for root in _assembly_roots():
+        envfile = root / "quant-context.env"
+        if not envfile.is_file():
+            continue
+        for line in envfile.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            if k.strip() == "QUANT_CONTEXT_DIR":
+                return Path(v.strip().strip("'\"")).expanduser()
+    return Path.home() / "multica-issue-context"
+
+
+def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) -> set[str]:
+    """Return the alias set from the issue's context document, if reachable.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``)
+    so it is the authoritative UUID↔identifier bridge — the same pattern as
+    ``g17._matches``.  Returns an empty set when no doc is found.
+    """
+    import json as _json
+    out: set[str] = set()
+    candidates: list[Path] = [_ctx_dir()]
+    if workspace:
+        ws = Path(workspace)
+        candidates.append(ws / "issue-context")
+        candidates.append(ws.parent / "issue-context")
+    candidates.append(Path("issue-context"))
+    candidates.append(Path("../issue-context"))
+    for root in candidates:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.glob("*.json")):
+            if p.name in ("index.json", "roster.json"):
+                continue
+            try:
+                doc = _json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not (isinstance(doc, dict) and "issue" in doc):
+                continue
+            issue = doc.get("issue") or {}
+            if not isinstance(issue, dict):
+                continue
+            key = str(issue.get("key") or "")
+            iid = str(issue.get("id") or "")
+            if key == current_key or iid == current_key:
+                if key:
+                    out.add(key)
+                if iid:
+                    out.add(iid)
+                return out
+    return out
+
+
+def _issue_key_of(events: list[dict]) -> str | None:
+    """Which issue this run is on, said by the run itself.
+
+    ``task_started.issue_key`` is the authoritative statement (latest wins).
+    When no ``task_started`` exists the latest ``writeback.issue_id`` is the
+    fallback.  Never inferred from filenames or ordering.
+    """
+    key = None
+    wb_key = None
+    for e in events:
+        d = e.get("data") or {}
+        if e.get("action") == "task_started" and d.get("issue_key"):
+            key = str(d["issue_key"])
+        elif e.get("action") == "writeback" and d.get("issue_id"):
+            wb_key = str(d["issue_id"])
+    return key if key is not None else wb_key
+
+
+def filter_issue_events(events: list[dict], issue_key: str | None = None,
+                         workspace: str | Path | None = None) -> list[dict]:
+    """Scope a shared trace to one issue's slice of it.
+
+    A workspace holds one trace file for every issue that ran in it. An
+    unscoped gate grades the current issue against every historical event —
+    the same wrong-answer-sheet failure ``_ctx_doc`` documents.  This narrows
+    the event list to the current issue.
+
+    Production spells issue identity in two namespaces: ``task_started.issue_key``
+    is the identifier (``QUANT-34``) while ``writeback.issue_id`` is the UUID
+    (``01a17010-…``).  A single ``current_key`` cannot match both, so the
+    filter bridges the gap with an alias set (same idea as ``g17._matches``):
+
+    - ``context_read.issue_key`` values (identifier namespace).
+    - The issue's context document, which carries both ``issue.key`` and
+      ``issue.id`` — the authoritative UUID↔identifier bridge.
+
+    Events with identity (``issue_key`` or ``issue_id``) are kept only when
+    they match the alias set — both inside and outside the window.  A foreign
+    writeback naming another issue must not leak into the rollup even when it
+    falls inside the current segment.  Events without identity
+    (iteration_completed, pr_created, …) are kept only inside the window.
+
+    Callers should pass *issue_key* explicitly (plumbed from the gate main).
+    When it is None the latest ``task_started.issue_key`` is used — the run's
+    own claim about which issue it is on.  With no ``task_started`` the latest
+    ``writeback.issue_id`` is used; without even that the events are returned
+    unchanged.
+    """
+    if not events:
+        return list(events)
+
+    has_task_start = any(e.get("action") == "task_started" for e in events)
+
+    # Determine current_key: explicit parameter, then trace-derived.
+    current_key = issue_key
+    if current_key is None:
+        current_key = _issue_key_of(events)
+
+    if current_key is None:
+        return list(events)
+
+    # ── Build alias set: the UUID↔identifier bridge ───────────────────────
+    # The bridge's two spellings (key + UUID from the context doc) are what
+    # the *window* predicate matches against — not the raw current_key string
+    # (a UUID --issue would never open a window for task_started.issue_key)
+    # and not the full alias set (context_read values are not window anchors).
+    bridge = _ctx_issue_mapping(current_key, workspace)
+    window_keys: set[str] = {current_key} | bridge
+
+    aliases: set[str] = {current_key}
+
+    # context_read.issue_key values (identifier namespace).
+    for e in events:
+        d = e.get("data") or {}
+        if e.get("action") == "context_read":
+            v = d.get("issue_key")
+            if v is not None:
+                aliases.add(str(v))
+
+    # Context doc: authoritative UUID↔identifier bridge.
+    aliases |= bridge
+
+    def _identity_matches(d: dict) -> bool:
+        for fld in ("issue_key", "issue_id"):
+            v = d.get(fld)
+            if v is not None and str(v) in aliases:
+                return True
+        return False
+
+    if not has_task_start:
+        # No boundary available — filter by identity only.
+        out = []
+        for e in events:
+            d = e.get("data") or {}
+            if d.get("issue_key") is not None or d.get("issue_id") is not None:
+                if _identity_matches(d):
+                    out.append(e)
+            else:
+                out.append(e)  # no identity, no boundary — keep
+        return out
+
+    # ── Window-based filtering with identity check ────────────────────────
+    out: list[dict] = []
+    in_window = False
+    for e in events:
+        d = e.get("data") or {}
+
+        # Track segment boundaries via task_started.  Only the current
+        # issue's task_started opens a window and is kept.  Match against
+        # the bridge's two spellings so --issue <UUID> still opens a window
+        # for task_started.issue_key="QUANT-34".
+        if e.get("action") == "task_started" and d.get("issue_key"):
+            k = str(d["issue_key"])
+            in_window = (k in window_keys)
+            if in_window:
+                out.append(e)
+            continue
+
+        if d.get("issue_key") is not None or d.get("issue_id") is not None:
+            # Identity match against alias set — both inside and outside
+            # the window.  A foreign writeback naming another issue must
+            # not leak into the rollup even in the current segment.
+            if _identity_matches(d):
+                out.append(e)
+            continue
+
+        # No identity — keep only inside the current issue's window.
+        if in_window:
+            out.append(e)
+
+    return out
+
+
 def events_with(events: list[dict], action: str) -> list[dict]:
     return [e for e in events if e.get("action") == action]
 
@@ -484,6 +706,7 @@ def run_cli(module, argv: list[str] | None = None) -> int:
 
     p = argparse.ArgumentParser(prog=f"gates/{gid}")
     p.add_argument("--workspace", help="task working directory")
+    p.add_argument("--issue", help="issue key for this run (or set QUANT_ISSUE_KEY)")
     p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/task/…)")
     p.add_argument("--json", action="store_true", help="machine-readable result")
     p.add_argument("--self-test", action="store_true", help="run the built-in fixtures")
@@ -496,6 +719,8 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         print(f"{gid}: need --workspace or --trace", file=sys.stderr)
         return 2
 
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
+
     try:
         events = read_events(a.workspace, a.trace)
     except Exception as exc:  # noqa: BLE001 - a gate must report, not crash
@@ -503,7 +728,7 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        result = module.check(events, a.workspace)
+        result = module.check(events, a.workspace, issue_key=issue_key)
     except Exception as exc:  # noqa: BLE001
         print(f"{gid}: check raised {exc!r}", file=sys.stderr)
         return 2
