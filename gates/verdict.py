@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -160,7 +161,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     events = _lib.read_events(a.workspace, a.trace)
-    result = compute(events, a.workspace, issue_key=a.issue)
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
+    result = compute(events, a.workspace, issue_key=issue_key)
 
     if a.out:
         out = Path(a.out)

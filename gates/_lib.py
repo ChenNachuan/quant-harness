@@ -647,7 +647,10 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
             # Identity match against alias set — both inside and outside
             # the window.  A foreign writeback naming another issue must
             # not leak into the rollup even in the current segment.
-            if _identity_matches(d):
+            # When bridge is empty (no ctx doc), _identity_matches cannot
+            # map UUID↔identifier — keep in-window identity-bearing events
+            # since the window boundary already scopes them.
+            if _identity_matches(d) or (in_window and not bridge):
                 out.append(e)
             continue
 

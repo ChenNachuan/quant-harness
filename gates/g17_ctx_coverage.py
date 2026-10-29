@@ -136,6 +136,9 @@ def has_judgement(doc: dict, actor: str) -> bool:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    # Extract key from unfiltered events before the filter may drop task_started.
+    if issue_key is None:
+        issue_key = _issue_key_of(events)
     events = filter_issue_events(events, issue_key=issue_key, workspace=workspace)
     workers = [e for e in events if e.get("action") in WORK_ACTIONS]
     if not workers:
