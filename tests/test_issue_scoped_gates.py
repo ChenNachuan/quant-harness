@@ -167,6 +167,104 @@ class TestPerIssueTrace(_CtxDocMixin, unittest.TestCase):
         aaa = read_events(self._ws, issue_key="AAA-1")
         self.assertEqual(len(aaa), 3, "identity-less events go to current window")
 
+    def test_migrate_identity_bearing_sets_window(self):
+        """Fix 1: identity-bearing events (not just task_started) open the
+        window so subsequent identity-less events land in the right bucket."""
+        from tools.trace_writer import trace_path
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            {"seq": 1, "action": "writeback", "actor": "dev", "phase": "P7",
+             "data": {"field": "note", "value": "x", "target": "m",
+                      "issue_id": "QUANT-34"}},
+            {"seq": 2, "action": "test_run", "actor": "dev", "phase": "P3",
+             "data": {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                      "test_count": 1, "failed_count": 0}},
+            {"seq": 3, "action": "code_changed", "actor": "dev", "phase": "P2",
+             "data": {"files": ["a.py"], "diff_stat": {"additions": 1, "deletions": 0}}},
+        ]
+        shared.write_text("\n".join(json.dumps(e) for e in lines) + "\n")
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "trace_writer.py"),
+             "migrate", "--workspace", self._ws],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        q34 = read_events(self._ws, issue_key="QUANT-34")
+        self.assertEqual(len(q34), 3,
+                         f"identity-bearing event should set window, got {len(q34)}")
+
+    def test_emit_derives_issue_key_from_data(self):
+        """Fix 2: emit routes on data.issue_id when --issue is not passed."""
+        from tools.trace_writer import emit_event, trace_path
+        ev = emit_event(self._ws, "P7", "dev", "writeback",
+                        {"field": "note", "value": "x", "target": "m",
+                         "issue_id": "QUANT-34"})
+        p = trace_path(self._ws, "QUANT-34")
+        self.assertTrue(p.is_file(), "emit should derive issue_key from data.issue_id")
+
+    def test_emit_canonicalizes_uuid(self):
+        """Fix 3: emit --issue <uuid> writes to identifier-named file."""
+        from tools.trace_writer import emit_event, trace_path
+        # Create alias bridge
+        ctx = self._tmpdir / "issue-context"
+        (ctx / "QUANT-34.json").write_text(json.dumps(
+            {"issue": {"key": "QUANT-34", "id": "uuid-34"}}), encoding="utf-8")
+        ev = emit_event(self._ws, "P7", "dev", "writeback",
+                        {"field": "note", "value": "x", "target": "m",
+                         "issue_id": "uuid-34"},
+                        issue_key="uuid-34")
+        canonical = trace_path(self._ws, "QUANT-34")
+        self.assertTrue(canonical.is_file(),
+                        "UUID emit should canonicalize to identifier-named file")
+        orphan = trace_path(self._ws, "uuid-34")
+        self.assertFalse(orphan.is_file(), "no UUID-named orphan file")
+
+    def test_read_events_fallback_to_shared(self):
+        """read_events falls back to shared when per-issue file doesn't exist."""
+        from tools.trace_writer import trace_path
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_text(json.dumps(
+            {"seq": 1, "action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "AAA-1"}}) + "\n")
+        events = read_events(self._ws, issue_key="NONEXISTENT")
+        self.assertEqual(len(events), 1, "fallback to shared when per-issue missing")
+
+    def test_migrate_unscoped_only_truly_unscoped(self):
+        """After fix 1, only events with no identity AND no window go to
+        _unscoped. Previously 64 landed there; now just the truly unscoped."""
+        from tools.trace_writer import trace_path
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        lines = [
+            {"seq": 1, "action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "AAA-1"}},
+            {"seq": 2, "action": "test_run", "actor": "dev", "phase": "P3",
+             "data": {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                      "test_count": 1, "failed_count": 0}},
+            {"seq": 3, "action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "BBB-2"}},
+            {"seq": 4, "action": "code_changed", "actor": "dev", "phase": "P2",
+             "data": {"files": ["a.py"], "diff_stat": {"additions": 1, "deletions": 0}}},
+            {"seq": 5, "action": "review_verdict", "actor": "review", "phase": "P4",
+             "data": {"verdict": "approved", "reviewer": "review",
+                      "findings_count": 0, "must_fix_count": 0}},
+        ]
+        shared.write_text("\n".join(json.dumps(e) for e in lines) + "\n")
+        import subprocess
+        r = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "tools" / "trace_writer.py"),
+             "migrate", "--workspace", self._ws],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        aaa = read_events(self._ws, issue_key="AAA-1")
+        bbb = read_events(self._ws, issue_key="BBB-2")
+        self.assertEqual(len(aaa), 2, "task_started + test_run for AAA-1")
+        self.assertEqual(len(bbb), 3, "task_started + code_changed + review_verdict for BBB-2")
+
 
 class TestG2StatusDone(unittest.TestCase):
     """G2 accepts status_done=done when pr_merged exists."""
@@ -430,8 +528,11 @@ class TestCtxDirAssemblyRoot(unittest.TestCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("QUANT_CONTEXT_DIR", None)
             self.assertEqual(_ctx_dir(), expected)
-            self.assertEqual(_ctx_issue_mapping(str(issue["key"])),
-                             {str(issue["key"]), str(issue["id"])})
+            # Subset, not equality: the bridge is issue-global, and one issue
+            # may have several docs (one per spelling) — extra aliases from
+            # sibling docs are correct, losing either spelling is not.
+            self.assertLessEqual({str(issue["key"]), str(issue["id"])},
+                                 _ctx_issue_mapping(str(issue["key"])))
 
     def test_ctx_dir_prefers_assembly_root_over_checkout(self):
         """Same resolution with a known-good assembly root, so the anchor is

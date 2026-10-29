@@ -425,14 +425,29 @@ def read_events(workspace: str | Path | None = None,
     With *issue_key* the per-issue file is read
     (``task/execution_traces/<key>.jsonl``); without it the shared legacy
     file is used.  Each per-issue file holds only that issue's events, so
-    no post-hoc filtering is needed.
+    no post-hoc filtering is needed.  The lookup is bridged: one issue has
+    two identity spellings (identifier and UUID) but one file, so either
+    spelling resolves to it.
     """
     w = load_writer()
     if trace is not None:
         return w.read_trace(Path(trace))
     if workspace is None:
         return []
-    return w.read_trace(w.trace_path(workspace, issue_key))
+    if issue_key is None:
+        return w.read_trace(w.trace_path(workspace))
+    raw = str(issue_key)
+    canon = _ctx_alias_map(workspace).get(raw, raw)
+    for k in dict.fromkeys((canon, raw)):
+        path = w.trace_path(workspace, k)
+        if path.is_file():
+            return w.read_trace(path)
+    # No per-issue file yet: fall back to the shared legacy file so a run
+    # that predates the split is still graded rather than silently empty.
+    shared = w.trace_path(workspace)
+    if shared.is_file():
+        return w.read_trace(shared)
+    return []
 
 
 def _assembly_roots() -> list[Path]:
@@ -481,15 +496,22 @@ def _ctx_dir() -> Path:
     return Path.home() / "multica-issue-context"
 
 
-def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) -> set[str]:
-    """Return the alias set from the issue's context document, if reachable.
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                      r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
-    The context doc carries both spellings (``issue.key`` and ``issue.id``)
-    so it is the authoritative UUID↔identifier bridge — the same pattern as
-    ``g17._matches``.  Returns an empty set when no doc is found.
+
+def _ctx_alias_map(workspace: str | Path | None = None) -> dict[str, str]:
+    """Map every known identity spelling to its issue's canonical key.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``),
+    and one issue may have more than one doc (one per spelling).  Spellings
+    that co-occur name the same issue, so they are grouped; the canonical key
+    is the identifier (non-UUID) spelling when the group has one — that is
+    what gates pass as ``issue_key`` and what ``bin/ctx`` keys the doc by.
+    A spelling with no reachable doc is not in the map; callers keep it as-is.
     """
     import json as _json
-    out: set[str] = set()
+    groups: list[set[str]] = []
     candidates: list[Path] = [_ctx_dir()]
     if workspace:
         ws = Path(workspace)
@@ -512,15 +534,38 @@ def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) ->
             issue = doc.get("issue") or {}
             if not isinstance(issue, dict):
                 continue
-            key = str(issue.get("key") or "")
-            iid = str(issue.get("id") or "")
-            if key == current_key or iid == current_key:
-                if key:
-                    out.add(key)
-                if iid:
-                    out.add(iid)
-                return out
+            members = {str(x) for x in (issue.get("key"), issue.get("id")) if x}
+            if not members:
+                continue
+            merged, rest = set(members), []
+            for g in groups:
+                if g & merged:
+                    merged |= g
+                else:
+                    rest.append(g)
+            rest.append(merged)
+            groups = rest
+    out: dict[str, str] = {}
+    for members in groups:
+        ident = sorted(m for m in members if not _UUID_RE.match(m))
+        canon = ident[0] if ident else sorted(members)[0]
+        for m in members:
+            out[m] = canon
     return out
+
+
+def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) -> set[str]:
+    """Return the alias set from the issue's context document, if reachable.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``)
+    so it is the authoritative UUID↔identifier bridge — the same pattern as
+    ``g17._matches``.  Returns an empty set when no doc is found.
+    """
+    aliases = _ctx_alias_map(workspace)
+    canon = aliases.get(current_key)
+    if not canon:
+        return set()
+    return {alias for alias, c in aliases.items() if c == canon}
 
 
 def _issue_key_of(events: list[dict]) -> str | None:
@@ -617,6 +662,17 @@ def run_cli(module, argv: list[str] | None = None) -> int:
 
     try:
         events = read_events(a.workspace, a.trace, issue_key=issue_key)
+        # Derive key from events when not set: a gate run without --issue
+        # must still scope to one issue.  Read the shared file first, find
+        # the run's own claim (latest task_started), then re-read per-issue.
+        if issue_key is None and a.workspace and not a.trace:
+            derived = _issue_key_of(events)
+            if derived:
+                derived = _ctx_alias_map(a.workspace).get(derived, derived)
+                per_issue = read_events(a.workspace, issue_key=derived)
+                if per_issue:
+                    events = per_issue
+                    issue_key = derived
     except Exception as exc:  # noqa: BLE001 - a gate must report, not crash
         print(f"{gid}: cannot read trace: {exc}", file=sys.stderr)
         return 2

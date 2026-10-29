@@ -47,7 +47,7 @@ from pathlib import Path
 # `gates/_lib.py` imports `trace_writer` lazily (in `load_writer`), so there
 # is no circular import at module level.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gates._lib import is_int_count  # noqa: E402
+from gates._lib import _ctx_alias_map, is_int_count  # noqa: E402
 
 # ── closed enums ─────────────────────────────────────────────────────────────
 # Adding an action means adding it here AND to ACTION_SCHEMA. A gate that
@@ -440,8 +440,40 @@ def _now_iso() -> str:
 # ── write ────────────────────────────────────────────────────────────────────
 
 
+def _canonical_key(raw: str | None, workspace=None) -> str | None:
+    """Canonicalize an issue identity spelling via the alias map.
+
+    One issue speaks two spellings (identifier in ``task_started.issue_key``,
+    UUID in ``writeback.issue_id``).  The alias map bridges them through the
+    context doc.  A spelling with no doc is returned as-is.
+    """
+    if raw is None:
+        return None
+    from gates._lib import _ctx_alias_map
+    return _ctx_alias_map(workspace).get(raw, raw)
+
+
+def _derive_issue_key(data: dict, workspace=None) -> str | None:
+    """Best-effort issue_key for an event being emitted.
+
+    Priority: explicit data.issue_key / data.issue_id, then QUANT_ISSUE_KEY
+    env.  Canonicalised through the alias map so UUID emit writes to the
+    identifier-named file (not orphaned as ``<uuid>.jsonl``).
+    """
+    raw = data.get("issue_key") or data.get("issue_id") or os.environ.get("QUANT_ISSUE_KEY")
+    return _canonical_key(raw, workspace) if raw else None
+
+
 def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
                data: dict, issue_key: str | None = None) -> dict:
+    # Default routing: when --issue is not passed, derive from the event's
+    # own identity (data.issue_key / data.issue_id / QUANT_ISSUE_KEY) so
+    # callers like bin/post-comment writebacks land in the right file.
+    if issue_key is None:
+        issue_key = _derive_issue_key(data, workspace)
+    # Canonicalize: UUID emit must write to the identifier-named file, not
+    # orphan itself as <uuid>.jsonl.
+    issue_key = _canonical_key(issue_key, workspace) if issue_key else None
     path = trace_path(workspace, issue_key)
     _validate_event(phase, actor, action, data)
 
@@ -731,6 +763,13 @@ def cmd_migrate(a: argparse.Namespace) -> int:
     Events are partitioned by window boundaries (task_started.issue_key) and
     identity (data.issue_key / data.issue_id).  Events with no identity and no
     window are written to a ``_unscoped`` file rather than lost.
+
+    Identity is bridged through the issue's context doc first: one issue
+    speaks both spellings (identifier in ``task_started``, UUID in
+    writebacks) and grouping on the raw string would split it across files.
+    The file is named by the canonical key (``issue.key``); an alias-named
+    file for the same issue is a split artifact of an unbridged run and is
+    consolidated here.  The shared file is preserved as fallback.
     """
     shared = trace_path(a.workspace)
     if not shared.is_file():
@@ -742,6 +781,11 @@ def cmd_migrate(a: argparse.Namespace) -> int:
         print("migrate: shared trace is empty", file=sys.stderr)
         return 0
 
+    aliases = _ctx_alias_map(a.workspace)
+
+    def canon(raw: str) -> str:
+        return aliases.get(raw, raw)
+
     # Partition: window-based with identity check.
     buckets: dict[str, list[dict]] = {}
     in_window: str | None = None
@@ -752,14 +796,17 @@ def cmd_migrate(a: argparse.Namespace) -> int:
 
         # task_started opens a window for its issue.
         if ev.get("action") == "task_started" and d.get("issue_key"):
-            in_window = str(d["issue_key"])
+            in_window = canon(str(d["issue_key"]))
             buckets.setdefault(in_window, []).append(ev)
             continue
 
-        # Identity-bearing events go to their own issue.
+        # Identity-bearing events go to their own issue AND set the window
+        # so subsequent identity-less events (test_run, code_changed, ...)
+        # land in the right bucket instead of _unscoped.
         if key is not None:
-            k = str(key)
-            buckets.setdefault(k, []).append(ev)
+            ck = canon(str(key))
+            in_window = ck
+            buckets.setdefault(ck, []).append(ev)
             continue
 
         # Identity-less events go to the current window's issue.
@@ -780,6 +827,13 @@ def cmd_migrate(a: argparse.Namespace) -> int:
                 f.write(json.dumps(ev2, ensure_ascii=False, sort_keys=True) + "\n")
         migrated += len(evts)
         print(f"migrate: {key} -> {out_path.name} ({len(evts)} events)")
+        # Same issue, one file: a file named by another spelling of this
+        # issue is superseded by the canonical one just written.
+        for alias in sorted({al for al, c in aliases.items() if c == key} - {key}):
+            stale = trace_path(a.workspace, alias)
+            if stale != out_path and stale.is_file():
+                stale.unlink()
+                print(f"migrate: consolidated split artifact {stale.name} into {out_path.name}")
 
     print(f"migrate: {migrated} events across {len(buckets)} issue(s)")
     return 0
