@@ -25,7 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli, filter_issue_events, _issue_key_of  # noqa: E402
+from gates._lib import Case, GateResult, events_with, has, run_cli  # noqa: E402
 
 GATE_ID = "G1"
 GATE_NAME = "task_type_matches_evidence"
@@ -54,7 +54,6 @@ def infer_task_type(events: list[dict]) -> str:
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     raw = events
-    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     if raw and not events:
         return GateResult(
             gate=GATE_ID, passed=False,

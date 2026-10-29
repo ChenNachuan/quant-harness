@@ -422,9 +422,10 @@ def read_events(workspace: str | Path | None = None,
                 issue_key: str | None = None) -> list[dict]:
     """Read the trace for one issue.
 
-    With *issue_key* the per-issue file is read (``execution_trace_<key>.jsonl``);
-    without it the shared legacy file is used.  Each per-issue file holds only
-    that issue's events, so no post-hoc filtering is needed.
+    With *issue_key* the per-issue file is read
+    (``task/execution_traces/<key>.jsonl``); without it the shared legacy
+    file is used.  Each per-issue file holds only that issue's events, so
+    no post-hoc filtering is needed.
     """
     w = load_writer()
     if trace is not None:
@@ -540,18 +541,6 @@ def _issue_key_of(events: list[dict]) -> str | None:
     return key if key is not None else wb_key
 
 
-def filter_issue_events(events: list[dict], issue_key: str | None = None,
-                         workspace: str | Path | None = None) -> list[dict]:
-    """No-op with per-issue traces.  Each issue's file is already scoped.
-
-    Kept as a pass-through so gates that still call it (to be updated in the
-    next iteration) continue to work.  Per-issue trace files contain only that
-    issue's events, so no post-hoc filtering is needed.
-    """
-    del issue_key, workspace  # per-issue trace: already scoped
-    return list(events)
-
-
 def events_with(events: list[dict], action: str) -> list[dict]:
     return [e for e in events if e.get("action") == action]
 
@@ -627,7 +616,7 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
 
     try:
-        events = read_events(a.workspace, a.trace)
+        events = read_events(a.workspace, a.trace, issue_key=issue_key)
     except Exception as exc:  # noqa: BLE001 - a gate must report, not crash
         print(f"{gid}: cannot read trace: {exc}", file=sys.stderr)
         return 2

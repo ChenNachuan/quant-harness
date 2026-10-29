@@ -122,14 +122,14 @@ def _validate_shape(doc: dict, path: str) -> None:
 # ── evidence lookups (Q4: trace + ctx, never prose) ──────────────────────────
 
 
-def _events(workspace) -> list[dict]:
+def _events(workspace, issue_key: str | None = None) -> list[dict]:
     tools = HARNESS_DIR / "tools"
     if str(tools) not in sys.path:
         sys.path.insert(0, str(tools))
     import trace_writer  # noqa: E402
 
     try:
-        return trace_writer.read_trace(trace_writer.trace_path(workspace))
+        return trace_writer.read_trace(trace_writer.trace_path(workspace, issue_key))
     except Exception:  # noqa: BLE001 - no trace yet is not a contract failure
         return []
 
@@ -410,12 +410,12 @@ def check_constraints(rows, events, meta, ctx, workspace) -> list[str]:
 # ── the check itself ─────────────────────────────────────────────────────────
 
 
-def check_contract(agent: str, phase: str, workspace=None) -> dict:
+def check_contract(agent: str, phase: str, workspace=None, issue_key: str | None = None) -> dict:
     """One phase's requirements, and what is missing."""
     if phase not in ("pre", "post"):
         raise ContractError(f"phase must be pre or post, got {phase!r}")
     doc = load_contract(agent)
-    events = _events(workspace)
+    events = _events(workspace, issue_key)
     meta = _metadata_map(events)
     ctx = _ctx_doc(workspace, events)
 

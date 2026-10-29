@@ -35,7 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, is_int_count, run_cli, filter_issue_events, _issue_key_of  # noqa: E402
+from gates._lib import Case, GateResult, events_with, is_int_count, run_cli  # noqa: E402
 
 GATE_ID = "G14"
 
@@ -182,7 +182,6 @@ def analyse_file(path: Path, root: Path) -> list[str]:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     root = Path(workspace) if workspace else Path.cwd()
     problems: list[str] = []
 

@@ -219,14 +219,14 @@ def trace_path(workspace: str | Path, issue_key: str | None = None) -> Path:
     """Pinned layout. There is no override on purpose.
 
     When *issue_key* is given the trace is per-issue:
-    ``<workspace>/task/execution_trace_<issue_key>.jsonl``.  Without it the
-    shared file is used (legacy, kept for migration).
+    ``<workspace>/task/execution_traces/<issue_key>.jsonl``.  Without it the
+    shared file is used (legacy, kept as read fallback).
     """
     ws = Path(workspace).expanduser().resolve()
     if not ws.is_dir():
         raise TraceError(f"workspace is not a directory: {ws}")
     if issue_key is not None:
-        return ws / "task" / f"execution_trace_{_safe_key(issue_key)}.jsonl"
+        return ws / "task" / "execution_traces" / f"{_safe_key(issue_key)}.jsonl"
     return ws / "task" / "execution_trace.jsonl"
 
 

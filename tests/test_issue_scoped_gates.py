@@ -19,7 +19,6 @@ from gates._lib import (  # noqa: E402
     _ctx_dir,
     _ctx_issue_mapping,
     build,
-    filter_issue_events,
     read_events,
 )
 
@@ -66,7 +65,8 @@ class TestPerIssueTrace(_CtxDocMixin, unittest.TestCase):
     def test_trace_path_per_issue(self):
         from tools.trace_writer import trace_path
         p = trace_path(self._ws, "QUANT-34")
-        self.assertEqual(p.name, "execution_trace_QUANT-34.jsonl")
+        self.assertEqual(p.name, "QUANT-34.jsonl")
+        self.assertEqual(p.parent.name, "execution_traces")
 
     def test_trace_path_sanitises_key(self):
         from tools.trace_writer import trace_path
@@ -94,16 +94,6 @@ class TestPerIssueTrace(_CtxDocMixin, unittest.TestCase):
         events = read_events(self._ws, issue_key="QUANT-34")
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["data"]["issue_key"], "QUANT-34")
-
-    def test_filter_issue_events_is_noop(self):
-        events = build([
-            {"action": "task_started", "actor": "dev", "phase": "M-1",
-             "data": {"issue_key": "AAA-1", "agent": "dev", "role": "dev"}},
-            {"action": "task_started", "actor": "dev", "phase": "M-1",
-             "data": {"issue_key": "BBB-2", "agent": "dev", "role": "dev"}},
-        ])
-        result = filter_issue_events(events, workspace=self._ws)
-        self.assertEqual(len(result), 2, "no-op should return all events")
 
     def test_migrate_partitions_shared_trace(self):
         from tools.trace_writer import trace_path
