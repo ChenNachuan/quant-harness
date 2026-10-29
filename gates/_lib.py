@@ -585,15 +585,9 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
 
     aliases: set[str] = {current_key}
 
-    # context_read.issue_key values (identifier namespace).
-    for e in events:
-        d = e.get("data") or {}
-        if e.get("action") == "context_read":
-            v = d.get("issue_key")
-            if v is not None:
-                aliases.add(str(v))
-
     # Context doc: authoritative UUID↔identifier bridge.
+    # Do NOT harvest context_read.issue_key values — they come from every
+    # issue sharing the trace and would let foreign events pass identity.
     aliases |= bridge
 
     def _identity_matches(d: dict) -> bool:
@@ -602,6 +596,15 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
             if v is not None and str(v) in aliases:
                 return True
         return False
+
+    # Human-authority events carry no issue_key/issue_id and are written
+    # before task_started (prod-approve grant, gate-bypass set).  They must
+    # survive filtering regardless of window position — they authorise the
+    # run, they do not belong to it.
+    HUMAN_AUTHORITY = {"prod_op_approved", "gate_bypass_set", "gate_bypass_cleared"}
+
+    def _is_human_authority(e: dict) -> bool:
+        return e.get("action") in HUMAN_AUTHORITY
 
     if not has_task_start:
         # No boundary available — filter by identity only.
@@ -618,8 +621,15 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
     # ── Window-based filtering with identity check ────────────────────────
     out: list[dict] = []
     in_window = False
+    window_opened = False
     for e in events:
         d = e.get("data") or {}
+
+        # Human-authority events always survive — they authorise the run
+        # from outside it.
+        if _is_human_authority(e):
+            out.append(e)
+            continue
 
         # Track segment boundaries via task_started.  Only the current
         # issue's task_started opens a window and is kept.  Match against
@@ -629,6 +639,7 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
             k = str(d["issue_key"])
             in_window = (k in window_keys)
             if in_window:
+                window_opened = True
                 out.append(e)
             continue
 
@@ -643,6 +654,23 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
         # No identity — keep only inside the current issue's window.
         if in_window:
             out.append(e)
+
+    # Window fallback: when the bridge is unreachable (no ctx doc) and
+    # current_key is a UUID that matches no task_started.issue_key, no window
+    # ever opens.  The trace above would be empty/near-empty — a false green.
+    # Fall back to identity-only filtering so at least identity-bearing events
+    # survive.
+    if not window_opened and not bridge:
+        out = []
+        for e in events:
+            if _is_human_authority(e):
+                out.append(e)
+                continue
+            d = e.get("data") or {}
+            if d.get("issue_key") is not None or d.get("issue_id") is not None:
+                if _identity_matches(d):
+                    out.append(e)
+            # identity-less non-authority events: drop (no window to place them)
 
     return out
 

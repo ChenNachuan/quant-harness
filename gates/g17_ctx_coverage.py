@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
-    events_with,
+    filter_issue_events,
     run_cli,
 )
 
@@ -65,7 +65,9 @@ JUDGED_ACTORS = frozenset(GATE_OWNERS)
 
 def _issue_key_of(events: list[dict]) -> str | None:
     """Which issue this run is for, as the trace itself says."""
-    for e in events_with(events, "task_started"):
+    for e in events:
+        if e.get("action") != "task_started":
+            continue
         d = e.get("data") or {}
         key = d.get("issue_key") or d.get("issue_id")
         if key:
@@ -134,6 +136,7 @@ def has_judgement(doc: dict, actor: str) -> bool:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key, workspace=workspace)
     workers = [e for e in events if e.get("action") in WORK_ACTIONS]
     if not workers:
         return GateResult(
