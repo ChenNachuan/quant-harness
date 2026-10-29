@@ -48,6 +48,7 @@ from gates._lib import (  # noqa: E402
     Case,
     GateResult,
     run_cli,
+    filter_issue_events, _issue_key_of,
 )
 
 GATE_ID = "G28"
@@ -116,6 +117,7 @@ def parse_snapshot(raw) -> tuple[dict[int, list[str]], int] | None:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     del workspace  # the snapshot rides in the trace like every other fact
     problems: list[str] = []
     snapshot = None

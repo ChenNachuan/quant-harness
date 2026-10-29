@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, events_with, has, run_cli, filter_issue_events, _issue_key_of  # noqa: E402
 
 GATE_ID = "G4"
 GATE_NAME = "checklist_completeness"
@@ -44,6 +44,7 @@ COMPLETABLE = set(EVIDENCE_ACTIONS)
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     problems: list[str] = []
 
     for done in events_with(events, "phase_completed"):

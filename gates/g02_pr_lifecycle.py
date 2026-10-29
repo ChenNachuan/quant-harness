@@ -84,10 +84,11 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
         val = str((e.get("data") or {}).get("value", ""))
         low = val.lower()
         # `status_done=done` is the canonical close-out (G24's DONE_FIELDS).
-        # It claims the work is finished — but only after the merge.  A
-        # status_done written before any pr_merged is premature.  Ordering is
-        # by seq; with no seq information, fall back to "any pr_merged exists".
-        if field == "status_done" and low == "done":
+        # G24 treats status_done, status, and issue_status as equivalent
+        # close-out spellings.  A done close-out written before any pr_merged
+        # is premature.  Ordering is by seq; with no seq information, fall
+        # back to "any pr_merged exists".
+        if field in ("status_done", "status", "issue_status") and low == "done":
             wb_seq = e.get("seq")
             wb_seq = wb_seq if isinstance(wb_seq, int) and not isinstance(wb_seq, bool) else None
             merged_before = False

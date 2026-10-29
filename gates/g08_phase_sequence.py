@@ -24,7 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, run_cli, filter_issue_events, _issue_key_of  # noqa: E402
 
 GATE_ID = "G8"
 GATE_NAME = "phase_evidence_sequence"
@@ -52,6 +52,7 @@ EXEMPT = {"M-1", "K1"}
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     present = {e.get("phase") for e in events if e.get("phase") in PHASE_ORDER}
     if not present:
         return GateResult(gate=GATE_ID, passed=True,

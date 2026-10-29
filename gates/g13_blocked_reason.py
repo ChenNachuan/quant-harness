@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, events_with, run_cli, filter_issue_events, _issue_key_of  # noqa: E402
 
 GATE_ID = "G13"
 GATE_NAME = "blocked_reason_substantiated"
@@ -58,6 +58,7 @@ MOODS = ("环境不齐", "跑不动", "有问题", "不太行", "不清楚", "�
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     problems: list[str] = []
     seen = 0
     # Whose claim failed. A single module-level BOUNCE_TARGET sends every

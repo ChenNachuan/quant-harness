@@ -389,10 +389,9 @@ def check_no_open_blocked(events: list[dict], use_gh: bool = True) -> dict:
             "evidence": f"{len(open_ones)} open block(s)" if opened else "no blocks"}
 
 
-def check_loop_iteration(events: list[dict], use_gh: bool = True, workspace=None) -> dict:
+def check_loop_iteration(events: list[dict], use_gh: bool = True, workspace=None, issue_key=None) -> dict:
     del use_gh
-    events = _lib.filter_issue_events(events, issue_key=_lib._issue_key_of(events), workspace=workspace)
-    rounds = _lib.events_with(events, "iteration_completed")
+    events = _lib.filter_issue_events(events, issue_key=issue_key or _lib._issue_key_of(events), workspace=workspace)
     rounds = _lib.events_with(events, "iteration_completed")
     claimed = 0
     for e in rounds:
@@ -569,7 +568,7 @@ def layer2_needed(events: list[dict]) -> bool:
     return bool(_lib.has(events, "code_changed") or _lib.has(events, "pr_created"))
 
 
-def layer2_verdict(events: list[dict], workspace=None) -> dict | None:
+def layer2_verdict(events: list[dict], workspace=None, issue_key=None) -> dict | None:
     """Layer 2's verdict, or None when this run has no AC layer to judge.
 
     A development close-out is graded against its acceptance criteria. The
@@ -582,7 +581,7 @@ def layer2_verdict(events: list[dict], workspace=None) -> dict | None:
     Not development work — an operation, a pure doc change — has no AC layer
     and is not held to one.
     """
-    events = _lib.filter_issue_events(events, issue_key=_lib._issue_key_of(events), workspace=workspace)
+    events = _lib.filter_issue_events(events, issue_key=issue_key or _lib._issue_key_of(events), workspace=workspace)
     if not layer2_needed(events):
         return None
     items: list[dict] = []
@@ -660,7 +659,7 @@ CHECKS = (
 )
 
 
-def run_all(events: list[dict], use_gh: bool = True, workspace=None) -> list[dict]:
+def run_all(events: list[dict], use_gh: bool = True, workspace=None, issue_key=None) -> list[dict]:
     """Run every hard check and attach the routing to each result.
 
     A failure that carries `bounce_to` and `reject_reason` can be acted on by
@@ -670,11 +669,14 @@ def run_all(events: list[dict], use_gh: bool = True, workspace=None) -> list[dic
     a run that never had an MR produces noise, and noise is what trains people
     to ignore the output.
     """
-    events = _lib.filter_issue_events(events, issue_key=_lib._issue_key_of(events), workspace=workspace)
+    events = _lib.filter_issue_events(events, issue_key=issue_key or _lib._issue_key_of(events), workspace=workspace)
     skip = TASK_TYPE_SKIP.get(_infer_task_type(events), set())
     out = []
     for c in CHECKS:
-        r = c(events, use_gh)
+        if c is check_loop_iteration:
+            r = c(events, use_gh, workspace=workspace, issue_key=issue_key)
+        else:
+            r = c(events, use_gh)
         name = r.get("name", "")
         route = HARD_GATE_TO_BOUNCE.get(name, {})
         if route:

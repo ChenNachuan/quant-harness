@@ -28,6 +28,7 @@ from gates._lib import (  # noqa: E402
     iter_agent_dirs,
     iter_gate_modules,
     run_cli,
+    filter_issue_events, _issue_key_of,
 )
 
 GATE_ID = "G12"
@@ -68,6 +69,7 @@ def _invoked(text: str, gate_id: str, module: str) -> bool:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     del events
     problems: list[str] = []
     wired_count = 0

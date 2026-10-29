@@ -743,5 +743,152 @@ class TestRunCliSignatureRegression(unittest.TestCase):
                                  f"{stem}: TypeError in output\n{buf.getvalue()}")
 
 
+class TestAllGatesFilterIssueEvents(_CtxDocMixin, unittest.TestCase):
+    """Second-opinion mandatory: every gate must scope events to the current
+    issue.  The test verifies that foreign events are dropped by asserting
+    the gate's *view* changes: with the foreign events visible the gate
+    reaches one verdict, with them filtered it reaches another."""
+
+    def _events(self, raw):
+        return build(raw)
+
+    def _check_gate(self, stem, events, issue_key="QUANT-34"):
+        import importlib
+        mod = importlib.import_module(f"gates.{stem}")
+        return mod.check(events, workspace=self._ws, issue_key=issue_key)
+
+    def _filtered_len(self, events, issue_key="QUANT-34"):
+        return len(filter_issue_events(events, issue_key=issue_key, workspace=self._ws))
+
+    def test_filter_drops_foreign_events(self):
+        """The core invariant: events in another issue's window are dropped."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "test_run", "actor": "dev", "phase": "P3",
+             "data": {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                      "test_count": 1, "failed_count": 0}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "code_changed", "actor": "dev", "phase": "P2",
+             "data": {"files": ["a.py"], "diff_stat": {"additions": 1, "deletions": 0}}},
+        ])
+        self.assertEqual(self._filtered_len(events), 2,
+                         "QUANT-30 window events must be dropped")
+
+    def test_g19_second_opinion_is_per_issue(self):
+        """G19 HIGH: foreign ocr verdict must not serve as this issue's
+        second opinion.  Current has review; foreign has ocr.  Filtered →
+        G19 sees only review → no independent second → fails."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "review_verdict", "actor": "review", "phase": "P4",
+             "data": {"verdict": "approved", "reviewer": "review",
+                      "findings_count": 0, "must_fix_count": 0}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "review_verdict", "actor": "ocr", "phase": "P4",
+             "data": {"verdict": "approved", "reviewer": "ocr",
+                      "findings_count": 0, "must_fix_count": 0}},
+        ])
+        result = self._check_gate("g19_thirdparty_review", events)
+        self.assertFalse(result.passed,
+                         "foreign ocr verdict must not satisfy G19 second opinion")
+
+    def test_g24_merge_is_per_issue(self):
+        """G24 HIGH: foreign pr_merged must not count.  Current has only
+        code_changed; foreign has pr_merged + status_done.  Filtered →
+        G24 sees no merge → passes vacuously (no merge to close out)."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "code_changed", "actor": "dev", "phase": "P2",
+             "data": {"files": ["a.py"], "diff_stat": {"additions": 1, "deletions": 0}}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "pr_merged", "actor": "orchestrator", "phase": "P7",
+             "data": {"url": "https://x/pr/1", "merge_commit_sha": "abc"}},
+            {"action": "writeback", "actor": "orchestrator", "phase": "P7",
+             "data": {"field": "status_done", "value": "done", "target": "m",
+                      "issue_id": "uuid-30"}},
+        ])
+        result = self._check_gate("g24_finalize_monopoly", events)
+        self.assertTrue(result.passed,
+                        "foreign merge must not leak into G24")
+
+    def test_g25_plan_is_per_issue(self):
+        """G25 HIGH: foreign plan_finalized must not make a skipped plan
+        look planned.  Current has a worker handoff but no plan; foreign has
+        plan_finalized.  Filtered → G25 sees no plan → fails."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "handoff_enqueued", "actor": "orchestrator", "phase": "M-1",
+             "data": {"next_agent": "dev", "task": "implement"}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "plan_finalized", "actor": "plan", "phase": "P1",
+             "data": {"path": "task/plan.md", "ac_count": 1}},
+        ])
+        result = self._check_gate("g25_plan_before_work", events)
+        self.assertFalse(result.passed,
+                         "foreign plan_finalized must not satisfy G25")
+
+    def test_g27_branch_cleanup_is_per_issue(self):
+        """G27 HIGH: foreign pr_merged must not fail this issue for missing
+        branch_deleted.  Current has test_run only; foreign has pr_merged."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "test_run", "actor": "dev", "phase": "P3",
+             "data": {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                      "test_count": 1, "failed_count": 0}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "pr_merged", "actor": "orchestrator", "phase": "P7",
+             "data": {"url": "https://x/pr/1", "merge_commit_sha": "abc"}},
+        ])
+        result = self._check_gate("g27_branch_cleaned", events)
+        self.assertTrue(result.passed,
+                        "foreign pr_merged must not fail G27")
+
+    def test_g29_description_settlement_is_per_issue(self):
+        """G29 HIGH: foreign writeback must not settle this issue's
+        plan description gate.  Current has plan_finalized only."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "plan_finalized", "actor": "plan", "phase": "P1",
+             "data": {"path": "task/plan.md", "ac_count": 1}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "writeback", "actor": "dev", "phase": "P7",
+             "data": {"field": "description_backfill", "value": "filled",
+                      "target": "m", "issue_id": "uuid-30"}},
+        ])
+        result = self._check_gate("g29_plan_description_settled", events)
+        self.assertFalse(result.passed,
+                         "foreign writeback must not settle G29")
+
+    def test_g18_approval_is_per_issue(self):
+        """G18 HIGH: foreign prod_op_approved must not authorise this
+        issue's operation."""
+        events = self._events([
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"action": "prod_op_executed", "actor": "dev", "phase": "P7",
+             "data": {"op": "prod_merge"}},
+            {"action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-30", "agent": "dev", "role": "dev"}},
+            {"action": "prod_op_approved", "actor": "human", "phase": "M-1",
+             "data": {"op": "prod_merge", "approved_by": "human",
+                      "expires_at": "2099-12-31"}},
+        ])
+        result = self._check_gate("g18_prod_op_approval", events)
+        self.assertFalse(result.passed,
+                         "foreign prod_op_approved must not authorise G18")
+
+
 if __name__ == "__main__":
     unittest.main()

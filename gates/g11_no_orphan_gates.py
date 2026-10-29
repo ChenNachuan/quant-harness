@@ -41,6 +41,7 @@ from gates._lib import (  # noqa: E402
     iter_agent_dirs,
     iter_gate_modules,
     run_cli,
+    filter_issue_events, _issue_key_of,
 )
 
 GATE_ID = "G11"
@@ -113,6 +114,7 @@ def find_bounce_problems(mods) -> list[str]:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     del events  # this gate inspects the harness, not a run
     today = _dt.date.today().isoformat()
     problems: list[str] = []

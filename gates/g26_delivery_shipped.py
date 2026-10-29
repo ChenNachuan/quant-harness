@@ -32,6 +32,7 @@ from gates._lib import (  # noqa: E402
     Case,
     GateResult,
     run_cli,
+    filter_issue_events, _issue_key_of,
 )
 
 GATE_ID = "G26"
@@ -52,6 +53,7 @@ def _files(e: dict) -> list[str]:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     del workspace  # decides from the trace alone
     problems: list[str] = []
 

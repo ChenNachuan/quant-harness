@@ -149,7 +149,7 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
             detail={"actors": []},
         )
 
-    doc = _find_ctx(workspace, events)
+    doc = _find_ctx(workspace, events, issue_key=issue_key)
     if doc is None:
         # No context file reachable is not the same as one with no judgement
         # in it. Say which it was rather than failing on a missing path.

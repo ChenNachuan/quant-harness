@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from gates._lib import Case, GateResult, events_with, has, run_cli  # noqa: E402
+from gates._lib import Case, GateResult, events_with, has, run_cli, filter_issue_events, _issue_key_of  # noqa: E402
 
 GATE_ID = "G9"
 GATE_NAME = "plan_matches_diff"
@@ -53,6 +53,7 @@ def declared_files(plan_text: str) -> list[str]:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     plans = events_with(events, "plan_drafted")
     changes = events_with(events, "code_changed")
     if not plans or not changes:
