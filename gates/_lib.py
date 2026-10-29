@@ -417,13 +417,21 @@ def load_writer():
     return trace_writer
 
 
-def read_events(workspace: str | Path | None = None, trace: str | Path | None = None) -> list[dict]:
+def read_events(workspace: str | Path | None = None,
+                trace: str | Path | None = None,
+                issue_key: str | None = None) -> list[dict]:
+    """Read the trace for one issue.
+
+    With *issue_key* the per-issue file is read (``execution_trace_<key>.jsonl``);
+    without it the shared legacy file is used.  Each per-issue file holds only
+    that issue's events, so no post-hoc filtering is needed.
+    """
     w = load_writer()
     if trace is not None:
         return w.read_trace(Path(trace))
     if workspace is None:
         return []
-    return w.read_trace(w.trace_path(workspace))
+    return w.read_trace(w.trace_path(workspace, issue_key))
 
 
 def _assembly_roots() -> list[Path]:
@@ -534,137 +542,14 @@ def _issue_key_of(events: list[dict]) -> str | None:
 
 def filter_issue_events(events: list[dict], issue_key: str | None = None,
                          workspace: str | Path | None = None) -> list[dict]:
-    """Scope a shared trace to one issue's slice of it.
+    """No-op with per-issue traces.  Each issue's file is already scoped.
 
-    A workspace holds one trace file for every issue that ran in it. An
-    unscoped gate grades the current issue against every historical event —
-    the same wrong-answer-sheet failure ``_ctx_doc`` documents.  This narrows
-    the event list to the current issue.
-
-    Production spells issue identity in two namespaces: ``task_started.issue_key``
-    is the identifier (``QUANT-34``) while ``writeback.issue_id`` is the UUID
-    (``01a17010-…``).  A single ``current_key`` cannot match both, so the
-    filter bridges the gap with an alias set (same idea as ``g17._matches``):
-
-    - ``context_read.issue_key`` values (identifier namespace).
-    - The issue's context document, which carries both ``issue.key`` and
-      ``issue.id`` — the authoritative UUID↔identifier bridge.
-
-    Events with identity (``issue_key`` or ``issue_id``) are kept only when
-    they match the alias set — both inside and outside the window.  A foreign
-    writeback naming another issue must not leak into the rollup even when it
-    falls inside the current segment.  Events without identity
-    (iteration_completed, pr_created, …) are kept only inside the window.
-
-    Callers should pass *issue_key* explicitly (plumbed from the gate main).
-    When it is None the latest ``task_started.issue_key`` is used — the run's
-    own claim about which issue it is on.  With no ``task_started`` the latest
-    ``writeback.issue_id`` is used; without even that the events are returned
-    unchanged.
+    Kept as a pass-through so gates that still call it (to be updated in the
+    next iteration) continue to work.  Per-issue trace files contain only that
+    issue's events, so no post-hoc filtering is needed.
     """
-    if not events:
-        return list(events)
-
-    # Determine current_key: explicit parameter, then trace-derived.
-    current_key = issue_key
-    if current_key is None:
-        current_key = _issue_key_of(events)
-
-    if current_key is None:
-        return list(events)
-
-    # ── Build alias set: the UUID↔identifier bridge ───────────────────────
-    # The bridge's two spellings (key + UUID from the context doc) are what
-    # the *window* predicate matches against — not the raw current_key string
-    # (a UUID --issue would never open a window for task_started.issue_key)
-    # and not the full alias set (context_read values are not window anchors).
-    bridge = _ctx_issue_mapping(current_key, workspace)
-    window_keys: set[str] = {current_key} | bridge
-
-    aliases: set[str] = {current_key}
-
-    # Context doc: authoritative UUID↔identifier bridge.
-    # Do NOT harvest context_read.issue_key values — they come from every
-    # issue sharing the trace and would let foreign events pass identity.
-    aliases |= bridge
-
-    def _identity_matches(d: dict) -> bool:
-        for fld in ("issue_key", "issue_id"):
-            v = d.get(fld)
-            if v is not None and str(v) in aliases:
-                return True
-        return False
-
-    # Human-authority events carry no issue_key/issue_id and are written
-    # before task_started (prod-approve grant, gate-bypass set).  They must
-    # survive filtering regardless of window position — they authorise the
-    # run, they do not belong to it.  Only the identity-less form is exempt;
-    # an identity-bearing one falls through to the identity check below.
-    HUMAN_AUTHORITY = {"prod_op_approved", "gate_bypass_set", "gate_bypass_cleared"}
-
-    def _is_human_authority(e: dict) -> bool:
-        return e.get("action") in HUMAN_AUTHORITY
-
-    def _identity_less(e: dict) -> bool:
-        d = e.get("data") or {}
-        return d.get("issue_key") is None and d.get("issue_id") is None
-
-    # ── Window-based filtering with identity check ────────────────────────
-    out: list[dict] = []
-    in_window = False
-    window_opened = False
-    for e in events:
-        d = e.get("data") or {}
-
-        # Identity-less human-authority events always survive — they
-        # authorise the run from outside it.
-        if _is_human_authority(e) and _identity_less(e):
-            out.append(e)
-            continue
-
-        # Track segment boundaries via task_started.  Only the current
-        # issue's task_started opens a window and is kept.  Match against
-        # the bridge's two spellings so --issue <UUID> still opens a window
-        # for task_started.issue_key="QUANT-34".
-        if e.get("action") == "task_started" and d.get("issue_key"):
-            k = str(d["issue_key"])
-            in_window = (k in window_keys)
-            if in_window:
-                window_opened = True
-                out.append(e)
-            continue
-
-        if d.get("issue_key") is not None or d.get("issue_id") is not None:
-            # Identity match against alias set — both inside and outside
-            # the window.  A foreign writeback naming another issue must
-            # not leak into the rollup even in the current segment.
-            if _identity_matches(d):
-                out.append(e)
-            continue
-
-        # No identity — keep only inside the current issue's window.
-        if in_window:
-            out.append(e)
-
-    # Fallback: when no task_started for the current issue opened a window
-    # (other issues' task_started are the only boundaries, or current_key
-    # matches none), there is no honest boundary.  Keep identity-less events
-    # rather than emitting a partial slice — same rule as the no-task_started
-    # path.  Identity-bearing events are still checked against the alias set.
-    if not window_opened:
-        out = []
-        for e in events:
-            if _is_human_authority(e) and _identity_less(e):
-                out.append(e)
-                continue
-            d = e.get("data") or {}
-            if d.get("issue_key") is not None or d.get("issue_id") is not None:
-                if _identity_matches(d):
-                    out.append(e)
-            else:
-                out.append(e)  # no identity, no boundary — keep
-
-    return out
+    del issue_key, workspace  # per-issue trace: already scoped
+    return list(events)
 
 
 def events_with(events: list[dict], action: str) -> list[dict]:
