@@ -418,6 +418,37 @@ class TestMigrateMixedIdentity(unittest.TestCase):
         self.assertEqual(actions.count("code_changed"), 1)
         self.assertEqual(actions.count("writeback"), 1)
 
+    def test_migrate_sorts_by_ts_before_renumbering(self):
+        """Merged events must be sorted by ts before seq renumbering so
+        seq reflects chronological order (G2/G18 compare seq as time)."""
+        self._write_shared([
+            {"ts": "2026-01-01T10:00:00Z",
+             "action": "task_started", "actor": "dev", "phase": "M-1",
+             "data": {"issue_key": "QUANT-34", "agent": "dev", "role": "dev"}},
+            {"ts": "2026-01-01T10:05:00Z",
+             "action": "code_changed", "actor": "dev", "phase": "P2",
+             "data": {"files": "a.py", "diff_stat": "1 +0"}},
+        ])
+        self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
+        traces = self._ws / "task" / "execution_traces"
+        # Simulate a post-migration event with EARLIER ts written directly.
+        early = {"ts": "2026-01-01T09:00:00Z",
+                 "action": "review_verdict", "actor": "review", "phase": "P6",
+                 "data": {"verdict": "pass", "comment_id": "c-early"}}
+        with (traces / "QUANT-34.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(early, ensure_ascii=False) + "\n")
+        # Re-migrate: events must be sorted by ts (early event first)
+        self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
+        events = read_trace(traces / "QUANT-34.jsonl")
+        self.assertEqual(len(events), 3)
+        # Sort order: review_verdict (09:00) → task_started (10:00) → code_changed (10:05)
+        self.assertEqual(events[0]["action"], "review_verdict")
+        self.assertEqual(events[0]["seq"], 1)
+        self.assertEqual(events[1]["action"], "task_started")
+        self.assertEqual(events[1]["seq"], 2)
+        self.assertEqual(events[2]["action"], "code_changed")
+        self.assertEqual(events[2]["seq"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

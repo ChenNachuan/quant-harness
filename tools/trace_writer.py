@@ -836,6 +836,10 @@ def cmd_migrate(a: argparse.Namespace) -> int:
             if fp not in seen:
                 seen.add(fp)
                 merged.append(ev)
+        # Stable-sort by ts so seq reflects chronological order (the
+        # contract G2/G18 rely on).  Python's sort is stable, so events
+        # with identical ts keep their insertion order.
+        merged.sort(key=lambda e: str(e.get("ts") or ""))
         # Write with per-issue seq (1..N within the bucket).
         with open(out_path, "w", encoding="utf-8") as f:
             for i, ev in enumerate(merged, 1):

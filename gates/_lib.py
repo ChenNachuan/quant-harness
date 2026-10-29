@@ -427,6 +427,67 @@ def load_writer():
     return trace_writer
 
 
+def _sweep_shared_for_issue(shared_events: list[dict],
+                            canon: str, raw: str,
+                            workspace=None) -> list[dict]:
+    """Collect shared-trace events belonging to one issue.
+
+    The shared file accumulates events from every issue and from before the
+    per-issue split.  Three kinds belong to a per-issue read:
+
+    * events whose identity (``data.issue_key`` / ``data.issue_id``)
+      canonicalises to this issue;
+    * authority events (human approvals, bypasses) — no issue identity, but
+      every issue's gates need them;
+    * identity-less events (``test_run``, ``code_changed``, …) that fall
+      inside this issue's window boundaries (``task_started`` … next
+      ``task_started``).
+    """
+    w = load_writer()
+    aliases = _ctx_alias_map(workspace)
+    targets = {canon, raw}
+
+    def _canon(key: str) -> str:
+        return aliases.get(key, key)
+
+    result: list[dict] = []
+    in_window = False
+
+    for ev in shared_events:
+        d = ev.get("data") or {}
+        action = ev.get("action")
+
+        # task_started opens a window for its issue.
+        if action == "task_started" and d.get("issue_key"):
+            ek = _canon(str(d["issue_key"]))
+            in_window = ek in targets
+            if in_window:
+                result.append(ev)
+            continue
+
+        # Identity-bearing events: match by canonicalised identity.
+        key = d.get("issue_key") or d.get("issue_id")
+        if key is not None:
+            ck = _canon(str(key))
+            if ck in targets:
+                result.append(ev)
+                in_window = True   # identity sets the window too
+            else:
+                in_window = False  # a different issue's window
+            continue
+
+        # Authority events: no identity but always relevant.
+        if action in AUTHORITY_ACTIONS:
+            result.append(ev)
+            continue
+
+        # Identity-less events: include if inside this issue's window.
+        if in_window:
+            result.append(ev)
+
+    return result
+
+
 def read_events(workspace: str | Path | None = None,
                 trace: str | Path | None = None,
                 issue_key: str | None = None) -> list[dict]:
@@ -438,6 +499,11 @@ def read_events(workspace: str | Path | None = None,
     no post-hoc filtering is needed.  The lookup is bridged: one issue has
     two identity spellings (identifier and UUID) but one file, so either
     spelling resolves to it.
+
+    Events from the shared file that belong to this issue — by identity,
+    by authority, or by window boundaries — are swept in and merged.  The
+    merged result is stable-sorted by ``ts`` and renumbered so that ``seq``
+    reflects chronological order (the contract G2/G18 rely on).
     """
     w = load_writer()
     if trace is not None:
@@ -454,21 +520,35 @@ def read_events(workspace: str | Path | None = None,
         if path.is_file():
             per_issue = w.read_trace(path)
             break
-    # Authority events (human approvals, bypasses) carry no issue identity
-    # and land in shared.  Merge them into every per-issue read so G18 and
-    # apply_bypass can see them regardless of which file the rest of the
-    # evidence lives in.
     shared = w.trace_path(workspace)
     if shared.is_file():
         shared_events = w.read_trace(shared)
+        swept = _sweep_shared_for_issue(shared_events, canon, raw, workspace)
         if per_issue:
-            authority = [e for e in shared_events
-                         if e.get("action") in AUTHORITY_ACTIONS]
-            if authority:
-                return per_issue + authority
-            return per_issue
-        # No per-issue file yet: fall back to the shared legacy file so a
-        # run that predates the split is still graded rather than empty.
+            # Dedup by content fingerprint (excluding seq) then sort by ts
+            # so seq ordering reflects chronological order.
+            seen: set[str] = set()
+            merged: list[dict] = []
+            for ev in per_issue + swept:
+                fp = json.dumps(
+                    {k: v for k, v in ev.items() if k != "seq"},
+                    sort_keys=True, ensure_ascii=False,
+                )
+                if fp not in seen:
+                    seen.add(fp)
+                    merged.append(ev)
+            merged.sort(key=lambda e: str(e.get("ts") or ""))
+            for i, ev in enumerate(merged, 1):
+                ev["seq"] = i
+            return merged
+        # No per-issue file yet: swept events are all we have.
+        if swept:
+            swept.sort(key=lambda e: str(e.get("ts") or ""))
+            for i, ev in enumerate(swept, 1):
+                ev["seq"] = i
+            return swept
+        # Nothing matched: fall back to the whole shared trace so a run
+        # that predates the split is still graded rather than empty.
         return shared_events
     return per_issue
 

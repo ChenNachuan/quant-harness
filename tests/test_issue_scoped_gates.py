@@ -700,6 +700,98 @@ class TestPerIssuePipeline(_CtxDocMixin, unittest.TestCase):
                       "authority events from shared must be visible")
         self.assertEqual(len(events), 4)
 
+    def test_read_events_sweeps_identity_from_shared(self):
+        """Events with identity in shared (data.issue_key/issue_id) must be
+        swept into per-issue reads even when a per-issue file exists."""
+        from tools.trace_writer import emit_event, trace_path
+        # Per-issue file: one event
+        emit_event(self._ws, "M-1", "dev", "task_started",
+                   {"issue_key": "AAA-1", "agent": "dev", "role": "dev"},
+                   issue_key="AAA-1")
+        # Shared: identity-bearing event for AAA-1 + one for BBB-2
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        with shared.open("w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 1, "ts": "2026-01-01T10:00:00Z",
+                                "action": "writeback", "actor": "dev", "phase": "P7",
+                                "data": {"field": "pr_url", "value": "https://x/pr/1",
+                                         "target": "multica", "issue_id": "AAA-1"}}) + "\n")
+            f.write(json.dumps({"seq": 2, "ts": "2026-01-01T11:00:00Z",
+                                "action": "writeback", "actor": "dev", "phase": "P7",
+                                "data": {"field": "pr_url", "value": "https://x/pr/2",
+                                         "target": "multica", "issue_id": "BBB-2"}}) + "\n")
+        events = read_events(self._ws, issue_key="AAA-1")
+        actions = [e["action"] for e in events]
+        # Should see: task_started (from per-issue) + writeback for AAA-1 (swept)
+        self.assertEqual(len(events), 2,
+                         "AAA-1 sees its own events from per-issue + shared")
+        self.assertIn("writeback", actions,
+                      "identity-bearing shared events must be swept in")
+        # Should NOT see BBB-2's event
+        for e in events:
+            if e["action"] == "writeback":
+                self.assertEqual(e["data"].get("issue_id"), "AAA-1")
+
+    def test_read_events_sweeps_window_from_shared(self):
+        """Identity-less events in shared (test_run, code_changed) within
+        this issue's window must be swept into per-issue reads."""
+        from tools.trace_writer import trace_path
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        with shared.open("w", encoding="utf-8") as f:
+            # task_started opens window for AAA-1
+            f.write(json.dumps({"seq": 1, "ts": "2026-01-01T10:00:00Z",
+                                "action": "task_started", "actor": "dev", "phase": "M-1",
+                                "data": {"issue_key": "AAA-1", "agent": "dev", "role": "dev"}}) + "\n")
+            # Identity-less event inside window
+            f.write(json.dumps({"seq": 2, "ts": "2026-01-01T10:01:00Z",
+                                "action": "test_run", "actor": "dev", "phase": "P3",
+                                "data": {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                                         "test_count": 1, "failed_count": 0}}) + "\n")
+            # Another issue's task_started closes AAA-1's window
+            f.write(json.dumps({"seq": 3, "ts": "2026-01-01T11:00:00Z",
+                                "action": "task_started", "actor": "dev", "phase": "M-1",
+                                "data": {"issue_key": "BBB-2", "agent": "dev", "role": "dev"}}) + "\n")
+            # Identity-less event in BBB-2's window — NOT AAA-1's
+            f.write(json.dumps({"seq": 4, "ts": "2026-01-01T11:01:00Z",
+                                "action": "code_changed", "actor": "dev", "phase": "P2",
+                                "data": {"files": "x.py", "diff_stat": "1 +1"}}) + "\n")
+        events = read_events(self._ws, issue_key="AAA-1")
+        actions = [e["action"] for e in events]
+        self.assertIn("test_run", actions,
+                      "identity-less events in window must be swept in")
+        self.assertNotIn("code_changed", actions,
+                         "events from another issue's window must not appear")
+        self.assertIn("task_started", actions)
+        self.assertEqual(len(events), 2)
+
+    def test_read_events_sorts_by_ts(self):
+        """Merged per-issue + shared events must be sorted by ts so seq
+        reflects chronological order (G2/G18 compare seq as time)."""
+        from tools.trace_writer import emit_event, trace_path
+        # Per-issue file: event with LATE ts (emitted post-migration)
+        emit_event(self._ws, "P2", "dev", "code_changed",
+                   {"files": "x.py", "diff_stat": "1 +1"},
+                   issue_key="AAA-1")
+        # Shared: event with EARLY ts (authority event)
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        with shared.open("w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 1, "ts": "2020-01-01T00:00:00Z",
+                                "action": "prod_op_approved", "actor": "human", "phase": "P0",
+                                "data": {"operation": "backfill", "by": "human", "reason": "ok",
+                                         "ticket": "T-1", "expires_at": "2026-12-31"}}) + "\n")
+        events = read_events(self._ws, issue_key="AAA-1")
+        self.assertEqual(len(events), 2)
+        # prod_op_approved has ts 2020, code_changed has ts now (2026+)
+        # Sorted by ts: prod_op_approved first
+        self.assertEqual(events[0]["action"], "prod_op_approved",
+                         "earlier ts must sort first")
+        self.assertEqual(events[1]["action"], "code_changed")
+        # Seq renumbered chronologically: 1 for earliest, 2 for latest
+        self.assertEqual(events[0]["seq"], 1)
+        self.assertEqual(events[1]["seq"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
