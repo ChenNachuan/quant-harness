@@ -60,7 +60,7 @@ def _who(e: dict) -> str:
     return str(e.get("actor") or "")
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     problems: list[str] = []
 

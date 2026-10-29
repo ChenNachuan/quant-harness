@@ -88,7 +88,7 @@ def _assignments(events: list[dict]):
     return chosen[1], problems
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     tasks, read_problems = _assignments(events)
     problems: list[str] = list(read_problems)

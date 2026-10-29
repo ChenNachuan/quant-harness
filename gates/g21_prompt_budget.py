@@ -81,7 +81,7 @@ def find_over_budget(prefix_dir=None, agents_dir=None) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None, roles=None,
+def check(events: list[dict], workspace=None, issue_key=None, roles=None,
           prefix_dir=None, agents_dir=None) -> GateResult:
     del events, workspace  # this gate inspects the harness, not a run
     # `roles`, `prefix_dir` and `agents_dir` are test seams; live runs

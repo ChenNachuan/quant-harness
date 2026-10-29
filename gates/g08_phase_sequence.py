@@ -51,7 +51,7 @@ PHASE_REQUIREMENTS: dict[str, tuple[str, ...]] = {
 EXEMPT = {"M-1", "K1"}
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     present = {e.get("phase") for e in events if e.get("phase") in PHASE_ORDER}
     if not present:
         return GateResult(gate=GATE_ID, passed=True,

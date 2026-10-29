@@ -15,6 +15,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from gates._lib import (  # noqa: E402
     GATE_DIR,
+    GateResult,
     _ctx_dir,
     _ctx_issue_mapping,
     build,
@@ -682,6 +683,64 @@ class TestCtxDirAssemblyRoot(unittest.TestCase):
                     self.assertEqual(_ctx_dir(), ctx)
                     self.assertEqual(_ctx_issue_mapping("QUANT-34"),
                                      {"QUANT-34", "uuid-34"})
+
+
+class TestRunCliSignatureRegression(unittest.TestCase):
+    """QUANT-34 regression: run_cli passes issue_key= to every gate's check().
+    A gate that does not accept it raises TypeError at line 731 of _lib.
+    This test calls check() with the run_cli signature on every gate module."""
+
+    # All 29 gate modules by file stem.
+    GATE_STEMS = [
+        "g01_task_type", "g02_pr_lifecycle", "g03_metadata_writeback",
+        "g04_checklist_completeness", "g05_loop_breaker", "g06_ac_completeness",
+        "g07_verdict_external", "g08_phase_sequence", "g09_plan_vs_diff",
+        "g10_pr_target", "g11_no_orphan_gates", "g12_gates_wired",
+        "g13_blocked_reason", "g14_test_authenticity", "g15_finalize_hard",
+        "g16_plan_feasibility", "g17_ctx_coverage", "g18_prod_op_approval",
+        "g19_thirdparty_review", "g20_dispatch_mention", "g21_prompt_budget",
+        "g22_contract_wired", "g23_assignment_dispatched",
+        "g24_finalize_monopoly", "g25_plan_before_work", "g26_delivery_shipped",
+        "g27_branch_cleaned", "g28_roadmap_advanced", "g29_plan_description_settled",
+    ]
+
+    def _load(self, stem):
+        import importlib
+        return importlib.import_module(f"gates.{stem}")
+
+    def test_all_gates_accept_issue_key_kwarg(self):
+        """run_cli calls check(events, workspace, issue_key=...). Every gate
+        must accept that signature or the CLI crashes with TypeError."""
+        events = build([])
+        for stem in self.GATE_STEMS:
+            with self.subTest(gate=stem):
+                mod = self._load(stem)
+                # This is exactly the call run_cli makes at _lib.py:731.
+                result = mod.check(events, workspace=None, issue_key=None)
+                self.assertIsInstance(result, GateResult,
+                                      f"{stem}.check returned {type(result).__name__}")
+
+    def test_run_cli_no_typeerror_on_all_gates(self):
+        """End-to-end: invoke run_cli with --trace on every gate. The gate
+        must exit cleanly (0 or 1), not crash with TypeError."""
+        import io
+        import contextlib
+        from gates._lib import run_cli
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        trace = tmp / "trace.jsonl"
+        trace.write_text("[]\n", encoding="utf-8")
+        for stem in self.GATE_STEMS:
+            with self.subTest(gate=stem):
+                mod = self._load(stem)
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), \
+                     contextlib.redirect_stderr(buf):
+                    rc = run_cli(mod, ["--trace", str(trace)])
+                self.assertIn(rc, (0, 1, 2),
+                              f"{stem}: run_cli returned {rc}\n{buf.getvalue()}")
+                self.assertNotIn("TypeError", buf.getvalue(),
+                                 f"{stem}: TypeError in output\n{buf.getvalue()}")
 
 
 if __name__ == "__main__":

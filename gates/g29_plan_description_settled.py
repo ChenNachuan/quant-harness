@@ -105,7 +105,7 @@ def _committed(events: list[dict]) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     commitments = _committed(events)
     if not commitments:
         # Nothing to enforce. A run that never planned is G25's refusal, not

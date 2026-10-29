@@ -133,7 +133,7 @@ def has_judgement(doc: dict, actor: str) -> bool:
     return False
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     workers = [e for e in events if e.get("action") in WORK_ACTIONS]
     if not workers:
         return GateResult(

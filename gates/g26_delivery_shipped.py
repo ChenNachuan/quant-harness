@@ -51,7 +51,7 @@ def _files(e: dict) -> list[str]:
     return [str(f) for f in raw] if isinstance(raw, list) else [str(raw)]
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     problems: list[str] = []
 

@@ -34,7 +34,7 @@ GATE_STOPS = "a close-out that any of the seven objective checks would refuse"
 BOUNCE_TARGET = "finalize"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     from gates import finalize  # local import: finalize pulls in gh shelling
 
     results = finalize.run_all(events, use_gh=False)

@@ -112,7 +112,7 @@ def find_bounce_problems(mods) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del events  # this gate inspects the harness, not a run
     today = _dt.date.today().isoformat()
     problems: list[str] = []

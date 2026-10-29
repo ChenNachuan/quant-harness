@@ -112,7 +112,7 @@ def _source_of(e: dict) -> str:
     return str(d.get("reviewer") or d.get("source") or e.get("actor") or "")
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     reviews = _verdict_events(events)
     if not reviews:

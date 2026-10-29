@@ -203,7 +203,7 @@ def core_prefix_text() -> str:
         return ""
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del events, workspace  # inspects the harness, not a run
     dirs = list(iter_agent_dirs())
     problems = find_unwired(dirs, assemble_prompt, core_prefix_text())

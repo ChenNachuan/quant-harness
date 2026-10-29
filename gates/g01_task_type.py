@@ -52,7 +52,7 @@ def infer_task_type(events: list[dict]) -> str:
     return "unknown"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     task_type = infer_task_type(events)
     problems: list[str] = []
 

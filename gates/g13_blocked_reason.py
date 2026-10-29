@@ -57,7 +57,7 @@ MIN_EVIDENCE = 20
 MOODS = ("环境不齐", "跑不动", "有问题", "不太行", "不清楚", "暂无", "n/a", "todo", "skip")
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     problems: list[str] = []
     seen = 0
     # Whose claim failed. A single module-level BOUNCE_TARGET sends every

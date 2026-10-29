@@ -115,7 +115,7 @@ def parse_snapshot(raw) -> tuple[dict[int, list[str]], int] | None:
     return stages, known
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # the snapshot rides in the trace like every other fact
     problems: list[str] = []
     snapshot = None
