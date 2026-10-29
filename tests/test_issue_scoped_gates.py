@@ -661,6 +661,45 @@ class TestPerIssuePipeline(_CtxDocMixin, unittest.TestCase):
         events = read_events(self._ws)
         self.assertEqual(len(events), 1)
 
+    def test_read_events_merges_authority_from_shared(self):
+        """Authority events (prod_op/gate_bypass) have no issue identity and
+        land in shared.  read_events must merge them into per-issue reads so
+        G18 and apply_bypass can see them."""
+        from tools.trace_writer import emit_event, trace_path
+        # Per-issue file: normal evidence
+        emit_event(self._ws, "M-1", "dev", "task_started",
+                   {"issue_key": "AAA-1", "agent": "dev", "role": "dev"},
+                   issue_key="AAA-1")
+        emit_event(self._ws, "P3", "dev", "test_run",
+                   {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                    "test_count": 1, "failed_count": 0},
+                   issue_key="AAA-1")
+        # Authority events in shared (no issue identity)
+        shared = trace_path(self._ws)
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        auth = [
+            {"seq": 1, "action": "prod_op_approved", "actor": "human",
+             "phase": "P0",
+             "data": {"operation": "backfill", "by": "human", "reason": "ok",
+                      "ticket": "T-1", "expires_at": "2026-12-31"}},
+            {"seq": 2, "action": "gate_bypass_set", "actor": "human",
+             "phase": "P0",
+             "data": {"gate": "G18", "reason": "ok", "by": "human",
+                      "evidence": "e.log", "expires_at": "2026-12-31"}},
+        ]
+        with shared.open("w", encoding="utf-8") as f:
+            for ev in auth:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+        events = read_events(self._ws, issue_key="AAA-1")
+        actions = [e["action"] for e in events]
+        self.assertIn("task_started", actions)
+        self.assertIn("test_run", actions)
+        self.assertIn("prod_op_approved", actions,
+                      "authority events from shared must be visible")
+        self.assertIn("gate_bypass_set", actions,
+                      "authority events from shared must be visible")
+        self.assertEqual(len(events), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

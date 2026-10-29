@@ -819,14 +819,31 @@ def cmd_migrate(a: argparse.Namespace) -> int:
     for key, evts in sorted(buckets.items()):
         out_path = trace_path(a.workspace, key)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        # Merge with existing per-issue events: re-migration must never
+        # destroy evidence emitted directly into per-issue files since the
+        # last run (review verdicts, test results, ...).  Dedup by content
+        # fingerprint (everything except seq, which is renumbered).
+        existing: list[dict] = []
+        if out_path.is_file():
+            existing = read_trace(out_path)
+        seen: set[str] = set()
+        merged: list[dict] = []
+        for ev in existing + evts:
+            fp = json.dumps(
+                {k: v for k, v in ev.items() if k != "seq"},
+                sort_keys=True, ensure_ascii=False,
+            )
+            if fp not in seen:
+                seen.add(fp)
+                merged.append(ev)
         # Write with per-issue seq (1..N within the bucket).
         with open(out_path, "w", encoding="utf-8") as f:
-            for i, ev in enumerate(evts, 1):
+            for i, ev in enumerate(merged, 1):
                 ev2 = dict(ev)
                 ev2["seq"] = i
                 f.write(json.dumps(ev2, ensure_ascii=False, sort_keys=True) + "\n")
-        migrated += len(evts)
-        print(f"migrate: {key} -> {out_path.name} ({len(evts)} events)")
+        migrated += len(merged)
+        print(f"migrate: {key} -> {out_path.name} ({len(merged)} events)")
         # Same issue, one file: a file named by another spelling of this
         # issue is superseded by the canonical one just written.
         for alias in sorted({al for al, c in aliases.items() if c == key} - {key}):

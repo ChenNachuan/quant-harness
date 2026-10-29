@@ -286,6 +286,16 @@ AUTHORITATIVE_PAIRS: dict = {
     "description_backfill": {("plan", "filled"), ("human", "declined")},
 }
 
+#: Actions that record a human authority decision (approval, bypass).  These
+#: carry no issue identity — a human's go-ahead for a production operation or
+#: a gate waiver is not scoped to one issue — so they can only land in the
+#: shared file.  ``read_events`` merges them into every per-issue read so
+#: G18 and ``apply_bypass`` can always see them.
+AUTHORITY_ACTIONS = frozenset({
+    "prod_op_approved", "prod_op_executed",
+    "gate_bypass_set", "gate_bypass_cleared",
+})
+
 
 def authored_value(events: list[dict], field: str):
     """The last value written for `field` by whoever is allowed to write it.
@@ -438,16 +448,29 @@ def read_events(workspace: str | Path | None = None,
         return w.read_trace(w.trace_path(workspace))
     raw = str(issue_key)
     canon = _ctx_alias_map(workspace).get(raw, raw)
+    per_issue: list[dict] = []
     for k in dict.fromkeys((canon, raw)):
         path = w.trace_path(workspace, k)
         if path.is_file():
-            return w.read_trace(path)
-    # No per-issue file yet: fall back to the shared legacy file so a run
-    # that predates the split is still graded rather than silently empty.
+            per_issue = w.read_trace(path)
+            break
+    # Authority events (human approvals, bypasses) carry no issue identity
+    # and land in shared.  Merge them into every per-issue read so G18 and
+    # apply_bypass can see them regardless of which file the rest of the
+    # evidence lives in.
     shared = w.trace_path(workspace)
     if shared.is_file():
-        return w.read_trace(shared)
-    return []
+        shared_events = w.read_trace(shared)
+        if per_issue:
+            authority = [e for e in shared_events
+                         if e.get("action") in AUTHORITY_ACTIONS]
+            if authority:
+                return per_issue + authority
+            return per_issue
+        # No per-issue file yet: fall back to the shared legacy file so a
+        # run that predates the split is still graded rather than empty.
+        return shared_events
+    return per_issue
 
 
 def _assembly_roots() -> list[Path]:

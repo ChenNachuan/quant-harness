@@ -390,6 +390,34 @@ class TestMigrateMixedIdentity(unittest.TestCase):
                          ["QUANT-34.jsonl"])
         self.assertEqual(len(read_events(self._ws, issue_key=uuid)), 2)
 
+    def test_re_migrate_merges_never_clobbers(self):
+        """Re-migration must merge with existing per-issue events, not
+        overwrite.  Events emitted into per-issue files since the last
+        migration (review verdicts, test results) survive a re-run."""
+        self._write_shared(self._events())
+        self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
+        traces = self._ws / "task" / "execution_traces"
+        before = read_trace(traces / "QUANT-34.jsonl")
+        self.assertEqual(len(before), 3)
+        # Simulate post-migration evidence written directly to per-issue file.
+        post = {"action": "review_verdict", "actor": "review", "phase": "P6",
+                "seq": 99,
+                "data": {"verdict": "pass", "comment_id": "c-1"}}
+        with (traces / "QUANT-34.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(post, ensure_ascii=False) + "\n")
+        # Re-migrate: must not destroy the post-migration event.
+        self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
+        after = read_trace(traces / "QUANT-34.jsonl")
+        self.assertEqual(len(after), 4,
+                         "re-migration must merge, not overwrite")
+        actions = [e["action"] for e in after]
+        self.assertIn("review_verdict", actions,
+                      "post-migration evidence must survive re-migration")
+        # No duplicates: shared events must not be duplicated on merge.
+        self.assertEqual(actions.count("task_started"), 1)
+        self.assertEqual(actions.count("code_changed"), 1)
+        self.assertEqual(actions.count("writeback"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
