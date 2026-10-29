@@ -290,9 +290,11 @@ AUTHORITATIVE_PAIRS: dict = {
 #: carry no issue identity — a human's go-ahead for a production operation or
 #: a gate waiver is not scoped to one issue — so they can only land in the
 #: shared file.  ``read_events`` merges them into every per-issue read so
-#: G18 and ``apply_bypass`` can always see them.
+#: G18 and ``apply_bypass`` can always see them.  ``prod_op_executed`` is
+#: deliberately absent: it is an execution fact emitted by an agent, not a
+#: human authority decision (see ``trace_writer.HUMAN_ONLY_ACTIONS``).
 AUTHORITY_ACTIONS = frozenset({
-    "prod_op_approved", "prod_op_executed",
+    "prod_op_approved",
     "gate_bypass_set", "gate_bypass_cleared",
 })
 
@@ -443,7 +445,6 @@ def _sweep_shared_for_issue(shared_events: list[dict],
       inside this issue's window boundaries (``task_started`` … next
       ``task_started``).
     """
-    w = load_writer()
     aliases = _ctx_alias_map(workspace)
     targets = {canon, raw}
 
@@ -518,8 +519,7 @@ def read_events(workspace: str | Path | None = None,
     for k in dict.fromkeys((canon, raw)):
         path = w.trace_path(workspace, k)
         if path.is_file():
-            per_issue = w.read_trace(path)
-            break
+            per_issue.extend(w.read_trace(path))
     shared = w.trace_path(workspace)
     if shared.is_file():
         shared_events = w.read_trace(shared)

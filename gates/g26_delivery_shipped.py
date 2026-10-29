@@ -52,7 +52,7 @@ def _files(e: dict) -> list[str]:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    del workspace  # decides from the trace alone
+    del workspace, issue_key  # decides from the trace alone
     problems: list[str] = []
 
     changed = [e for e in events if e.get("action") == "code_changed"]

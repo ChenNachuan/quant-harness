@@ -345,7 +345,9 @@ class TestMigrateMixedIdentity(unittest.TestCase):
         self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
         self.assertFalse((traces / "uuid-34.jsonl").exists(),
                          "the UUID-named split artifact is superseded")
-        self.assertEqual(len(read_trace(traces / "QUANT-34.jsonl")), 3)
+        # The alias file's unique event ("stale" writeback) is merged in,
+        # not lost.  3 shared QUANT-34 events + 1 alias event = 4.
+        self.assertEqual(len(read_trace(traces / "QUANT-34.jsonl")), 4)
 
     def test_uuid_window_spelling_groups_key_events(self):
         """The bridge must work in both directions: a window opened under the

@@ -464,13 +464,38 @@ def _derive_issue_key(data: dict, workspace=None) -> str | None:
     return _canonical_key(raw, workspace) if raw else None
 
 
+def _infer_current_issue(workspace) -> str | None:
+    """Infer the active issue from the workspace's per-issue trace directory.
+
+    When an identity-less event (``test_run``, ``code_changed``, …) is
+    emitted with no ``--issue`` and no ``QUANT_ISSUE_KEY``, the workspace's
+    trace directory is the only source of truth about which issue this run
+    belongs to.  The most recently modified per-issue file is the best
+    proxy for "the issue currently being worked on".
+    """
+    if workspace is None:
+        return None
+    traces_dir = Path(workspace) / "task" / "execution_traces"
+    if not traces_dir.is_dir():
+        return None
+    candidates = sorted(traces_dir.glob("*.jsonl"),
+                        key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in candidates:
+        key = p.stem
+        if key.startswith("_"):
+            continue
+        return key
+    return None
+
+
 def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
                data: dict, issue_key: str | None = None) -> dict:
     # Default routing: when --issue is not passed, derive from the event's
     # own identity (data.issue_key / data.issue_id / QUANT_ISSUE_KEY) so
     # callers like bin/post-comment writebacks land in the right file.
+    # Identity-less events fall back to the workspace's current issue.
     if issue_key is None:
-        issue_key = _derive_issue_key(data, workspace)
+        issue_key = _derive_issue_key(data, workspace) or _infer_current_issue(workspace)
     # Canonicalize: UUID emit must write to the identifier-named file, not
     # orphan itself as <uuid>.jsonl.
     issue_key = _canonical_key(issue_key, workspace) if issue_key else None
@@ -849,10 +874,35 @@ def cmd_migrate(a: argparse.Namespace) -> int:
         migrated += len(merged)
         print(f"migrate: {key} -> {out_path.name} ({len(merged)} events)")
         # Same issue, one file: a file named by another spelling of this
-        # issue is superseded by the canonical one just written.
+        # issue is superseded by the canonical one.  Read its events and
+        # merge them in before unlinking — never lose evidence.
         for alias in sorted({al for al, c in aliases.items() if c == key} - {key}):
             stale = trace_path(a.workspace, alias)
             if stale != out_path and stale.is_file():
+                alias_events = read_trace(stale)
+                if alias_events:
+                    seen2: set[str] = set()
+                    for ev in merged:
+                        fp = json.dumps(
+                            {k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False,
+                        )
+                        seen2.add(fp)
+                    for ev in alias_events:
+                        fp = json.dumps(
+                            {k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False,
+                        )
+                        if fp not in seen2:
+                            seen2.add(fp)
+                            merged.append(ev)
+                    # Re-sort and renumber after merge
+                    merged.sort(key=lambda e: str(e.get("ts") or ""))
+                    with open(out_path, "w", encoding="utf-8") as f:
+                        for i, ev in enumerate(merged, 1):
+                            ev2 = dict(ev)
+                            ev2["seq"] = i
+                            f.write(json.dumps(ev2, ensure_ascii=False, sort_keys=True) + "\n")
                 stale.unlink()
                 print(f"migrate: consolidated split artifact {stale.name} into {out_path.name}")
 

@@ -747,7 +747,17 @@ def main(argv: list[str] | None = None) -> int:
 
     issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
     events = _lib.read_events(a.workspace, a.trace, issue_key=issue_key)
-    results = run_all(events, use_gh=not a.no_gh, workspace=a.workspace)
+    # Derive key from events when not set — the documented invocation
+    # (gates/finalize.py --workspace .) must still scope to one issue.
+    if issue_key is None and a.workspace and not a.trace:
+        derived = _lib._issue_key_of(events)
+        if derived:
+            derived = _lib._ctx_alias_map(a.workspace).get(derived, derived)
+            per_issue = _lib.read_events(a.workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
+    results = run_all(events, use_gh=not a.no_gh, workspace=a.workspace, issue_key=issue_key)
 
     # A check a human overrode is still a failure the gate found. It is not
     # counted as one to bounce, because there is nobody left to bounce to —

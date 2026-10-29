@@ -141,8 +141,8 @@ def compute(events: list[dict], workspace=None, issue_key=None) -> dict:
         "unverified": unverified,
         "live_bypasses": overrides,
         "gates": gate_results,
-        "derived_from": _lib.seqs(scoped),
-        "event_count": len(scoped),
+        "derived_from": _lib.seqs(events),
+        "event_count": len(events),
     }
 
 
@@ -161,6 +161,16 @@ def main(argv: list[str] | None = None) -> int:
 
     issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
     events = _lib.read_events(a.workspace, a.trace, issue_key=issue_key)
+    # Derive key from events when not set — the documented invocation
+    # (gates/verdict.py --workspace .) must still scope to one issue.
+    if issue_key is None and a.workspace and not a.trace:
+        derived = _lib._issue_key_of(events)
+        if derived:
+            derived = _lib._ctx_alias_map(a.workspace).get(derived, derived)
+            per_issue = _lib.read_events(a.workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
     result = compute(events, a.workspace, issue_key=issue_key)
 
     if a.out:

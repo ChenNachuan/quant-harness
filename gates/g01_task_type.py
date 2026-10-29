@@ -53,8 +53,7 @@ def infer_task_type(events: list[dict]) -> str:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    raw = events
-    if raw and not events:
+    if not events and issue_key is not None:
         return GateResult(
             gate=GATE_ID, passed=False,
             evidence="no event in this trace belongs to the issue being graded "

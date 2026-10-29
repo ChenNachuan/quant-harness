@@ -29,6 +29,7 @@ import argparse
 import importlib.util
 import json
 import os
+import os
 import sys
 from pathlib import Path
 
@@ -506,13 +507,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", required=True)
     p.add_argument("--phase", required=True, choices=("pre", "post"))
     p.add_argument("--workspace")
+    p.add_argument("--issue", help="issue key for per-issue trace (or set QUANT_ISSUE_KEY)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-escalate", action="store_true",
                    help="report the gap without emitting an escalate_request")
     a = p.parse_args(argv)
 
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
     try:
-        res = check_contract(a.agent, a.phase, a.workspace)
+        res = check_contract(a.agent, a.phase, a.workspace, issue_key=issue_key)
     except ContractError as exc:
         print(f"contract: {exc}", file=sys.stderr)
         return 2
