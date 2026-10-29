@@ -565,8 +565,6 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
     if not events:
         return list(events)
 
-    has_task_start = any(e.get("action") == "task_started" for e in events)
-
     # Determine current_key: explicit parameter, then trace-derived.
     current_key = issue_key
     if current_key is None:
@@ -600,23 +598,16 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
     # Human-authority events carry no issue_key/issue_id and are written
     # before task_started (prod-approve grant, gate-bypass set).  They must
     # survive filtering regardless of window position — they authorise the
-    # run, they do not belong to it.
+    # run, they do not belong to it.  Only the identity-less form is exempt;
+    # an identity-bearing one falls through to the identity check below.
     HUMAN_AUTHORITY = {"prod_op_approved", "gate_bypass_set", "gate_bypass_cleared"}
 
     def _is_human_authority(e: dict) -> bool:
         return e.get("action") in HUMAN_AUTHORITY
 
-    if not has_task_start:
-        # No boundary available — filter by identity only.
-        out = []
-        for e in events:
-            d = e.get("data") or {}
-            if d.get("issue_key") is not None or d.get("issue_id") is not None:
-                if _identity_matches(d):
-                    out.append(e)
-            else:
-                out.append(e)  # no identity, no boundary — keep
-        return out
+    def _identity_less(e: dict) -> bool:
+        d = e.get("data") or {}
+        return d.get("issue_key") is None and d.get("issue_id") is None
 
     # ── Window-based filtering with identity check ────────────────────────
     out: list[dict] = []
@@ -625,9 +616,9 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
     for e in events:
         d = e.get("data") or {}
 
-        # Human-authority events always survive — they authorise the run
-        # from outside it.
-        if _is_human_authority(e):
+        # Identity-less human-authority events always survive — they
+        # authorise the run from outside it.
+        if _is_human_authority(e) and _identity_less(e):
             out.append(e)
             continue
 
@@ -647,10 +638,7 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
             # Identity match against alias set — both inside and outside
             # the window.  A foreign writeback naming another issue must
             # not leak into the rollup even in the current segment.
-            # When bridge is empty (no ctx doc), _identity_matches cannot
-            # map UUID↔identifier — keep in-window identity-bearing events
-            # since the window boundary already scopes them.
-            if _identity_matches(d) or (in_window and not bridge):
+            if _identity_matches(d):
                 out.append(e)
             continue
 
@@ -658,22 +646,23 @@ def filter_issue_events(events: list[dict], issue_key: str | None = None,
         if in_window:
             out.append(e)
 
-    # Window fallback: when the bridge is unreachable (no ctx doc) and
-    # current_key is a UUID that matches no task_started.issue_key, no window
-    # ever opens.  The trace above would be empty/near-empty — a false green.
-    # Fall back to identity-only filtering so at least identity-bearing events
-    # survive.
-    if not window_opened and not bridge:
+    # Fallback: when no task_started for the current issue opened a window
+    # (other issues' task_started are the only boundaries, or current_key
+    # matches none), there is no honest boundary.  Keep identity-less events
+    # rather than emitting a partial slice — same rule as the no-task_started
+    # path.  Identity-bearing events are still checked against the alias set.
+    if not window_opened:
         out = []
         for e in events:
-            if _is_human_authority(e):
+            if _is_human_authority(e) and _identity_less(e):
                 out.append(e)
                 continue
             d = e.get("data") or {}
             if d.get("issue_key") is not None or d.get("issue_id") is not None:
                 if _identity_matches(d):
                     out.append(e)
-            # identity-less non-authority events: drop (no window to place them)
+            else:
+                out.append(e)  # no identity, no boundary — keep
 
     return out
 

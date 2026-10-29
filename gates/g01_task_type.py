@@ -53,7 +53,16 @@ def infer_task_type(events: list[dict]) -> str:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    raw = events
     events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
+    if raw and not events:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="no event in this trace belongs to the issue being graded "
+                     f"(issue_key={issue_key!r}) — refusing to grade an empty slice",
+            hint="pass --issue / QUANT_ISSUE_KEY in the spelling the trace's "
+                 "task_started.issue_key uses",
+        )
     task_type = infer_task_type(events)
     problems: list[str] = []
 
