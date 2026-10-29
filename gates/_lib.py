@@ -512,7 +512,21 @@ def read_events(workspace: str | Path | None = None,
     if workspace is None:
         return []
     if issue_key is None:
-        return w.read_trace(w.trace_path(workspace))
+        shared = w.trace_path(workspace)
+        if shared.is_file():
+            shared_events = w.read_trace(shared)
+            if shared_events:
+                return shared_events
+        # Shared is empty or absent: fall back to per-issue files so
+        # derivation (run_cli / finalize / verdict) can still find events
+        # after a migration emptied the shared trace.
+        traces_dir = Path(workspace) / "task" / "execution_traces"
+        if traces_dir.is_dir():
+            all_events: list[dict] = []
+            for p in sorted(traces_dir.glob("*.jsonl")):
+                all_events.extend(w.read_trace(p))
+            return all_events
+        return []
     raw = str(issue_key)
     canon = _ctx_alias_map(workspace).get(raw, raw)
     per_issue: list[dict] = []

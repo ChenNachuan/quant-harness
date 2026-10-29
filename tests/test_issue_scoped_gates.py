@@ -792,6 +792,54 @@ class TestPerIssuePipeline(_CtxDocMixin, unittest.TestCase):
         self.assertEqual(events[0]["seq"], 1)
         self.assertEqual(events[1]["seq"], 2)
 
+    def test_authority_events_stay_in_shared(self):
+        """Authority events (prod_op_approved, gate_bypass_set) must bypass
+        _infer_current_issue and stay in shared even when per-issue traces
+        exist — they are global human decisions."""
+        from tools.trace_writer import emit_event, trace_path
+        # Create a per-issue file so _infer_current_issue has a target
+        emit_event(self._ws, "M-1", "dev", "task_started",
+                   {"issue_key": "AAA-1", "agent": "dev", "role": "dev"},
+                   issue_key="AAA-1")
+        # Emit authority event with no issue key — must go to shared
+        emit_event(self._ws, "P0", "human", "prod_op_approved",
+                   {"operation": "backfill", "by": "human", "reason": "ok",
+                    "ticket": "T-1", "expires_at": "2026-12-31"})
+        shared = trace_path(self._ws)
+        per_issue = trace_path(self._ws, "AAA-1")
+        self.assertTrue(shared.is_file(), "authority event must land in shared")
+        shared_events = [l for l in shared.read_text().strip().split("\n") if l]
+        self.assertEqual(len(shared_events), 1)
+        self.assertIn("prod_op_approved", shared_events[0])
+        # Per-issue file should NOT have the authority event
+        per_events = [l for l in per_issue.read_text().strip().split("\n") if l]
+        self.assertEqual(len(per_events), 1)  # only task_started
+        self.assertNotIn("prod_op_approved", per_events[0])
+
+    def test_read_events_fallback_to_per_issue_when_shared_empty(self):
+        """When shared is empty and no key is given, read_events falls back
+        to per-issue files so derivation still works after migration."""
+        from tools.trace_writer import emit_event, trace_path
+        # Write events directly to per-issue file (no shared)
+        emit_event(self._ws, "M-1", "dev", "task_started",
+                   {"issue_key": "AAA-1", "agent": "dev", "role": "dev"},
+                   issue_key="AAA-1")
+        emit_event(self._ws, "P3", "dev", "test_run",
+                   {"cmd": "p", "exit_code": 0, "log_path": "t.log",
+                    "test_count": 1, "failed_count": 0},
+                   issue_key="AAA-1")
+        # Remove shared file if it exists
+        shared = trace_path(self._ws)
+        if shared.is_file():
+            shared.unlink()
+        # Read with no issue_key: should fall back to per-issue files
+        events = read_events(self._ws)
+        self.assertEqual(len(events), 2,
+                         "fallback to per-issue files when shared is empty")
+        actions = [e["action"] for e in events]
+        self.assertIn("task_started", actions)
+        self.assertIn("test_run", actions)
+
 
 if __name__ == "__main__":
     unittest.main()

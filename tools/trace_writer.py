@@ -493,9 +493,13 @@ def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
     # Default routing: when --issue is not passed, derive from the event's
     # own identity (data.issue_key / data.issue_id / QUANT_ISSUE_KEY) so
     # callers like bin/post-comment writebacks land in the right file.
-    # Identity-less events fall back to the workspace's current issue.
+    # Identity-less non-authority events fall back to the workspace's
+    # current issue.  Authority events (human approvals, bypasses) must
+    # stay in shared — they are global decisions, not one issue's evidence.
     if issue_key is None:
-        issue_key = _derive_issue_key(data, workspace) or _infer_current_issue(workspace)
+        issue_key = _derive_issue_key(data, workspace)
+        if issue_key is None and action not in HUMAN_ONLY_ACTIONS:
+            issue_key = _infer_current_issue(workspace)
     # Canonicalize: UUID emit must write to the identifier-named file, not
     # orphan itself as <uuid>.jsonl.
     issue_key = _canonical_key(issue_key, workspace) if issue_key else None
