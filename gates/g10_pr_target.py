@@ -23,8 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gates._lib import (  # noqa: E402
-    Case, GateResult, INTEGRATION_BRANCH, base_is_deliverable, events_with,
-    run_cli,
+    Case, GateResult, INTEGRATION_BRANCH, base_is_deliverable, events_with, run_cli,
 )
 
 GATE_ID = "G10"
@@ -60,7 +59,7 @@ def _live_target(url: str) -> tuple[str | None, str]:
     return d.get("baseRefName"), "verified"
 
 
-def check(events: list[dict], workspace=None, live=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None, live=None) -> GateResult:
     """`live` is a test seam. The self-test must not put a GitHub PR url in
     front of `gh` with the CLI on PATH — that is a real network request from
     the gate's own test suite. Live runs use `_live_target`.
@@ -84,13 +83,13 @@ def check(events: list[dict], workspace=None, live=None) -> GateResult:
                 f"{INTEGRATION_BRANCH} or a release/* branch"
             )
 
-        live, how = live(url)
+        live_target, how = live(url)
         notes.append(f"{url or '(no url)'}: {how}")
-        if live and not base_is_deliverable(live):
-            problems.append(f"PR {url} really targets {live!r} ({how})")
-        elif live and claimed and live != claimed:
+        if live_target and not base_is_deliverable(live_target):
+            problems.append(f"PR {url} really targets {live_target!r} ({how})")
+        elif live_target and claimed and live_target != claimed:
             problems.append(
-                f"PR {url} targets {live!r} but the trace claims {claimed!r}"
+                f"PR {url} targets {live_target!r} but the trace claims {claimed!r}"
             )
 
     if problems:
@@ -122,6 +121,7 @@ def self_test() -> list[Case]:
         return Case(label, [], expect_pass, check_fn=probe)
 
     U = "https://github.com/o/r/pull/1"
+    U2 = "https://github.com/o/r/pull/2"
     return [
         make("no-pr", [], True),
         make("target-develop", [pr(U, "develop")], True),
@@ -130,6 +130,8 @@ def self_test() -> list[Case]:
         make("target-master", [pr(U, "master")], False),
         make("target-blank", [pr(U, "")], False),
         make("target-anything-else", [pr(U, "my-branch")], False),
+        make("multi-pr-no-crash", [pr(U, "develop"), pr(U2, "develop")], True),
+        make("multi-pr-second-bad", [pr(U, "develop"), pr(U2, "main")], False),
     ]
 
 

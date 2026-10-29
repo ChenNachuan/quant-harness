@@ -34,10 +34,10 @@ GATE_STOPS = "a close-out that any of the seven objective checks would refuse"
 BOUNCE_TARGET = "finalize"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     from gates import finalize  # local import: finalize pulls in gh shelling
 
-    results = finalize.run_all(events, use_gh=False)
+    results = finalize.run_all(events, use_gh=False, workspace=workspace, issue_key=issue_key)
     # Act on `effective`, the same signal finalize's own close-out and the
     # gate CLI use. Grading on raw `passed` meant a check a human had already
     # overruled still bounced the close-out — three tools, three answers to

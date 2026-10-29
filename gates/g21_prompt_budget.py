@@ -81,9 +81,9 @@ def find_over_budget(prefix_dir=None, agents_dir=None) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None, roles=None,
+def check(events: list[dict], workspace=None, issue_key=None, roles=None,
           prefix_dir=None, agents_dir=None) -> GateResult:
-    del events, workspace  # this gate inspects the harness, not a run
+    del events, workspace, issue_key  # this gate inspects the harness, not a run
     # `roles`, `prefix_dir` and `agents_dir` are test seams; live runs
     # introspect the assembled tree. A fixture that reaches the real `check`
     # is what proves the gate; one that calls a helper copy proves only the

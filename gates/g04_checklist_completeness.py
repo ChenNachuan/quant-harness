@@ -43,7 +43,7 @@ EVIDENCE_ACTIONS = {
 COMPLETABLE = set(EVIDENCE_ACTIONS)
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     problems: list[str] = []
 
     for done in events_with(events, "phase_completed"):

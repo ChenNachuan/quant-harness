@@ -70,7 +70,7 @@ def _planned(events: list[dict], before_seq) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     problems: list[str] = []
     checked = 0

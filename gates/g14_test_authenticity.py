@@ -181,7 +181,7 @@ def analyse_file(path: Path, root: Path) -> list[str]:
     return problems
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     root = Path(workspace) if workspace else Path.cwd()
     problems: list[str] = []
 

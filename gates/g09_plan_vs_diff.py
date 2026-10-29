@@ -52,7 +52,7 @@ def declared_files(plan_text: str) -> list[str]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     plans = events_with(events, "plan_drafted")
     changes = events_with(events, "code_changed")
     if not plans or not changes:

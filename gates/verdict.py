@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -78,12 +79,12 @@ VETO_GATES = ("G1", "G2", "G6", "G7", "G14")
 from gates.g01_task_type import infer_task_type  # noqa: E402
 
 
-def run_gates(events: list[dict], workspace) -> list[dict]:
+def run_gates(events: list[dict], workspace, issue_key=None) -> list[dict]:
     out = []
     for mod in sorted(_lib.iter_gate_modules(), key=lambda m: getattr(m, "GATE_ID", "")):
         gid = getattr(mod, "GATE_ID", "?")
         try:
-            res = mod.check(events, workspace)
+            res = mod.check(events, workspace, issue_key=issue_key)
         except Exception as exc:  # noqa: BLE001
             out.append(_lib.apply_bypass(
                 {"gate": gid, "passed": False, "error": repr(exc)}, events, gid))
@@ -95,12 +96,14 @@ def run_gates(events: list[dict], workspace) -> list[dict]:
     return out
 
 
-def compute(events: list[dict], workspace=None) -> dict:
+def compute(events: list[dict], workspace=None, issue_key=None) -> dict:
+    # Events are already scoped: per-issue traces contain only this issue's
+    # events.  No post-hoc filtering needed.
     task_type = infer_task_type(events)
     missing = [a for a in required_actions(task_type, events)
                if not _lib.has(events, a)]
 
-    gate_results = run_gates(events, workspace)
+    gate_results = run_gates(events, workspace, issue_key=issue_key)
     by_id = {g["gate"]: g for g in gate_results}
     # Veto on `effective`, not raw `passed`. A gate a human overruled is a
     # fact the runner already knows about; vetoing it here made the verdict
@@ -147,6 +150,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="gates/verdict")
     p.add_argument("--workspace")
     p.add_argument("--trace")
+    p.add_argument("--issue", help="issue key to scope the verdict to")
     p.add_argument("--json", action="store_true")
     p.add_argument("--out", help="also write the verdict JSON here")
     a = p.parse_args(argv)
@@ -155,8 +159,19 @@ def main(argv: list[str] | None = None) -> int:
         print("verdict: need --workspace or --trace", file=sys.stderr)
         return 2
 
-    events = _lib.read_events(a.workspace, a.trace)
-    result = compute(events, a.workspace)
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
+    events = _lib.read_events(a.workspace, a.trace, issue_key=issue_key)
+    # Derive key from events when not set — the documented invocation
+    # (gates/verdict.py --workspace .) must still scope to one issue.
+    if issue_key is None and a.workspace and not a.trace:
+        derived = _lib._issue_key_of(events)
+        if derived:
+            derived = _lib._ctx_alias_map(a.workspace).get(derived, derived)
+            per_issue = _lib.read_events(a.workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
+    result = compute(events, a.workspace, issue_key=issue_key)
 
     if a.out:
         out = Path(a.out)

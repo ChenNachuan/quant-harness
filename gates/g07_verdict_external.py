@@ -82,7 +82,7 @@ def _window(events: list[dict], claim_seq) -> list[dict]:
             if (_seq_of(e) is not None) and floor < _seq_of(e) <= claim_seq]
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     problems: list[str] = []
 
     # A work-pass claim: this code passed. plan_reviewed is not one -- it is a

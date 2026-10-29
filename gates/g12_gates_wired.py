@@ -67,8 +67,8 @@ def _invoked(text: str, gate_id: str, module: str) -> bool:
     return False
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
-    del events
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    del events, issue_key
     problems: list[str] = []
     wired_count = 0
 

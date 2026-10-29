@@ -78,7 +78,7 @@ def _escalated_at_or_after(events: list[dict], limit_seq) -> bool:
     return False
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     problems: list[str] = []
 
     by_op: dict[str, list[dict]] = defaultdict(list)
@@ -145,6 +145,11 @@ def self_test() -> list[Case]:
         return {"action": "iteration_completed", "actor": "dev", "phase": "P5",
                 "data": {"round": n, "verdict": "fail"}}
 
+    task_a = {"action": "task_started", "actor": "dev", "phase": "M-1",
+              "data": {"issue_key": "AAA-1", "agent": "dev", "role": "dev"}}
+    task_b = {"action": "task_started", "actor": "dev", "phase": "M-1",
+              "data": {"issue_key": "BBB-2", "agent": "dev", "role": "dev"}}
+
     return [
         Case("two-strikes-ok", [retry("pytest", 1), retry("pytest", 2)], True),
         Case("three-strikes-no-escalate",
@@ -155,6 +160,8 @@ def self_test() -> list[Case]:
              [round_(1), round_(2), round_(3), round_(4)], False),
         Case("four-rounds-escalated",
              [round_(1), round_(2), round_(3), round_(4), esc], True),
+        Case("issue-scoped-ignores-prior-rounds",
+             [task_b, round_(1), round_(2)], True),
     ]
 
 

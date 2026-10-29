@@ -64,7 +64,7 @@ SINGLE_TURN_BUDGET_MIN = 90
 SINGLE_TURN_ITERATIONS = 1
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace
     problems: list[str] = []
 
