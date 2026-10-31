@@ -189,10 +189,12 @@ python3 tools/trace_writer.py emit \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
-Open with `task_started`. One trace holds every issue that ran here, so name
-yours first — `gates/verdict.py` accepts no verdict without it:
+Export `QUANT_ISSUE_KEY` first, then open with `task_started`. One trace
+holds every issue that ran here, so the writer refuses any event that names
+no issue; `gates/verdict.py` accepts no verdict without `task_started`:
 
 ```
+export QUANT_ISSUE_KEY=QUANT-34
 python3 tools/trace_writer.py emit --workspace . --phase P0 --actor <you> \
   --action task_started --data '{"issue_key":"QUANT-34","agent":"<you>","role":"<seat>"}'
 ```

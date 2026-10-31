@@ -604,9 +604,9 @@ if [ -n "$DELEGATE" ] && [ -n "$ISSUE_KEY" ]; then
       H_PR="$(printf '%s' "$BODY" | grep -oE 'https://github\.com/[^[:space:])]+/pull/[0-9]+' | head -1 || true)"
     fi
     if [ -n "$H_PR" ]; then
-      H_DATA="{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\", \"pr_url\": \"$H_PR\"}"
+      H_DATA="{\"issue_key\": \"$ISSUE\", \"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\", \"pr_url\": \"$H_PR\"}"
     else
-      H_DATA="{\"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\"}"
+      H_DATA="{\"issue_key\": \"$ISSUE\", \"next_agent\": \"$DELEGATE\", \"reason\": \"${SUMMARY:-delegated}\"}"
     fi
     python3 -I "$TW" emit \
       --workspace "$WORKSPACE" --phase P6 --actor "$H_ACTOR" \

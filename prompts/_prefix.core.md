@@ -15,9 +15,9 @@ python3 tools/trace_writer.py emit \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
-**Open with `task_started`** (phase P0) before any other event, naming your
-issue in `issue_key`. One trace holds every issue that ran here, and
-`verdict.py` accepts no verdict without it.
+**Export `QUANT_ISSUE_KEY` first**, then open with `task_started` (phase P0).
+One trace holds every issue that ran here, so the writer refuses any event
+that names no issue; `verdict.py` accepts no verdict without `task_started`.
 
 Two recording paths, one per check type:
 - **Tests** (pytest / unittest) → `test_run`, numbers honest. `test_count=0`

@@ -308,6 +308,49 @@ def _check_expiry(raw, strict: bool = True) -> None:
         )
 
 
+def _require_issue_identity(action: str, data: dict) -> None:
+    """The key is decided at write time, never guessed at read time.
+
+    A workspace holds one trace for every issue that ran in it, so an event
+    with no issue identity cannot be told apart from a hundred other issues'
+    events when a gate grades one of them. Reading time used to paper over
+    that: a segment boundary was inferred from whichever `task_started` was
+    last, and a run on ZZZ-2 got graded against AAA-1's evidence.
+
+    So the writer refuses rather than guess. `data.issue_key` (the identifier
+    spelling) or `data.issue_id` (the UUID) says it; `QUANT_ISSUE_KEY` says it
+    for a whole run. Nothing else is accepted -- a filename, a timestamp and a
+    working directory are not statements about which issue this is.
+
+    Authority events are the other half. `gate_bypass_set` and
+    `prod_op_approved` are decisions about the workspace, not about one
+    issue's work, so they carry no issue and never have: a waiver routed into
+    one issue's slice is invisible to the thing that has to honour it.
+    """
+    if action in HUMAN_ONLY_ACTIONS:
+        for fld in ("issue_key", "issue_id"):
+            if data.get(fld):
+                raise TraceError(
+                    f"action {action!r} must not carry {fld}.\n"
+                    f"  A waiver or a production go-ahead is a decision about the "
+                    f"workspace, not one issue's evidence. Tagging it with an issue "
+                    f"hides it from the reader that has to honour it."
+                )
+        return
+    if data.get("issue_key") or data.get("issue_id"):
+        return
+    if os.environ.get("QUANT_ISSUE_KEY"):
+        return
+    raise TraceError(
+        f"action {action!r} names no issue.\n"
+        f"  Put `issue_key` (or `issue_id`) in the data, or set QUANT_ISSUE_KEY "
+        f"for the run. One trace holds every issue that ran here, and an event "
+        f"that does not say which one it belongs to is evidence nobody can "
+        f"use -- read time would have to guess, and guessing graded ZZZ-2 "
+        f"against AAA-1's answer sheet."
+    )
+
+
 def _validate_event(phase: str, actor: str, action: str, data: dict,
                     strict: bool = True) -> None:
     if phase not in ALLOWED_PHASES:
@@ -391,6 +434,10 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
     # 16KB limit measured in characters.
     if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > MAX_DATA_BYTES:
         raise TraceError(f"data exceeds {MAX_DATA_BYTES} bytes; write evidence to a file and pass the path")
+    # Last. A mislabelled action or a malformed count is the more specific
+    # complaint and must not be masked by "names no issue".
+    if strict:
+        _require_issue_identity(action, data)
 
 
 def _next_seq(path: Path) -> int:
@@ -431,6 +478,14 @@ def _now_iso() -> str:
 def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
                data: dict) -> dict:
     path = trace_path(workspace)
+    # The key is decided here and recorded here. `QUANT_ISSUE_KEY` names the
+    # run, but an event whose `data` does not carry the key is one read time
+    # cannot attribute -- so the writer resolves it and writes it down.
+    if action not in HUMAN_ONLY_ACTIONS:
+        run_key = os.environ.get("QUANT_ISSUE_KEY")
+        if run_key and not (data.get("issue_key") or data.get("issue_id")):
+            data = dict(data)
+            data["issue_key"] = run_key
     _validate_event(phase, actor, action, data)
 
     path.parent.mkdir(parents=True, exist_ok=True)
