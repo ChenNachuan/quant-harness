@@ -100,4 +100,4 @@ in the language the reader of that bounce uses.
 
 ## Gates I run
 
-`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G18 G24 G26 G27`
+`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G18 G24 G26 G27 G30`
