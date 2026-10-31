@@ -857,13 +857,6 @@ def iter_gate_modules():
         yield importlib.import_module(f"gates.{name}")
 
 
-def iter_all_modules():
-    for info in sorted(pkgutil.iter_modules([str(GATE_DIR)]), key=lambda i: i.name):
-        if info.name.startswith("_"):
-            continue
-        yield importlib.import_module(f"gates.{info.name}")
-
-
 # ── assembled prompts (G11/G12 inspect what the agent actually reads) ────────
 
 
@@ -935,21 +928,6 @@ def assemble_prompt_owner_layers(agent_dir: Path) -> str:
 def owner_gate_claim(agent_dir: Path) -> str:
     """Alias kept for the callers; the judge object is the seat's own layers."""
     return assemble_prompt_owner_layers(agent_dir)
-
-
-def owner_brief(agent_dir: Path) -> str:
-    """The role's own instructions, with no shared prefix.
-
-    `assemble_prompt` is prefixes + this file, and the prefixes are shared by
-    every role. G11/G12 grading the assembled result meant the bulk gate list
-    in `_prefix.core.md` cited every gate for everybody, and every owner read
-    as wired. What those two gates own is what *this* role says about the
-    gates -- which is this file and nothing else.
-    """
-    p = agent_dir / "instructions.md"
-    if not p.is_file():
-        return ""
-    return p.read_text(encoding="utf-8")
 
 
 def assemble_prompt(agent_dir: Path) -> str:

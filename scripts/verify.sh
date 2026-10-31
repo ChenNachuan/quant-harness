@@ -3501,6 +3501,8 @@ fi
 
 python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P0 --actor dev-debug \
   --action task_started --data '{"issue_key":"QUANT-901","agent":"dev-debug","role":"dev-debug"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P0 --actor dev-debug \
+  --action context_read --data '{"issue_key":"QUANT-901"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py writeback --workspace "$CT8" --phase P4 --actor dev-debug \
   --field finding --value "the config value was stale, not the code" --target QUANT-901 --issue-id QUANT-901 >/dev/null 2>&1
 if python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
@@ -5966,6 +5968,36 @@ if [ -x "$WS/bin/plan-intake" ] && "$WS/bin/plan-intake" --self-test >/dev/null 
 else
   bad "assembled bin/plan-intake cannot run --self-test"
 fi
+
+# The harness is a thing with claims of its own -- a ladder table, a count of
+# gates, a set of links, contracts, commands, definitions -- and nothing graded
+# them. `verify.sh` grades the work agents do; this grades the harness against
+# its own descriptions. One level up, same problem: a claim that greps to
+# nothing.
+echo "harness audit"
+HA_RC=0
+HA="$(python3 -I scripts/harness_audit.py 2>&1)" || HA_RC=$?
+if [ "$HA_RC" -eq 0 ] && printf '%s' "$HA" | grep -q '^harness_audit: clean'; then
+  ok "harness_audit: the harness matches its own descriptions"
+else
+  bad "harness_audit (rc=$HA_RC): $(printf '%s' "$HA" | head -3 | tr -d '\n' | head -c 300)"
+fi
+
+# And it must fail loudly rather than quietly stop looking. An audit that
+# exits 0 because a directory it needs is gone is the false green it exists
+# to prevent -- so run it once with gates/ out of reach and demand a 2.
+HAT="$(mktemp -d)"
+mkdir -p "$HAT/scripts" "$HAT/rules"
+cp scripts/harness_audit.py "$HAT/scripts/"
+printf '# x\n' > "$HAT/rules/x.md"
+HA_RC=0
+HA="$( (cd "$HAT" && python3 -I scripts/harness_audit.py) 2>&1)" || HA_RC=$?
+if [ "$HA_RC" -eq 2 ]; then
+  ok "harness_audit: a missing gates/ is exit 2, not a clean bill of health"
+else
+  bad "harness_audit without gates/ returned $HA_RC, expected 2"
+fi
+rm -rf "$HAT"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

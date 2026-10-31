@@ -261,18 +261,6 @@ def read_trace(path: Path) -> list[dict]:
     return events
 
 
-def filter_events(events: list[dict], action: str | None = None, phase: str | None = None,
-                  actor: str | None = None) -> list[dict]:
-    out = events
-    if action is not None:
-        out = [e for e in out if e.get("action") == action]
-    if phase is not None:
-        out = [e for e in out if e.get("phase") == phase]
-    if actor is not None:
-        out = [e for e in out if e.get("actor") == actor]
-    return out
-
-
 # ── validate ─────────────────────────────────────────────────────────────────
 
 

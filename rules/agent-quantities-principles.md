@@ -4,7 +4,7 @@ This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gates/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all twenty-two:
+Two design facts sit above all thirty:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
@@ -55,6 +55,14 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G20 | `gates/g20_dispatch_mention.py` | a dispatch that named nobody, named someone unreal, or never left | orchestrator |
 | G21 | `gates/g21_prompt_budget.py` | a prompt nobody can read and everyone pays for | orchestrator |
 | G22 | `gates/g22_contract_wired.py` | a contract nobody checks, or a role nobody declared an interface for | orchestrator |
+| G23 | `gates/g23_assignment_dispatched.py` | work that was allocated and never handed to anyone | orchestrator, plan |
+| G24 | `gates/g24_finalize_monopoly.py` | a merge or a done written by someone who is not the closer | finalize, orchestrator, dev, dev-debug |
+| G25 | `gates/g25_plan_before_work.py` | work that started before anyone planned it | orchestrator, plan |
+| G26 | `gates/g26_delivery_shipped.py` | a change that was made and then left in a directory nobody keeps | dev, dev-debug, test, review, finalize |
+| G27 | `gates/g27_branch_cleaned.py` | a merged PR whose source branch was left behind | finalize, dev, test, review |
+| G28 | `gates/g28_roadmap_advanced.py` | a roadmap that finished a stage and never opened the next one | orchestrator, plan |
+| G29 | `gates/g29_plan_description_settled.py` | a plan that committed to a cut while the description was still open | plan, orchestrator |
+| G30 | `gates/g30_claims_verifiable.py` | narrating a test, a gate or a file that is not in the tree | orchestrator, dev, dev-debug, test, review, finalize |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the

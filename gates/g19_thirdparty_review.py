@@ -241,11 +241,5 @@ def self_test() -> list[Case]:
     ]
 
 
-# The wrapper calls this so "approved" cannot mean one thing at the door and
-# another in the audit. Imported by path to stay importable from a workdir.
-def load_verdict_for():
-    return verdict_for
-
-
 if __name__ == "__main__":
     sys.exit(run_cli(sys.modules[__name__]))
