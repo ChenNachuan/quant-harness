@@ -147,7 +147,7 @@ tests/                            # 单元测试（python3 -I -m unittest discov
 ## 后续方向
 
 - `gates/checklist.py`：从 trace 自动核验 checklist（G4 的完整形态）
-- `harness_audit.py`：harness 自审与知识飞轮
+- 知识飞轮的回流管道（`scripts/harness_audit.py` 已落地：harness 自审，六维合规）
 - 数据完整性门：回刷前后行数 / checksum / 主键对不上就拒收（G18 的下半场）
 - 研究 / 数据 / 运维 / 风控 squad
 - 云端 Orbit Pod

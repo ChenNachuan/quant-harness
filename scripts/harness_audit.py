@@ -67,17 +67,37 @@ WORD_NUM = ("one two three four five six seven eight nine ten eleven twelve "
             "thirty").split()
 WORD_NUM_SET = set(WORD_NUM)
 
-#: A phrase that asserts the TOTAL number of gates, as opposed to a subset.
-#: Only these are checked -- "3 gates" in a sentence about one group is not a
-#: claim about the whole, and reporting it would be the noise that makes an
-#: audit ignored. `python3 gates/…` is why the count needs a word boundary.
-TOTAL_RE = re.compile(
-    r"(?:\b(?:the|all|every|共|总共)\b[\s，、]{0,2}(?:\w+[\s，、]{0,2}){0,2})?"
-    r"\b(\d+|" + "|".join(WORD_NUM) + r")\s+(?:hard\s+)?gates\b"
-    r"|(\d+)\s*道门"
-    r"|\ball\s+([a-z]+-[a-z]+)\b",
-    re.I,
+#: A phrase that asserts a TOTAL, as opposed to a subset. Only these are
+#: checked -- "3 gates" in a sentence about one group is not a claim about the
+#: whole, and reporting it would be the noise that makes an audit ignored.
+#: `python3 gates/…` is why the count needs a word boundary.
+#:
+#: Each rule names the noun it counts, so the dimension knows which truth to
+#: compare against. One rule per noun: a prose number is only checkable when
+#: the sentence says what it is counting.
+TOTAL_RULES = (
+    ("gates", re.compile(
+        r"(?:\b(?:the|all|every|共|总共)\b[\s，、]{0,2}(?:\w+[\s，、]{0,2}){0,2})?"
+        r"\b(\d+|" + "|".join(WORD_NUM) + r")\s+(?:hard\s+)?gates\b"
+        r"|(\d+)\s*道门"
+        r"|\ball\s+([a-z]+-[a-z]+)\b",
+        re.I,
+    )),
+    ("sections", re.compile(r"\b(\d+)\s*个?\s*sections?\b", re.I)),
 )
+
+
+def count_of(noun: str) -> int:
+    """What the repo actually has, for the noun a sentence counted."""
+    if noun == "gates":
+        return len(gate_modules())
+    if noun == "sections":
+        v = ROOT / "scripts" / "verify.sh"
+        if not v.is_file():
+            raise AuditUnavailable("scripts/verify.sh is missing")
+        return sum(1 for line in v.read_text(encoding="utf-8", errors="replace")
+                   .splitlines() if line.startswith('echo "'))
+    raise AuditUnavailable(f"no counter wired for {noun!r}")
 
 
 class Finding:
@@ -195,27 +215,29 @@ def dim_spec_covers_gates() -> list[Finding]:
 
 
 def dim_counts_are_correct() -> list[Finding]:
-    want = len(gate_modules())
     out: list[Finding] = []
+    want: dict[str, int] = {}
     for f in prose_files():
         text = f.read_text(encoding="utf-8", errors="replace")
-        for m in TOTAL_RE.finditer(text):
-            token = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-            if not token:
-                continue
-            # `all twenty-two` -- the branch that names no word "gates" after
-            # it. Only report when the spelled word really is a number, or
-            # "all fine-tuned" becomes a gate count.
-            if m.group(3) and m.group(3).lower() not in WORD_NUM_SET:
-                continue
-            said = token.lower()
-            said = str(WORD_NUM.index(said) + 1) if said in WORD_NUM_SET else said
-            if not said.isdigit() or int(said) == want:
-                continue
-            out.append(Finding(
-                "counts-are-correct",
-                f"{f.relative_to(ROOT)}:{lineno(text, m.start())}",
-                f"claims {said} gates; gates/ has {want}"))
+        for noun, rule in TOTAL_RULES:
+            for m in rule.finditer(text):
+                # The rules differ in how many groups they carry, so take
+                # whichever one filled in. `all fine-tuned` reaches here as
+                # "fine-tuned" and dies at the digit test -- no special case.
+                token = next((g for g in m.groups() if g), "").strip().lower()
+                if not token:
+                    continue
+                said = (str(WORD_NUM.index(token) + 1)
+                        if token in WORD_NUM_SET else token)
+                if not said.isdigit():
+                    continue
+                want.setdefault(noun, count_of(noun))
+                if int(said) == want[noun]:
+                    continue
+                out.append(Finding(
+                    "counts-are-correct",
+                    f"{f.relative_to(ROOT)}:{lineno(text, m.start())}",
+                    f"claims {said} {noun}; the repo has {want[noun]}"))
     return out
 
 

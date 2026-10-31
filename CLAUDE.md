@@ -16,7 +16,7 @@
 bash scripts/verify.sh    # 或 make verify — 必须全绿
 ```
 
-verify.sh 是 CI 的唯一入口，覆盖 30 道门的自测、装配冒烟、路径断言等 16 个 section。
+verify.sh 是 CI 的唯一入口，覆盖 30 道门的自测、装配冒烟、路径断言等 25 个 section。
 
 ## daemon 合约摘要
 
