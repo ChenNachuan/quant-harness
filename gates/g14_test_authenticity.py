@@ -137,12 +137,71 @@ def _copy_pair(tree: ast.AST, path: Path) -> bool:
     return not (imported - STDLIBISH)
 
 
+def _git_ancestor(path: Path) -> Path | None:
+    """The checkout `path` sits in, or None. `path` may be a file or a dir."""
+    for anc in (path, *path.parents):
+        if (anc / ".git").exists():
+            return anc
+    return None
+
+
+def _resolve_root(workspace, events, cli_repo_root=None):
+    """Where `code_changed`'s paths live, as a directory we can look in.
+
+    Three statements, in order of how much one is worth.
+
+    `--repo-root` -- the operator named it. Nothing inferred outranks that.
+
+    A `.git` ancestor of an absolute path in `code_changed.data.files` -- the
+    run said where its code is, and a checkout is exactly what those paths
+    are relative to. Inferred, but from the run's own statement rather than
+    from where this gate happens to be standing. Two absolute paths that
+    reach different checkouts is a run describing two repositories, which is
+    not a thing one `test_run` can be corroborated against.
+
+    `workspace` -- the only thing left to say.
+
+    Between the second and the third there is a refusal rather than a
+    fallback: an absolute path that reaches no `.git` is a file somewhere with
+    no evidence of a repository behind it. Resolving that against the
+    workspace is the guess this gate exists to stop.
+
+    Returns `(root, error)`: exactly one is set. An empty error with a root is
+    a resolution; a root of None with an error is "do not judge".
+    """
+    if cli_repo_root:
+        return Path(cli_repo_root), ""
+    found: dict = {}
+    abs_seen = 0
+    for e in events_with(events, "code_changed"):
+        for raw in (e.get("data") or {}).get("files") or []:
+            name = str(raw)
+            if not name.startswith("/"):
+                continue
+            abs_seen += 1
+            anc = _git_ancestor(Path(name))
+            if anc is not None:
+                found[str(anc)] = anc
+    if abs_seen:
+        if len(found) > 1:
+            return None, (f"code_changed names absolute paths in "
+                          f"{len(found)} different checkouts "
+                          f"({', '.join(sorted(found))}) -- one run, one "
+                          f"repository; pass --repo-root <dir> to say which")
+        if found:
+            return next(iter(found.values())), ""
+        return None, (f"code_changed names {abs_seen} absolute path(s) but none "
+                      f"of them reaches a .git directory -- pass --repo-root "
+                      f"<dir> rather than have this gate guess")
+    return (Path(workspace) if workspace else Path.cwd()), ""
+
+
 def analyse_file(path: Path, root: Path) -> list[str]:
     problems: list[str] = []
     try:
         rel = path.resolve().relative_to(root.resolve())
     except ValueError:
-        return [f"{path} is outside the workspace — a test you copied elsewhere proves nothing"]
+        return [f"{path} is outside the repository root {root} — a test you copied elsewhere proves nothing"]
     del rel
 
     if not path.is_file():
@@ -181,9 +240,26 @@ def analyse_file(path: Path, root: Path) -> list[str]:
     return problems
 
 
-def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None,
+          repo_root=None) -> GateResult:
     events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
-    root = Path(workspace) if workspace else Path.cwd()
+    root, root_err = _resolve_root(workspace, events, repo_root)
+    if root is None:
+        # No verdict on the tests, because none of them was looked at. A gate
+        # that cannot find what it is grading must not pass -- that would be
+        # the false green it exists to prevent -- but calling the tests bad
+        # would be a judgement on evidence it never read. So: refuse, and say
+        # what would let it proceed. The remedy is an operator's, hence human.
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence=f"no judgement: {root_err}",
+            hint="point the gate at the checkout: "
+                 "gates/g14_test_authenticity.py --repo-root <dir>, or have "
+                 "code_changed record paths inside one repository",
+            detail={"problems": [root_err], "judged": False,
+                    "test_files": 0, "test_funcs": 0,
+                    "bounce_to": "human"},
+        )
     problems: list[str] = []
 
     runs = events_with(events, "test_run")
@@ -426,6 +502,40 @@ def self_test() -> list[Case]:
         "def test_make_payload():\n    assert make_payload() == 42\n",
     })
 
+    def checkout(files: dict[str, str]) -> Path:
+        """`isolated`, but it is a git checkout -- so a path can find it."""
+        r = isolated(files)
+        (r / ".git").mkdir()
+        return r
+
+    def no_judgement(events, ws):
+        """A gate that cannot find what it is grading renders no verdict.
+
+        It must fail -- passing would be the false green it exists to prevent
+        -- but failing as if it had read the tests would be a judgement on
+        evidence it never saw. `judged` is the difference.
+        """
+        res = check(events, ws)
+        assert res.detail.get("judged") is False, res.evidence
+        return res
+
+    # A checkout outside the workspace. If the root were taken from the
+    # workspace this run would report "file missing" and an uncorroborated
+    # count; passing is what says the path found its own repository.
+    out_of_ws = checkout({
+        "test_abs.py": "import mod\ndef test_add():\n    assert mod.add(1, 2) == 3\n",
+    })
+    # The same file, recorded as a relative path, has no way to say where it
+    # is -- so the root falls back to the workspace, nothing corroborates the
+    # count, and that is reported rather than passed. The inference helps only
+    # a run that records where its code lives; this is what the rest gets.
+    no_git = isolated({
+        "test_noabs.py": "import mod\ndef test_add():\n    assert mod.add(1, 2) == 3\n",
+    })
+    other_ws = checkout({
+        "test_other.py": "import mod\ndef test_add():\n    assert mod.add(1, 2) == 3\n",
+    })
+
     return [
         Case("real-test", [code("test_good.py"), run(1)], True, workspace=root),
         Case("no-assert", [code("test_noassert.py")], False, workspace=root),
@@ -499,6 +609,34 @@ def self_test() -> list[Case]:
         # pasted in and the file imports nothing under test.
         Case("pasted-implementation-with-no-import-is-a-copy",
              [code("test_pasted.py")], False, workspace=helper_root),
+        # ── where the code is, decided from what the run said ─────────────
+        # An absolute path reaches its own checkout even when that checkout
+        # is not the workspace. QUANT-20's shape: the code lives over there.
+        Case("absolute-path-finds-its-own-checkout",
+             [code(str(out_of_ws / "test_abs.py")), run(1)], True,
+             workspace=barren_root),
+        # An explicit root outranks inference and is the operator's escape
+        # hatch when the paths are relative.
+        Case("explicit-repo-root-is-obeyed",
+             [code("test_abs.py"), run(1)], True, workspace=barren_root,
+             check_fn=lambda ev, ws: check(ev, ws, repo_root=out_of_ws)),
+        # An absolute path with no repository behind it is not evidence about
+        # tests. Refused, and explicitly NOT judged.
+        Case("absolute-path-without-a-checkout-is-no-judgement",
+             [code(str(no_git / "test_noabs.py")), run(1)], False,
+             workspace=barren_root, check_fn=no_judgement),
+        # One run, one repository. Two checkouts is not something a single
+        # test_run can be corroborated against.
+        Case("two-checkouts-is-no-judgement",
+             [code(str(out_of_ws / "test_abs.py"),
+                   str(other_ws / "test_other.py")), run(1)], False,
+             workspace=barren_root, check_fn=no_judgement),
+        # The ceiling above: a relative path names nothing about location, so
+        # the root is the workspace and an empty workspace corroborates no
+        # count. Reported, not silently passed -- the inference is for runs
+        # that record where their code lives.
+        Case("relative-path-outside-stays-uncorroborated",
+             [code("test_noabs.py"), run(1)], False, workspace=barren_root),
     ]
 
 

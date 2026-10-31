@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -731,6 +732,21 @@ def build(events: list[dict]) -> list[dict]:
 # ── CLI contract ─────────────────────────────────────────────────────────────
 
 
+def _invoke_check(module, events, workspace, **extra):
+    """Call `check` with the shared arguments plus the optional ones it takes.
+
+    Gates agree on `check(events, workspace, issue_key=…)`. A gate may take
+    more -- G14 takes `repo_root` so it can find a checkout that is not the
+    workspace -- and is given it; a gate that does not is called without it.
+    The contract is the shared arguments, not identical arity, and a flag no
+    gate reads is still a flag the operator can set without it exploding.
+    """
+    params = inspect.signature(module.check).parameters
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        extra = {k: v for k, v in extra.items() if k in params}
+    return module.check(events, workspace, **extra)
+
+
 def run_cli(module, argv: list[str] | None = None) -> int:
     gid = getattr(module, "GATE_ID", "?")
 
@@ -738,6 +754,9 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     p.add_argument("--workspace", help="task working directory")
     p.add_argument("--issue", help="issue key for this run (or set QUANT_ISSUE_KEY)")
     p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/task/…)")
+    p.add_argument("--repo-root",
+                   help="the checkout the change was made in, when it is not "
+                        "the workspace (read by the gates that resolve files)")
     p.add_argument("--json", action="store_true", help="machine-readable result")
     p.add_argument("--self-test", action="store_true", help="run the built-in fixtures")
     a = p.parse_args(argv)
@@ -758,7 +777,8 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        result = module.check(events, a.workspace, issue_key=issue_key)
+        result = _invoke_check(module, events, a.workspace,
+                               issue_key=issue_key, repo_root=a.repo_root)
     except Exception as exc:  # noqa: BLE001
         print(f"{gid}: check raised {exc!r}", file=sys.stderr)
         return 2
