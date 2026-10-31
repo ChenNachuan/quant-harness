@@ -886,11 +886,12 @@ def assemble_prompt_owner_layers(agent_dir: Path) -> str:
     """The seat's own layers of the prompt: non-core prefixes + its brief.
 
     `assemble_prompt` puts `_prefix.core.md` in front of every agent, and that
-    file's tail lists all 29 gates as copyable `python3 gates/gNN_*.py` lines.
-    Grading that assembled text asked "does this owner wire its gates?" against
-    a document that answers yes for everyone, for every gate -- so G11's
-    `_cited` and G12's `_invoked` returned true for all 29 and both gates were
-    permanently green while nobody wired anything.
+    file's tail used to list every gate as a copyable `python3 gates/gNN_*.py`
+    line. Grading that assembled text asked "does this owner wire its gates?"
+    against a document that answered yes for everyone, for every gate -- so
+    G11's `_cited` and G12's `_invoked` returned true for all of them and both
+    gates were permanently green while nobody wired anything. The tail now
+    runs the set as a glob, which answers yes just as loudly.
 
     The core layer is the runbook for running the whole set. It is not evidence
     that a *seat* wired the gates it owns. What is evidence is the layers that
@@ -911,7 +912,7 @@ def owner_brief(agent_dir: Path) -> str:
 
     `assemble_prompt` is prefixes + this file, and the prefixes are shared by
     every role. G11/G12 grading the assembled result meant the bulk gate list
-    in `_prefix.core.md` cited all 29 gates for everybody, and every owner read
+    in `_prefix.core.md` cited every gate for everybody, and every owner read
     as wired. What those two gates own is what *this* role says about the
     gates -- which is this file and nothing else.
     """

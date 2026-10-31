@@ -189,6 +189,14 @@ python3 tools/trace_writer.py emit \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
+Open with `task_started`. One trace holds every issue that ran here, so name
+yours first — `gates/verdict.py` accepts no verdict without it:
+
+```
+python3 tools/trace_writer.py emit --workspace . --phase P0 --actor <you> \
+  --action task_started --data '{"issue_key":"QUANT-34","agent":"<you>","role":"<seat>"}'
+```
+
 The trace is append-only. Actions are a closed set and every action names its
 required fields; a rejected event means the event is wrong, not the writer.
 `seq` is assigned by the writer — `--seq` is ignored.

@@ -1,4 +1,4 @@
-# Agent quantities principles — the 22 hard gates
+# Agent quantities principles — the 30 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gates/`, not a paragraph here. If this document and a gate
@@ -804,6 +804,24 @@ the allowance expires, so it has to be resolved.
 `agents/*/contract.yaml` · `scripts/sync-agents.py` (`parse_template`, which
 now reads lists of maps).
 
+## G22 — a contract nobody checks is decoration
+
+**拦什么.** A contract that is written and never invoked, or a role with no
+declared interface at all.
+
+**怎么实现.** PAS-848/850 shipped three complete phase gates in
+`develop.py`, `ac_satisfaction.py` and `realtime_verify.py` and the dev prompt
+never called any of them. The agent walked past every one. A contract that is
+written and never checked is that same failure in a better costume.
+
+So G22 checks the wiring itself: `gates/contract.py` has to be invoked from
+the shared prompt, once, for every role — one place rather than seven copies
+of the same instruction. A role whose `contract.yaml` declares no interface is
+the other half of the same finding.
+
+**常踩的坑.** Writing the contract is not the work. If nothing calls it, the
+interface is a wish.
+
 ## G23 — what was allocated got dispatched
 
 **拦什么.** An `assignment` entry with no `agent` · one naming an agent that is
@@ -989,13 +1007,42 @@ other's.
 `tools/trace_writer.py` (`writeback`) ·
 `templates/issue-description.md` (write authority).
 
+## G30 — a claim about the tree has to name something in the tree
+
+**拦什么.** Narration that names a test, a gate or a file which is not there.
+
+**怎么实现.** A run narrates what it did: "the 107 tests pass", "`window_keys`
+is now the window predicate". Those sentences are read as evidence, and every
+other gate checks the work rather than the report of the work.
+
+G30 reads the trace and nothing else — commit messages and `task/*.json` carry
+the same narration and are just as writable, and a gate that trusts the thing
+it audits is not a gate. Three classes are checked and nothing else:
+
+| class | must |
+| --- | --- |
+| file paths | exist on disk |
+| test names (`test_*`, two underscores or more) | be discoverable |
+| gate names (`gNN_*`) | be a gate module |
+
+Paths are blanked before the symbol scan: `task/g11_repro_local.log` read as a
+bare token is a gate named `g11_repro_local`. Existence only — a test that
+exists and passes for the wrong reason is a finding for CI's real run, not for
+a scan of prose.
+
+**常踩的坑.** A name that is not there is not automatically a lie. A claim goes
+*stale* when a later rewrite deletes the code and leaves the narration — G30
+cannot tell that from a fabrication and does not pretend to. The sentence a
+human needs is the same either way.
+
 ## Adding a gate
 
 1. Write `gates/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,
    `GATE_STOPS`, `BOUNCE_TARGET`, `check`, `self_test`.
 2. Declare the owners that must call it.
 3. Declare where its failures go, from the closed enum.
-4. Add a real invocation line to `prompts/_prefix.core.md`.
+4. Wire it into the seats that own it: a command-shaped invocation in each
+   owner's `instructions.md`, the way the other gates are listed there.
 5. Document it here.
 
 Skip (4) and G12 fails. Skip (2) or (3) and G11 fails. That is the point.

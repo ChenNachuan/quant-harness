@@ -3498,6 +3498,8 @@ else
   bad "dev-debug cannot start: $(python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
 fi
 
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P0 --actor dev-debug \
+  --action task_started --data '{"issue_key":"QUANT-901","agent":"dev-debug","role":"dev-debug"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py writeback --workspace "$CT8" --phase P4 --actor dev-debug \
   --field finding --value "the config value was stale, not the code" --target QUANT-901 --issue-id QUANT-901 >/dev/null 2>&1
 if python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
@@ -4958,7 +4960,7 @@ else
 fi
 
 # --- G11/G12 判的是本角色自己的声明，不是共享前缀 ---------------------
-# 前缀把 29 道门列给每个人，判拼装 prompt 就人人已接线。对象是 seat 自己的
+# 前缀曾把每道门列给每个人，判拼装 prompt 就人人已接线。对象是 seat 自己的
 # gates: 声明；G11 管「提到没有」，G12 管「有没有可抄可跑的调用」。
 GW_PY="$(mktemp)"
 cat > "$GW_PY" <<'PY'
@@ -4973,7 +4975,7 @@ from gates._lib import owner_gate_claim
 bad = []
 td = Path(tempfile.mkdtemp())
 
-# The shared prefix lists all 29 gates for everybody. Grading the *assembled*
+# The shared prefix runs the whole gate set for everybody. Grading the *assembled*
 # prompt made every owner read as wired for every gate it owns -- the false
 # green this whole pair of gates exists to refuse. The object is the seat's
 # own claim now.
@@ -5017,7 +5019,7 @@ else
 fi
 
 # --- 反向断言：core 齐全也不得替 owner 背书 --------------------------------
-# core 前缀末尾的 bash 块把 29 道门全列成可抄命令，装配进每个 agent。判
+# core 前缀末尾的 bash 块把整套门列成可抄命令，装配进每个 agent。判
 # assembled 就人人已接线。语料是 owner 自有层；self_test 走纯函数绕过了装配。
 GA_PY="$(mktemp)"
 cat > "$GA_PY" <<'PY'
@@ -5034,7 +5036,7 @@ bad = []
 td = Path(tempfile.mkdtemp())
 
 # The regression this whole group is about: `prompts/_prefix.core.md` ends
-# with a bash block listing all 29 gates as copyable `python3 gates/gNN_*.py`
+# with a bash block running every gate as a copyable `python3 gates/gNN_*.py`
 # lines, and `assemble_prompt` puts that file in front of every agent. G11's
 # `_cited` and G12's `_invoked` graded that assembled text and answered yes
 # for every owner, for every gate -- both permanently green while nobody

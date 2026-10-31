@@ -80,7 +80,7 @@ tools/trace_writer.py             # execution_trace.jsonl 的唯一写入口
 
 gates/
 ├── _lib.py                       # GateResult / Case / trace 读取 / CLI 契约
-├── g01…g29                       # 29 道可执行硬门，G01..G29 连续
+├── g01…g30                       # 30 道可执行硬门，G01..G30 连续
 ├── verdict.py                    # 从 trace 反推单轮 verdict
 ├── finalize.py                   # 整体验收：硬门 + AC 主判
 └── contract.py                   # 开工前置 / 收尾契约校验

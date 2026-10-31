@@ -3,8 +3,8 @@
 
 A run narrates what it did: "the 107 tests pass", "`test_x` passes under
 discover", "`window_keys` is now the window predicate". Those sentences are
-evidence-shaped and they are read as evidence. 29 gates checked the work and
-none checked the *report* of the work.
+evidence-shaped and they are read as evidence. Every other gate checked the
+work; none checked the *report* of the work.
 
 So: when narration names a test, a gate or a file, that thing has to exist.
 

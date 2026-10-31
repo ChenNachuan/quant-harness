@@ -13,6 +13,13 @@ inputs_required:
     from: dev
 
 produces_required:
+  # Opening the run. `task_started.issue_key` is the authoritative statement
+  # of which issue this work is on -- `gates/contract.py` says so and
+  # `gates/verdict.py` needs one before any verdict is considered. It sat in
+  # ACTION_SCHEMA and in every MUST_HAVE while no contract, brief or prompt
+  # ever asked for it.
+  - key: task_started
+    kind: trace_event
   - key: review_verdict
     kind: trace_event
 
