@@ -98,6 +98,16 @@ def find_orphans(gate_specs: list[dict], prompts: dict[str, str],
     return out
 
 
+def _environment_fault(expected: list[str], prompts: dict[str, str]) -> bool:
+    """True when nothing at all could be assembled.
+
+    One owner missing is a wiring gap. Every owner missing is the assembly
+    that never ran -- a different finding, and one that deserves its own row
+    instead of one per (gate, owner) pair.
+    """
+    return bool(expected) and not any(prompts.get(o) for o in expected)
+
+
 def find_bounce_problems(mods) -> list[str]:
     """Every gate must name who absorbs its failure. Pure, so it is testable."""
     out: list[str] = []
@@ -137,6 +147,25 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
             problems.append(f"cannot assemble prompt for {d.name}: {exc}")
 
     orphans = find_orphans(specs, prompts, _ALLOWED_ORPHAN_OWNERS, today)
+
+    # A missing owner or two is a wiring gap and stays a per-pair finding. Not
+    # one owner prompt assembling at all is a different thing: `agents/` is
+    # gone or the assembly never ran, and reporting it as 100+ orphaned gates
+    # buries that in noise the reader has to count. One environment fault, one
+    # row.
+    expected_owners = sorted({o for s in specs for o in s["owners"]})
+    resolved = [o for o in expected_owners if prompts.get(o)]
+    if _environment_fault(expected_owners, prompts):
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="no owner prompt could be assembled - agents/ is missing "
+                     "or the assembly has not run",
+            hint="run scripts/sync-agents.py and check the assembly; this is "
+                 "an environment fault, not orphaned gates",
+            detail={"owners_expected": expected_owners, "owners_resolved": [],
+                    "gates": len(specs)},
+        )
+
     for o in orphans:
         problems.append(f"{o['gate']} is not wired into owner {o['owner']!r}: {o['why']}")
 
@@ -228,6 +257,19 @@ def self_test() -> list[Case]:
                              [{"gate": "G7", "owner": "ghost", "issue_id": "Q-1",
                                "expires_at": "2099-01-01", "reason": "x"}], True),
         _missing_prompt_case("missing-owner-no-allowance", [], False),
+        # Zero owners assembling is the assembly that never ran, not one row
+        # per (gate, owner) pair. The threshold is "none at all": one owner
+        # still assembling is a real wiring gap and stays a real finding.
+        Case("env-fault-when-nothing-assembles", [], True,
+             check_fn=lambda _e, _ws: GateResult(
+                 gate=GATE_ID,
+                 passed=_environment_fault(["dev", "test"], {"dev": "", "test": None}),
+                 evidence="zero owner prompts assembled")),
+        Case("one-owner-left-is-not-an-env-fault", [], True,
+             check_fn=lambda _e, _ws: GateResult(
+                 gate=GATE_ID,
+                 passed=not _environment_fault(["dev", "test"], {"dev": "x", "test": ""}),
+                 evidence="one owner still assembles")),
     ]
 
 

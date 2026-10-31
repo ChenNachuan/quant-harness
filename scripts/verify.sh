@@ -5848,14 +5848,19 @@ else
 fi
 
 # --json is the machine-readable contract plan reads. A renamed or dropped key
-# would keep the text checks green and silently break that reader.
+# would keep the text checks green and silently break that reader. The set is
+# compared exactly, so adding `plan_equivalent` had to land here too -- it is
+# what G25 accepts instead of a plan, and it is computed by this tool rather
+# than declared by an agent.
 PI_JSON="$("$PI" --description-file "$PI_IN" --json 2>&1 || true)"
 if printf '%s' "$PI_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-assert set(d) == {"sections", "checklist"}, sorted(d)
+assert set(d) == {"sections", "checklist", "plan_equivalent"}, sorted(d)
 assert isinstance(d["sections"], dict) and d["checklist"], d
 assert "目标" in d["sections"] and "实施时定稿项" in d["sections"], sorted(d["sections"])
+assert isinstance(d["plan_equivalent"], bool), d["plan_equivalent"]
+assert d["plan_equivalent"] is False, "a gap-ridden description is not plan-equivalent"
 ' 2>/dev/null; then
   ok "plan-intake --json carries sections and checklist"
 else

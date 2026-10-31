@@ -375,6 +375,14 @@ class GateResult:
     evidence: str = ""
     hint: str = ""
     detail: dict = field(default_factory=dict)
+    # A gate that stops work and says only "it failed" is half a gate: the
+    # runner is parked with a verdict and no way out. `repair_hint` is the one
+    # sentence naming what to do about it; `suggestions` are the concrete
+    # candidate actions when there is more than one. Both are advice about the
+    # work, not about the judgement -- `passed` is what the gate decided and
+    # nothing here softens it.
+    repair_hint: str = ""
+    suggestions: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict:
         return {
@@ -383,6 +391,8 @@ class GateResult:
             "evidence": self.evidence,
             "hint": self.hint,
             "detail": self.detail,
+            "repair_hint": self.repair_hint,
+            "suggestions": self.suggestions,
         }
 
 
