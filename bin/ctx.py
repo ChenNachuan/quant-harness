@@ -751,13 +751,40 @@ def cmd_distill(args: argparse.Namespace) -> int:
         return _distill_into(key, args)
 
 
+def _trace_files(trace):
+    """Every trace file behind a `--trace` argument, whatever the layout.
+
+    A workspace used to hold one `task/execution_trace.jsonl`. It now holds
+    one file per issue under `task/execution_traces/`. Accept the old file,
+    any single file, or the directory that holds them -- and when the old
+    path is named but is no longer where the writer puts anything, look in
+    the directory beside it rather than return no facts at all. "Read the
+    trace the gates use" has to keep meaning that while the writer changes
+    shape underneath it.
+    """
+    if trace is None:
+        return []
+    if trace.is_file():
+        return [trace]
+    if not trace.is_dir():
+        if not trace.name:
+            return []
+        trace = trace.parent
+        if not trace.is_dir():
+            return []
+    out = sorted(trace.glob("*.jsonl"))
+    sub = trace / "execution_traces"
+    if sub.is_dir():
+        out += sorted(sub.glob("*.jsonl"))
+    return out
+
+
 def _distill_into(key: str, args: argparse.Namespace) -> int:
     doc = read_doc(key)
 
     events: list[dict] = []
-    trace = Path(args.trace) if args.trace else None
-    if trace and trace.is_file():
-        for line in trace.read_text(encoding="utf-8").splitlines():
+    for src in _trace_files(Path(args.trace) if args.trace else None):
+        for line in src.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue

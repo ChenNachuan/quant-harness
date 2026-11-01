@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -387,6 +388,14 @@ class GateResult:
     evidence: str = ""
     hint: str = ""
     detail: dict = field(default_factory=dict)
+    # A gate that stops work and says only "it failed" is half a gate: the
+    # runner is parked with a verdict and no way out. `repair_hint` is the one
+    # sentence naming what to do about it; `suggestions` are the concrete
+    # candidate actions when there is more than one. Both are advice about the
+    # work, not about the judgement -- `passed` is what the gate decided and
+    # nothing here softens it.
+    repair_hint: str = ""
+    suggestions: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict:
         return {
@@ -395,6 +404,8 @@ class GateResult:
             "evidence": self.evidence,
             "hint": self.hint,
             "detail": self.detail,
+            "repair_hint": self.repair_hint,
+            "suggestions": self.suggestions,
         }
 
 
@@ -512,21 +523,21 @@ def read_events(workspace: str | Path | None = None,
     if workspace is None:
         return []
     if issue_key is None:
+        # No issue named: the question is about the workspace, and the
+        # workspace may hold a legacy shared trace, one file per issue, or
+        # both -- a shared trace carrying the workspace's authority decisions
+        # and per-issue files carrying the work. Returning whichever file was
+        # non-empty first meant a gate asked about the workspace ran on the
+        # bypasses and never saw the code.
+        groups: list[list[dict]] = []
         shared = w.trace_path(workspace)
         if shared.is_file():
-            shared_events = w.read_trace(shared)
-            if shared_events:
-                return shared_events
-        # Shared is empty or absent: fall back to per-issue files so
-        # derivation (run_cli / finalize / verdict) can still find events
-        # after a migration emptied the shared trace.
+            groups.append(w.read_trace(shared))
         traces_dir = Path(workspace) / "task" / "execution_traces"
         if traces_dir.is_dir():
-            all_events: list[dict] = []
             for p in sorted(traces_dir.glob("*.jsonl")):
-                all_events.extend(w.read_trace(p))
-            return all_events
-        return []
+                groups.append(w.read_trace(p))
+        return _merge_and_order(*groups)
     raw = str(issue_key)
     canon = _ctx_alias_map(workspace).get(raw, raw)
     per_issue: list[dict] = []
@@ -539,22 +550,7 @@ def read_events(workspace: str | Path | None = None,
         shared_events = w.read_trace(shared)
         swept = _sweep_shared_for_issue(shared_events, canon, raw, workspace)
         if per_issue:
-            # Dedup by content fingerprint (excluding seq) then sort by ts
-            # so seq ordering reflects chronological order.
-            seen: set[str] = set()
-            merged: list[dict] = []
-            for ev in per_issue + swept:
-                fp = json.dumps(
-                    {k: v for k, v in ev.items() if k != "seq"},
-                    sort_keys=True, ensure_ascii=False,
-                )
-                if fp not in seen:
-                    seen.add(fp)
-                    merged.append(ev)
-            merged.sort(key=lambda e: str(e.get("ts") or ""))
-            for i, ev in enumerate(merged, 1):
-                ev["seq"] = i
-            return merged
+            return _merge_and_order(per_issue, swept)
         # No per-issue file yet: swept events are all we have.
         if swept:
             swept.sort(key=lambda e: str(e.get("ts") or ""))
@@ -565,6 +561,50 @@ def read_events(workspace: str | Path | None = None,
         # that predates the split is still graded rather than empty.
         return shared_events
     return per_issue
+
+
+def _merge_and_order(*groups: list[dict]) -> list[dict]:
+    """One run's events from several sources, in `seq` order.
+
+    Two rules, and the difference between them is the whole point.
+
+    *Within a source, keep everything.* Two writes that happen to be
+    identical are two writes -- `gate_bypass_cleared` twice for the same gate,
+    by the same person, within the same second. Collapsing them left the
+    second clear discarded as a duplicate of the first, so the waiver it
+    revoked stayed live. It only ever looked correct when the pair straddled
+    a second boundary, which is how it survived being green half the time.
+
+    *Across sources, keep one.* A migration that copies rather than moves
+    leaves the same event in two files, renumbered, so `seq` is not the
+    identity to dedupe on -- the content is, and only when it arrives from
+    somewhere else.
+
+    `seq` is the writer's order across the whole workspace and is left alone.
+    """
+    merged: list[dict] = []
+    known: set[str] = set()          # fingerprints taken from earlier sources
+    for group in groups:
+        here: set[str] = set()
+        for ev in group:
+            fp = json.dumps({k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False)
+            if fp in known:
+                continue             # a copy of something already taken
+            merged.append(ev)
+            here.add(fp)
+        known |= here
+    # Chronological, with the writer's `seq` breaking ties inside a second --
+    # ts is second-precision on purpose, and two writes in the same second
+    # still happened in an order the writer knows. Renumber afterwards so the
+    # merged view's `seq` means "chronological", which is what G2 and G18
+    # compare. (`check_trace` reads the file's own seq; each is consistent
+    # within its own view.)
+    merged.sort(key=lambda e: (str(e.get("ts") or ""),
+                               e.get("seq") if isinstance(e.get("seq"), int) else 0))
+    for i, ev in enumerate(merged, 1):
+        ev["seq"] = i
+    return merged
 
 
 def _assembly_roots() -> list[Path]:
@@ -757,6 +797,21 @@ def build(events: list[dict]) -> list[dict]:
 # ── CLI contract ─────────────────────────────────────────────────────────────
 
 
+def _invoke_check(module, events, workspace, **extra):
+    """Call `check` with the shared arguments plus the optional ones it takes.
+
+    Gates agree on `check(events, workspace, issue_key=…)`. A gate may take
+    more -- G14 takes `repo_root` so it can find a checkout that is not the
+    workspace -- and is given it; a gate that does not is called without it.
+    The contract is the shared arguments, not identical arity, and a flag no
+    gate reads is still a flag the operator can set without it exploding.
+    """
+    params = inspect.signature(module.check).parameters
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        extra = {k: v for k, v in extra.items() if k in params}
+    return module.check(events, workspace, **extra)
+
+
 def run_cli(module, argv: list[str] | None = None) -> int:
     gid = getattr(module, "GATE_ID", "?")
 
@@ -764,6 +819,9 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     p.add_argument("--workspace", help="task working directory")
     p.add_argument("--issue", help="issue key for this run (or set QUANT_ISSUE_KEY)")
     p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/task/…)")
+    p.add_argument("--repo-root",
+                   help="the checkout the change was made in, when it is not "
+                        "the workspace (read by the gates that resolve files)")
     p.add_argument("--json", action="store_true", help="machine-readable result")
     p.add_argument("--self-test", action="store_true", help="run the built-in fixtures")
     a = p.parse_args(argv)
@@ -795,7 +853,8 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        result = module.check(events, a.workspace, issue_key=issue_key)
+        result = _invoke_check(module, events, a.workspace,
+                               issue_key=issue_key, repo_root=a.repo_root)
     except Exception as exc:  # noqa: BLE001
         print(f"{gid}: check raised {exc!r}", file=sys.stderr)
         return 2
@@ -874,13 +933,6 @@ def iter_gate_modules():
         yield importlib.import_module(f"gates.{name}")
 
 
-def iter_all_modules():
-    for info in sorted(pkgutil.iter_modules([str(GATE_DIR)]), key=lambda i: i.name):
-        if info.name.startswith("_"):
-            continue
-        yield importlib.import_module(f"gates.{info.name}")
-
-
 # ── assembled prompts (G11/G12 inspect what the agent actually reads) ────────
 
 
@@ -933,11 +985,12 @@ def assemble_prompt_owner_layers(agent_dir: Path) -> str:
     """The seat's own layers of the prompt: non-core prefixes + its brief.
 
     `assemble_prompt` puts `_prefix.core.md` in front of every agent, and that
-    file's tail lists all 29 gates as copyable `python3 gates/gNN_*.py` lines.
-    Grading that assembled text asked "does this owner wire its gates?" against
-    a document that answers yes for everyone, for every gate -- so G11's
-    `_cited` and G12's `_invoked` returned true for all 29 and both gates were
-    permanently green while nobody wired anything.
+    file's tail used to list every gate as a copyable `python3 gates/gNN_*.py`
+    line. Grading that assembled text asked "does this owner wire its gates?"
+    against a document that answered yes for everyone, for every gate -- so
+    G11's `_cited` and G12's `_invoked` returned true for all of them and both
+    gates were permanently green while nobody wired anything. The tail now
+    runs the set as a glob, which answers yes just as loudly.
 
     The core layer is the runbook for running the whole set. It is not evidence
     that a *seat* wired the gates it owns. What is evidence is the layers that
@@ -951,21 +1004,6 @@ def assemble_prompt_owner_layers(agent_dir: Path) -> str:
 def owner_gate_claim(agent_dir: Path) -> str:
     """Alias kept for the callers; the judge object is the seat's own layers."""
     return assemble_prompt_owner_layers(agent_dir)
-
-
-def owner_brief(agent_dir: Path) -> str:
-    """The role's own instructions, with no shared prefix.
-
-    `assemble_prompt` is prefixes + this file, and the prefixes are shared by
-    every role. G11/G12 grading the assembled result meant the bulk gate list
-    in `_prefix.core.md` cited all 29 gates for everybody, and every owner read
-    as wired. What those two gates own is what *this* role says about the
-    gates -- which is this file and nothing else.
-    """
-    p = agent_dir / "instructions.md"
-    if not p.is_file():
-        return ""
-    return p.read_text(encoding="utf-8")
 
 
 def assemble_prompt(agent_dir: Path) -> str:

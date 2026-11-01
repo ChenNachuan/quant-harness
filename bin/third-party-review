@@ -58,6 +58,7 @@ usage() {
 }
 
 WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
+ISSUE="${QUANT_ISSUE_KEY:-}"
 FROM=""
 TO=""
 COMMIT=""
@@ -77,6 +78,7 @@ need_value() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace)  need_value "$@"; WORKSPACE="$2"; shift 2 ;;
+    --issue)      need_value "$@"; ISSUE="$2"; shift 2 ;;
     --from)       need_value "$@"; FROM="$2"; shift 2 ;;
     --to)         need_value "$@"; TO="$2"; shift 2 ;;
     --commit)     need_value "$@"; COMMIT="$2"; shift 2 ;;
@@ -144,13 +146,14 @@ fi
 
 # Grade it with the gate's own rule, then emit the verdict it implies. Both
 # halves read one mapping.
-python3 -I - "$OUT" "$WORKSPACE" "$TW" "$G19" "$FROM" "$TO" "$COMMIT" <<'PY'
+python3 -I - "$OUT" "$WORKSPACE" "$TW" "$G19" "$FROM" "$TO" "$COMMIT" "$ISSUE" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
 
 report_path, ws, tw, g19p = (Path(sys.argv[1]), Path(sys.argv[2]),
                              Path(sys.argv[3]), Path(sys.argv[4]))
 FROM, TO, COMMIT = (sys.argv[5], sys.argv[6], sys.argv[7])
+ISSUE = sys.argv[8] if len(sys.argv) > 8 else ""
 
 spec = importlib.util.spec_from_file_location("g19", g19p)
 g19 = importlib.util.module_from_spec(spec)
@@ -225,6 +228,7 @@ data = {
     "must_fix_count": must_fix,
     "severity_counts": sev,
     "category_counts": cat,
+    "issue_key": ISSUE,
     "report_path": str(report_path),
     "reviewed_from": FROM or "",
     "reviewed_to": TO or "",
@@ -232,6 +236,12 @@ data = {
     "unplaceable_findings": unplaceable,
 }
 
+# A verdict is evidence about one issue's work, and the writer refuses an
+# event that names none -- read time would have to guess which issue it grades.
+if not ISSUE:
+    print("third-party-review: no issue -- pass --issue or set QUANT_ISSUE_KEY",
+          file=sys.stderr)
+    sys.exit(2)
 rc = subprocess.run(
     [sys.executable, "-I", str(tw), "emit", "--workspace", str(ws),
      "--phase", "P5", "--actor", "ocr", "--action", "review_verdict",

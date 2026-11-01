@@ -207,14 +207,16 @@ class TestPairingValidation(unittest.TestCase):
             emit_event(self.ws, "P2", "dev", "test_run", data)
 
     def test_lint_as_code_compiled_succeeds(self):
-        data = {"status": "ok", "tool": "ruff", "exit_code": 0}
+        data = {"issue_key": "QUANT-900", "status": "ok", "tool": "ruff",
+                "exit_code": 0}
         ev = emit_event(self.ws, "P2", "dev", "code_compiled", data)
         self.assertEqual(ev["action"], "code_compiled")
         self.assertNotIn("test_count", ev["data"])
 
     def test_pytest_as_code_compiled_is_refused(self):
         """Reverse pairing: a test runner recorded as code_compiled."""
-        data = {"status": "ok", "tool": "pytest", "exit_code": 0}
+        data = {"issue_key": "QUANT-900", "status": "ok", "tool": "pytest",
+                "exit_code": 0}
         with self.assertRaises(TraceError) as ctx:
             emit_event(self.ws, "P2", "dev", "code_compiled", data)
         self.assertIn("test_run", str(ctx.exception))
@@ -222,6 +224,7 @@ class TestPairingValidation(unittest.TestCase):
     def test_pytest_with_zero_count_accepted(self):
         """Honest 0 is a fact — G14 judges it, the writer records it."""
         data = {
+            "issue_key": "QUANT-900",
             "cmd": "uv run pytest tests/unit/test_nothing.py -q",
             "exit_code": 5,
             "log_path": "task/pytest.log",
@@ -234,6 +237,7 @@ class TestPairingValidation(unittest.TestCase):
 
     def test_pytest_with_tests_succeeds(self):
         data = {
+            "issue_key": "QUANT-900",
             "cmd": "uv run pytest tests/unit/test_real.py -q",
             "exit_code": 0,
             "log_path": "task/pytest.log",
@@ -247,6 +251,7 @@ class TestPairingValidation(unittest.TestCase):
     def test_make_check_as_test_run_accepted(self):
         """Ambiguous command shapes are not judged."""
         data = {
+            "issue_key": "QUANT-900",
             "cmd": "make check",
             "exit_code": 0,
             "log_path": "task/make.log",
@@ -269,6 +274,88 @@ class TestPairingValidation(unittest.TestCase):
                 }
                 with self.assertRaises(TraceError):
                     emit_event(self.ws, "P2", "dev", "test_run", data)
+
+
+class TestIssueIdentityAtWriteTime(unittest.TestCase):
+    """The key is decided when the event is written, never guessed later.
+
+    One trace holds every issue that ran in a workspace. An event that does
+    not say which issue it belongs to cannot be told apart at read time, and
+    the guess that replaced the statement graded ZZZ-2 against AAA-1's answer
+    sheet. So the writer refuses instead.
+    """
+
+    def setUp(self):
+        self.ws = tempfile.mkdtemp(prefix="tw-ident-")
+
+    def _test_run(self, **extra):
+        d = {"cmd": "pytest", "exit_code": 0, "log_path": "t.log",
+             "test_count": 1, "failed_count": 0}
+        d.update(extra)
+        return d
+
+    def test_no_issue_is_refused(self):
+        with self.assertRaises(TraceError) as ctx:
+            emit_event(self.ws, "P2", "dev", "test_run", self._test_run())
+        self.assertIn("names no issue", str(ctx.exception))
+
+    def test_a_per_issue_file_is_not_an_answer(self):
+        """The guess that used to fill this in picked whichever issue had been
+        touched most recently. With one file per issue that guess would not
+        merely misread the event, it would file it under the wrong issue, so
+        it is gone: a neighbour's trace is not a statement about this one."""
+        emit_event(self.ws, "P0", "dev", "task_started",
+                   {"issue_key": "AAA-1", "agent": "dev", "role": "dev"})
+        with self.assertRaises(TraceError) as ctx:
+            emit_event(self.ws, "P3", "dev", "test_run", self._test_run())
+        self.assertIn("names no issue", str(ctx.exception))
+
+    def test_issue_key_says_it(self):
+        ev = emit_event(self.ws, "P2", "dev", "test_run",
+                        self._test_run(issue_key="QUANT-34"))
+        self.assertEqual(ev["data"]["issue_key"], "QUANT-34")
+
+    def test_issue_id_is_a_statement_too(self):
+        ev = emit_event(self.ws, "P2", "dev", "test_run",
+                        self._test_run(issue_id="01a17010-af9c-7e58-ad80-094aa4ce41e7"))
+        self.assertEqual(ev["data"]["issue_id"], "01a17010-af9c-7e58-ad80-094aa4ce41e7")
+
+    def test_the_env_names_it_for_the_whole_run(self):
+        os.environ["QUANT_ISSUE_KEY"] = "QUANT-34"
+        try:
+            ev = emit_event(self.ws, "P2", "dev", "test_run", self._test_run())
+            self.assertEqual(ev["action"], "test_run")
+        finally:
+            del os.environ["QUANT_ISSUE_KEY"]
+
+    def test_an_authority_event_carries_no_issue(self):
+        """A waiver is a decision about the workspace. Tagging it with an
+        issue hides it from the reader that has to honour it."""
+        data = {"gate": "G6", "reason": "a reason long enough to be one",
+                "by": "someone", "evidence": "HUM-1", "expires_at": "2099-01-01",
+                "issue_key": "QUANT-34"}
+        with self.assertRaises(TraceError) as ctx:
+            emit_event(self.ws, "P7", "human", "gate_bypass_set", data)
+        self.assertIn("must not carry issue_key", str(ctx.exception))
+
+    def test_an_authority_event_without_one_is_written(self):
+        ev = emit_event(self.ws, "P7", "human", "gate_bypass_set",
+                        {"gate": "G6", "reason": "a reason long enough to be one",
+                         "by": "someone", "evidence": "HUM-1",
+                         "expires_at": "2099-01-01"})
+        self.assertEqual(ev["action"], "gate_bypass_set")
+
+    def test_a_mislabel_still_reports_the_label_not_the_identity(self):
+        """The more specific complaint must not be masked by 'names no issue'."""
+        with self.assertRaises(TraceError) as ctx:
+            emit_event(self.ws, "P2", "dev", "test_run",
+                       self._test_run(cmd="uv run ruff check ."))
+        self.assertIn("code_compiled", str(ctx.exception))
+
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 
 class TestMigrateMixedIdentity(unittest.TestCase):

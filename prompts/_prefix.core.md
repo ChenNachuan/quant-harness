@@ -15,6 +15,11 @@ python3 tools/trace_writer.py emit \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
+**Export `QUANT_ISSUE_KEY` first**, then open with `task_started` and
+`context_read` (phase P0). One trace holds every issue that ran here, so the
+writer refuses any event that names no issue; G4/G8 want both to open a run,
+and `verdict.py` takes no verdict without `task_started`.
+
 Two recording paths, one per check type:
 - **Tests** (pytest / unittest) → `test_run`, numbers honest. `test_count=0`
   is still `test_run` — G14 judges it, the writer records it.
@@ -84,6 +89,5 @@ python3 gates/verdict.py --workspace . --out task/verdict.json
 python3 gates/finalize.py --workspace .
 ```
 
-`verdict.py` derives the verdict from the trace; `finalize.py` checks objective
-facts and consults nobody. A gate that fails is a real failure — fix the fact
-rather than the wording.
+`finalize.py` consults nobody. A gate that fails is a real failure — fix the
+fact rather than the wording.

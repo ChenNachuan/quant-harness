@@ -273,18 +273,6 @@ def read_trace(path: Path) -> list[dict]:
     return events
 
 
-def filter_events(events: list[dict], action: str | None = None, phase: str | None = None,
-                  actor: str | None = None) -> list[dict]:
-    out = events
-    if action is not None:
-        out = [e for e in out if e.get("action") == action]
-    if phase is not None:
-        out = [e for e in out if e.get("phase") == phase]
-    if actor is not None:
-        out = [e for e in out if e.get("actor") == actor]
-    return out
-
-
 # ── validate ─────────────────────────────────────────────────────────────────
 
 
@@ -318,6 +306,49 @@ def _check_expiry(raw, strict: bool = True) -> None:
             f"expires_at {raw!r} is already in the past — a waiver that expired "
             f"before it was written is not a waiver"
         )
+
+
+def _require_issue_identity(action: str, data: dict) -> None:
+    """The key is decided at write time, never guessed at read time.
+
+    A workspace holds one trace for every issue that ran in it, so an event
+    with no issue identity cannot be told apart from a hundred other issues'
+    events when a gate grades one of them. Reading time used to paper over
+    that: a segment boundary was inferred from whichever `task_started` was
+    last, and a run on ZZZ-2 got graded against AAA-1's evidence.
+
+    So the writer refuses rather than guess. `data.issue_key` (the identifier
+    spelling) or `data.issue_id` (the UUID) says it; `QUANT_ISSUE_KEY` says it
+    for a whole run. Nothing else is accepted -- a filename, a timestamp and a
+    working directory are not statements about which issue this is.
+
+    Authority events are the other half. `gate_bypass_set` and
+    `prod_op_approved` are decisions about the workspace, not about one
+    issue's work, so they carry no issue and never have: a waiver routed into
+    one issue's slice is invisible to the thing that has to honour it.
+    """
+    if action in HUMAN_ONLY_ACTIONS:
+        for fld in ("issue_key", "issue_id"):
+            if data.get(fld):
+                raise TraceError(
+                    f"action {action!r} must not carry {fld}.\n"
+                    f"  A waiver or a production go-ahead is a decision about the "
+                    f"workspace, not one issue's evidence. Tagging it with an issue "
+                    f"hides it from the reader that has to honour it."
+                )
+        return
+    if data.get("issue_key") or data.get("issue_id"):
+        return
+    if os.environ.get("QUANT_ISSUE_KEY"):
+        return
+    raise TraceError(
+        f"action {action!r} names no issue.\n"
+        f"  Put `issue_key` (or `issue_id`) in the data, or set QUANT_ISSUE_KEY "
+        f"for the run. One trace holds every issue that ran here, and an event "
+        f"that does not say which one it belongs to is evidence nobody can "
+        f"use -- read time would have to guess, and guessing graded ZZZ-2 "
+        f"against AAA-1's answer sheet."
+    )
 
 
 def _validate_event(phase: str, actor: str, action: str, data: dict,
@@ -403,14 +434,32 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
     # 16KB limit measured in characters.
     if len(json.dumps(data, ensure_ascii=False).encode("utf-8")) > MAX_DATA_BYTES:
         raise TraceError(f"data exceeds {MAX_DATA_BYTES} bytes; write evidence to a file and pass the path")
+    # Last. A mislabelled action or a malformed count is the more specific
+    # complaint and must not be masked by "names no issue".
+    if strict:
+        _require_issue_identity(action, data)
 
 
-def _next_seq(path: Path) -> int:
-    """Scan the whole file for max(seq) + 1.
+def _next_seq(workspace) -> int:
+    """max(seq) + 1 across every trace the workspace holds.
+
+    `seq` is the ordering key -- ts is second-precision and the writer says so
+    ("monotonicity of `seq` is what orders events"). Counting it per file kept
+    that true inside one file and made it meaningless across them: with one
+    file per issue plus a shared one for the workspace's authority decisions,
+    a waiver and the operation it authorises carried seqs from two unrelated
+    counters, and "did the approval come first" became unanswerable.
 
     Computed fresh on every write so a hand-appended line cannot fix an order.
     The agent has no say in it — a supplied --seq is discarded by the CLI.
     """
+    max_seq = 0
+    for path in all_trace_paths(workspace):
+        max_seq = max(max_seq, _max_seq_in(path))
+    return max_seq + 1
+
+
+def _max_seq_in(path: Path) -> int:
     max_seq = 0
     for _lineno, line, _bad in _lines(path):
         line = line.strip()
@@ -423,7 +472,7 @@ def _next_seq(path: Path) -> int:
         s = ev.get("seq") if isinstance(ev, dict) else None
         if isinstance(s, int) and not isinstance(s, bool) and s > max_seq:
             max_seq = s
-    return max_seq + 1
+    return max_seq
 
 
 def _now_iso() -> str:
@@ -464,50 +513,47 @@ def _derive_issue_key(data: dict, workspace=None) -> str | None:
     return _canonical_key(raw, workspace) if raw else None
 
 
-def _infer_current_issue(workspace) -> str | None:
-    """Infer the active issue from the workspace's per-issue trace directory.
-
-    When an identity-less event (``test_run``, ``code_changed``, …) is
-    emitted with no ``--issue`` and no ``QUANT_ISSUE_KEY``, the workspace's
-    trace directory is the only source of truth about which issue this run
-    belongs to.  The most recently modified per-issue file is the best
-    proxy for "the issue currently being worked on".
-    """
-    if workspace is None:
-        return None
-    traces_dir = Path(workspace) / "task" / "execution_traces"
-    if not traces_dir.is_dir():
-        return None
-    candidates = sorted(traces_dir.glob("*.jsonl"),
-                        key=lambda p: p.stat().st_mtime, reverse=True)
-    for p in candidates:
-        key = p.stem
-        if key.startswith("_"):
-            continue
-        return key
-    return None
-
-
 def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
                data: dict, issue_key: str | None = None) -> dict:
-    # Default routing: when --issue is not passed, derive from the event's
-    # own identity (data.issue_key / data.issue_id / QUANT_ISSUE_KEY) so
-    # callers like bin/post-comment writebacks land in the right file.
-    # Identity-less non-authority events fall back to the workspace's
-    # current issue.  Authority events (human approvals, bypasses) must
-    # stay in shared — they are global decisions, not one issue's evidence.
-    if issue_key is None:
+    # Routing: an event lands in the file of the issue it names. `--issue` says
+    # it, or `data.issue_key` / `data.issue_id` / `QUANT_ISSUE_KEY` does. A file
+    # per issue is the stronger isolation -- a reader never has to filter
+    # anyone else's events out, because they were never in the file.
+    #
+    # There is deliberately no fallback to "whichever issue was touched most
+    # recently". That guess is what graded ZZZ-2 against AAA-1's evidence when
+    # it was made at read time; guessing at write time is the same mistake one
+    # step earlier, and worse -- the event is not merely misread, it is filed
+    # under the wrong issue and a reader has no way to notice. An event nobody
+    # named is refused instead.
+    if action in HUMAN_ONLY_ACTIONS:
+        if issue_key:
+            raise TraceError(
+                f"action {action!r} must not be routed to {issue_key!r}.\n"
+                f"  A waiver or a production go-ahead is a decision about the "
+                f"workspace, not one issue's evidence, and it stays in the "
+                f"shared trace where the reader that has to honour it will "
+                f"find it."
+            )
+        issue_key = None
+    elif issue_key is None:
+        # `_derive_issue_key` already canonicalises.
         issue_key = _derive_issue_key(data, workspace)
-        if issue_key is None and action not in HUMAN_ONLY_ACTIONS:
-            issue_key = _infer_current_issue(workspace)
-    # Canonicalize: UUID emit must write to the identifier-named file, not
-    # orphan itself as <uuid>.jsonl.
-    issue_key = _canonical_key(issue_key, workspace) if issue_key else None
+    else:
+        # Canonicalize: UUID emit must write to the identifier-named file, not
+        # orphan itself as <uuid>.jsonl.
+        issue_key = _canonical_key(issue_key, workspace)
+    # The resolved key is recorded on the event. A key that lives only in the
+    # environment or in a caller's argument is one the next reader cannot see.
+    if action not in HUMAN_ONLY_ACTIONS and issue_key \
+            and not (data.get("issue_key") or data.get("issue_id")):
+        data = dict(data)
+        data["issue_key"] = issue_key
     path = trace_path(workspace, issue_key)
     _validate_event(phase, actor, action, data)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    seq = _next_seq(path)
+    seq = _next_seq(workspace)
     event = {
         "ts": _now_iso(),
         "seq": seq,
@@ -743,7 +789,11 @@ def cmd_writeback(a: argparse.Namespace) -> int:
 
 
 def cmd_read(a: argparse.Namespace) -> int:
-    events = read_trace(trace_path(a.workspace, a.issue))
+    paths = ([trace_path(a.workspace, a.issue)] if a.issue
+             else all_trace_paths(a.workspace)) or [trace_path(a.workspace, None)]
+    events = []
+    for _p in paths:
+        events += read_trace(_p)
     if a.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
     else:
@@ -752,8 +802,33 @@ def cmd_read(a: argparse.Namespace) -> int:
     return 0
 
 
+def all_trace_paths(workspace) -> list[Path]:
+    """Every trace the workspace holds: the shared file, and one per issue.
+
+    `check --workspace .` is a question about the workspace, not about one
+    file. It used to ask only about `task/execution_trace.jsonl`, so once the
+    writer began putting events in `task/execution_traces/<issue>.jsonl` the
+    check read an empty path and reported the workspace sound -- or reported
+    a missing trace when there were three of them, one directory over.
+    """
+    ws = Path(workspace).expanduser().resolve()
+    shared = ws / "task" / "execution_trace.jsonl"
+    out = [shared] if shared.is_file() else []
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        out += sorted(per.glob("*.jsonl"))
+    return out
+
+
 def cmd_check(a: argparse.Namespace) -> int:
-    problems = check_trace(trace_path(a.workspace, a.issue))
+    paths = ([trace_path(a.workspace, a.issue)] if a.issue
+             else all_trace_paths(a.workspace)) or [trace_path(a.workspace, None)]
+    problems = []
+    for _p in paths:
+        for q in check_trace(_p):
+            q = dict(q)
+            q.setdefault("file", str(_p))
+            problems.append(q)
     if a.json:
         print(json.dumps({"ok": not problems, "problems": problems}, ensure_ascii=False, indent=2))
     elif problems:

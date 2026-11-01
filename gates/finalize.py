@@ -400,8 +400,15 @@ def check_loop_iteration(events: list[dict], use_gh: bool = True, workspace=None
             pass
     n = max(len(rounds), claimed)
     if n > MAX_ROUNDS:
+        # The count is the fact; the decision is what it forces. Both belong in
+        # the sentence a runner reads, because "4 rounds exceeds 3" tells
+        # nobody what happens next.
+        route = HARD_GATE_TO_BOUNCE["H5"]
         return {"name": "H5", "passed": False,
-                "evidence": f"{n} iteration rounds exceeds {MAX_ROUNDS}"}
+                "evidence": f"{n} iteration rounds exceeds {MAX_ROUNDS} — "
+                            f"escalate_request now, do not attempt again",
+                "detail": {"bounce_to": route["bounce_to"],
+                           "why": route["why"]}}
     return {"name": "H5", "passed": True, "evidence": f"{n} iteration round(s)"}
 
 
@@ -683,6 +690,10 @@ def run_all(events: list[dict], use_gh: bool = True, workspace=None, issue_key=N
             # H2 sends a defect to dev and a missing grade to review. The
             # table is the default, not the last word.
             r["bounce_to"] = (r.get("detail") or {}).get("bounce_to") or route["bounce_to"]
+            # `why` is the sentence that says what the bounce is for. It lived
+            # only in this table, so nothing a runner printed ever carried it —
+            # G15 rendered `name: evidence` and the reasoning went nowhere.
+            r["why"] = (r.get("detail") or {}).get("why") or route.get("why", "")
         if name in skip:
             r["passed"] = True
             r["skipped"] = True

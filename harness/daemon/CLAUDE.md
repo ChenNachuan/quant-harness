@@ -189,6 +189,20 @@ python3 tools/trace_writer.py emit \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
+Export `QUANT_ISSUE_KEY` first, then open with `task_started` and
+`context_read`. One trace holds every issue that ran here, so the writer
+refuses any event that names no issue; `gates/g04` and `gates/g08` want both
+to open a run, and `gates/verdict.py` takes no verdict without
+`task_started`:
+
+```
+export QUANT_ISSUE_KEY=QUANT-34
+python3 tools/trace_writer.py emit --workspace . --phase P0 --actor <you> \
+  --action task_started --data '{"issue_key":"QUANT-34","agent":"<you>","role":"<seat>"}'
+python3 tools/trace_writer.py emit --workspace . --phase P0 --actor <you> \
+  --action context_read --data '{"issue_key":"QUANT-34"}'
+```
+
 The trace is append-only. Actions are a closed set and every action names its
 required fields; a rejected event means the event is wrong, not the writer.
 `seq` is assigned by the writer — `--seq` is ignored.

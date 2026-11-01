@@ -566,29 +566,31 @@ class TestRunCliSignatureRegression(unittest.TestCase):
     A gate that does not accept it raises TypeError at line 731 of _lib.
     This test calls check() with the run_cli signature on every gate module."""
 
-    # All 29 gate modules by file stem.
-    GATE_STEMS = [
-        "g01_task_type", "g02_pr_lifecycle", "g03_metadata_writeback",
-        "g04_checklist_completeness", "g05_loop_breaker", "g06_ac_completeness",
-        "g07_verdict_external", "g08_phase_sequence", "g09_plan_vs_diff",
-        "g10_pr_target", "g11_no_orphan_gates", "g12_gates_wired",
-        "g13_blocked_reason", "g14_test_authenticity", "g15_finalize_hard",
-        "g16_plan_feasibility", "g17_ctx_coverage", "g18_prod_op_approval",
-        "g19_thirdparty_review", "g20_dispatch_mention", "g21_prompt_budget",
-        "g22_contract_wired", "g23_assignment_dispatched",
-        "g24_finalize_monopoly", "g25_plan_before_work", "g26_delivery_shipped",
-        "g27_branch_cleaned", "g28_roadmap_advanced", "g29_plan_description_settled",
-    ]
+    # Every gate module by file stem, discovered rather than listed. A list
+    # of twenty-nine names is a list that goes stale the day a thirtieth gate
+    # lands -- and it did: G30 shipped while this still said "all 29".
+    # run_cli's contract is that *every* module accepts the same signature, so
+    # the set to check is whatever `gates/g*.py` holds.
+    @staticmethod
+    def _gate_stems():
+        gdir = Path(__file__).resolve().parent.parent / "gates"
+        return sorted(p.stem for p in gdir.glob("g*.py") if p.stem[1:2].isdigit())
 
     def _load(self, stem):
         import importlib
         return importlib.import_module(f"gates.{stem}")
 
+    def test_gate_discovery_is_not_empty(self):
+        """An empty glob would make the two loops below vacuously green."""
+        stems = self._gate_stems()
+        self.assertGreater(len(stems), 20, f"discovered {len(stems)} gate modules")
+        self.assertIn("g30_claims_verifiable", stems)
+
     def test_all_gates_accept_issue_key_kwarg(self):
         """run_cli calls check(events, workspace, issue_key=...). Every gate
         must accept that signature or the CLI crashes with TypeError."""
         events = build([])
-        for stem in self.GATE_STEMS:
+        for stem in self._gate_stems():
             with self.subTest(gate=stem):
                 mod = self._load(stem)
                 # This is exactly the call run_cli makes at _lib.py:731.
@@ -606,7 +608,7 @@ class TestRunCliSignatureRegression(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         trace = tmp / "trace.jsonl"
         trace.write_text("[]\n", encoding="utf-8")
-        for stem in self.GATE_STEMS:
+        for stem in self._gate_stems():
             with self.subTest(gate=stem):
                 mod = self._load(stem)
                 buf = io.StringIO()
@@ -793,11 +795,12 @@ class TestPerIssuePipeline(_CtxDocMixin, unittest.TestCase):
         self.assertEqual(events[1]["seq"], 2)
 
     def test_authority_events_stay_in_shared(self):
-        """Authority events (prod_op_approved, gate_bypass_set) must bypass
-        _infer_current_issue and stay in shared even when per-issue traces
-        exist — they are global human decisions."""
+        """Authority events (prod_op_approved, gate_bypass_set) stay in
+        shared even when per-issue traces exist — they are global human
+        decisions, and a waiver filed under one issue is invisible to the
+        reader that has to honour it."""
         from tools.trace_writer import emit_event, trace_path
-        # Create a per-issue file so _infer_current_issue has a target
+        # Create a per-issue file, so the routing has somewhere else to go
         emit_event(self._ws, "M-1", "dev", "task_started",
                    {"issue_key": "AAA-1", "agent": "dev", "role": "dev"},
                    issue_key="AAA-1")

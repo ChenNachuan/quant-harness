@@ -10,10 +10,27 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+
 FAIL=0
 note() { printf '  %s\n' "$*"; }
 ok()   { printf 'ok   %s\n' "$*"; }
 bad()  { printf 'FAIL %s\n' "$*" >&2; FAIL=1; }
+
+# The writer keeps one shared trace, or one file per issue. Assertions below
+# want the facts, not a filename -- a reader pinned to
+# `task/execution_trace.jsonl` reports "nothing happened" the moment the
+# writer changes shape, which is exactly how three checks went red without
+# anything being wrong.
+traces() {
+  local d="$1/task"
+  if [ -f "$d/execution_trace.jsonl" ]; then
+    printf '%s\n' "$d/execution_trace.jsonl"
+  fi
+  if [ -d "$d/execution_traces" ]; then
+    find "$d/execution_traces" -name '*.jsonl' | sort
+  fi
+  return 0
+}
 
 # git is optional for the structural checks: a TCC-denied worktree or a plain
 # tarball should still get the assembly exercise rather than an early exit.
@@ -340,9 +357,12 @@ def run(body, outcomes):
     outcomes_file.write_text(json.dumps(outcomes), encoding="utf-8")
     bodyf = td / "body.md"
     bodyf.write_text(body, encoding="utf-8")
-    tr = ws / "task" / "execution_trace.jsonl"
-    if tr.is_file():
-        tr.unlink()
+    # Read whatever layout the writer used -- shared, per-issue, or both --
+    # and reset the whole trace between cases. A test pinned to one filename
+    # goes red the moment the writer moves, which is what happened here: the
+    # per-issue layout landed and this assertion read an empty file and
+    # reported "actions=[]" as if the tool had done nothing.
+    shutil.rmtree(ws / "task", ignore_errors=True)
     e = dict(os.environ)
     e["PATH"] = f"{fakebin}:{e['PATH']}"
     e["QUANT_WORKSPACE"] = str(ws)
@@ -351,14 +371,19 @@ def run(body, outcomes):
     subprocess.run(["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
                     "--agent", "dev"], capture_output=True, text=True,
                    env=e, cwd=str(repo))
-    if not tr.is_file():
-        return []
     out = []
-    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
+    files = [ws / "task" / "execution_trace.jsonl"]
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        files += sorted(per.glob("*.jsonl"))
+    for f in files:
+        if not f.is_file():
             continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     return out
 
 def wrote_delivery(events):
@@ -1278,11 +1303,11 @@ fi
 T3="$T/ctx-trace"
 mkdir -p "$T3/task"
 python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P2 \
-  --actor dev --action code_changed --data '{"files":["a.py"],"diff_stat":"a.py | 2 +"}' >/dev/null 2>&1
+  --actor dev --action code_changed --data '{"issue_key":"K","files":["a.py"],"diff_stat":"a.py | 2 +"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P3 \
-  --actor dev --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1
+  --actor dev --action test_run --data '{"issue_key":"K","cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P4 \
-  --actor dev --action pr_created --data '{"url":"https://github.com/o/r/pull/9","target_branch":"feat/x","source_branch":"feat","sha":"abc"}' >/dev/null 2>&1
+  --actor dev --action pr_created --data '{"issue_key":"K","url":"https://github.com/o/r/pull/9","target_branch":"feat/x","source_branch":"feat","sha":"abc"}' >/dev/null 2>&1
 printf '{"pr_url":"https://github.com/o/r/pull/4"}\n' > "$T/meta.json"
 if "$CTX" distill DEV-3 --trace "$T3/task/execution_trace.jsonl" --metadata "$T/meta.json" >/dev/null 2>&1; then
   ok "ctx distill writes the structured layer"
@@ -2901,13 +2926,13 @@ TW=tools/trace_writer.py
 
 tw() { python3 -I "$TW" "$@"; }
 
-if tw emit --workspace "$TT" --phase P1 --actor dev --action nope --data '{}' >/dev/null 2>&1; then
+if tw emit --workspace "$TT" --phase P1 --actor dev --action nope --data '{"issue_key":"K"}' >/dev/null 2>&1; then
   bad "trace_writer accepted an action outside the closed enum"
 else
   ok "trace_writer refuses an undeclared action"
 fi
 
-if tw emit --workspace "$TT" --phase P1 --actor dev --action test_run --data '{"cmd":"x"}' >/dev/null 2>&1; then
+if tw emit --workspace "$TT" --phase P1 --actor dev --action test_run --data '{"issue_key":"K","cmd":"x"}' >/dev/null 2>&1; then
   bad "trace_writer accepted test_run without its evidence fields"
 else
   ok "trace_writer refuses an action missing required fields"
@@ -2922,7 +2947,7 @@ TT2="$(mktemp -d)"
 
 # 1. ruff check → test_run, test_count=1 → Reject (main hole: was accepted)
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
   bad "trace_writer accepted a lint command as test_run with test_count=1"
 else
   ok "trace_writer refuses lint-as-test_run regardless of test_count"
@@ -2930,7 +2955,7 @@ fi
 
 # 2. uv run ruff check . → test_run, test_count=0 → Reject, message names code_compiled
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
   bad "trace_writer accepted a lint command as test_run"
 else
   ok "trace_writer refuses lint-as-test_run"
@@ -2938,7 +2963,7 @@ fi
 
 # 3. mypy / pyright → test_run → Reject
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"uv run mypy src/","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","cmd":"uv run mypy src/","exit_code":0,"log_path":"t.log","test_count":1,"failed_count":0}' >/dev/null 2>&1; then
   bad "trace_writer accepted mypy as test_run"
 else
   ok "trace_writer refuses mypy-as-test_run"
@@ -2946,7 +2971,7 @@ fi
 
 # 4. pytest collects 0 → test_run, test_count=0 → Accept (honest 0 is a fact)
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"uv run pytest tests/unit/test_nothing.py -q","exit_code":5,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","cmd":"uv run pytest tests/unit/test_nothing.py -q","exit_code":5,"log_path":"t.log","test_count":0,"failed_count":0}' >/dev/null 2>&1; then
   ok "trace_writer accepts honest test_count=0 from pytest"
 else
   bad "trace_writer refused an honest test_count=0 from pytest"
@@ -2954,7 +2979,7 @@ fi
 
 # 5. ruff → code_compiled → Accept, event has no test_count
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action code_compiled \
-     --data '{"status":"ok","tool":"ruff","exit_code":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","status":"ok","tool":"ruff","exit_code":0}' >/dev/null 2>&1; then
   ok "trace_writer accepts lint as code_compiled"
 else
   bad "trace_writer refused lint as code_compiled"
@@ -2962,7 +2987,7 @@ fi
 
 # 6. pytest → code_compiled → Reject, message names test_run
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action code_compiled \
-     --data '{"status":"ok","tool":"pytest","exit_code":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","status":"ok","tool":"pytest","exit_code":0}' >/dev/null 2>&1; then
   bad "trace_writer accepted pytest as code_compiled"
 else
   ok "trace_writer refuses pytest-as-code_compiled"
@@ -2970,7 +2995,7 @@ fi
 
 # 7. make check → test_run → Accept (ambiguous, don't guess)
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"make check","exit_code":0,"log_path":"t.log","test_count":3,"failed_count":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","cmd":"make check","exit_code":0,"log_path":"t.log","test_count":3,"failed_count":0}' >/dev/null 2>&1; then
   ok "trace_writer accepts ambiguous command shapes"
 else
   bad "trace_writer refused an ambiguous command shape"
@@ -2990,7 +3015,7 @@ fi
 
 # 10. test_count=true → Reject (malformed evidence, behavior unchanged)
 if tw emit --workspace "$TT2" --phase P3 --actor dev --action test_run \
-     --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":true,"failed_count":0}' >/dev/null 2>&1; then
+     --data '{"issue_key":"K","cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":true,"failed_count":0}' >/dev/null 2>&1; then
   bad "trace_writer coerced test_count=true into a collected test"
 else
   ok "trace_writer refuses a non-integer test_count"
@@ -3017,11 +3042,14 @@ tw emit --workspace "$TT" --phase P1 --actor dev --action context_read \
 tw emit --workspace "$TT" --phase P1 --actor dev --action context_read \
   --data '{"issue_key":"K"}' >/dev/null 2>&1
 
+# shellcheck disable=SC2046  # `traces` lists files; splitting is the point
 SEQS="$(python3 -I -c '
 import json,sys
-rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rows=[]
+for p in sys.argv[1:]:
+    rows += [json.loads(l) for l in open(p) if l.strip()]
 print(",".join(str(r["seq"]) for r in rows))
-' "$TT/task/execution_trace.jsonl" 2>/dev/null || echo "?")"
+' $(traces "$TT") 2>/dev/null || echo "?")"
 if [ "$SEQS" = "1,2,3" ]; then
   ok "seq is assigned by the writer and --seq is ignored ($SEQS)"
 else
@@ -3030,20 +3058,21 @@ fi
 
 # Rewrite history and the integrity check must notice. An agent that could
 # edit past events could make any gate pass.
-cp "$TT/task/execution_trace.jsonl" "$TT/task/execution_trace.jsonl.good"
+TR1="$(traces "$TT" | head -1)"
+cp "$TR1" "$TR1.good"
 python3 -I -c '
 import json,sys
 p=sys.argv[1]
 rows=[json.loads(l) for l in open(p) if l.strip()]
 rows[0]["seq"]=5
 open(p,"w").write("".join(json.dumps(r)+"\n" for r in rows))
-' "$TT/task/execution_trace.jsonl"
+' "$TR1"
 if tw check --workspace "$TT" >/dev/null 2>&1; then
   bad "trace check accepted a rewritten seq"
 else
   ok "trace check detects a rewritten seq"
 fi
-mv "$TT/task/execution_trace.jsonl.good" "$TT/task/execution_trace.jsonl"
+mv "$TR1.good" "$TR1"
 if tw check --workspace "$TT" >/dev/null 2>&1; then
   ok "trace check passes an unmodified trace"
 else
@@ -3276,7 +3305,8 @@ fi
 
 # a failed pre escalates rather than starting badly
 python3 -I gates/contract.py --agent review --phase pre --workspace "$CT" >/dev/null 2>&1 || true
-if grep -q 'contract_input_missing' "$CT/task/execution_trace.jsonl" 2>/dev/null; then
+TF="$(traces "$CT")"
+if [ -n "$TF" ] && grep -q 'contract_input_missing' $TF 2>/dev/null; then
   ok "a missing input emits escalate_request instead of starting anyway"
 else
   bad "a missing input produced no escalate_request"
@@ -3320,11 +3350,11 @@ unset QUANT_CONTEXT_DIR
 # this pass with the rule deleted.
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
   --action plan_finalized \
-  --data '{"delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
+  --data '{"issue_key":"ZZZ-2", "delivery_mode":"complete_single_turn","recommended_mode":"complete_single_turn","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
-  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+  --action code_changed --data '{"issue_key":"ZZZ-2", "files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P2 --actor dev \
-  --action pr_created --data '{"url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"agent/dev/x","sha":"abc"}' >/dev/null 2>&1
+  --action pr_created --data '{"issue_key":"ZZZ-2", "url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"agent/dev/x","sha":"abc"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py writeback --workspace "$CT" --phase P2 --actor dev \
   --field pr_url --value "https://github.com/o/r/pull/1" --target DEV-1 --issue-id DEV-1 >/dev/null 2>&1
 OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
@@ -3339,7 +3369,7 @@ fi
 # a split delivery with three iterations was refused too.
 python3 -I tools/trace_writer.py emit --workspace "$CT" --phase P1 --actor plan \
   --action plan_finalized \
-  --data '{"delivery_mode":"split_by_factor","recommended_mode":"split_by_factor","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
+  --data '{"issue_key":"ZZZ-2", "delivery_mode":"split_by_factor","recommended_mode":"split_by_factor","total_estimate_min":30,"iteration_count":3}' >/dev/null 2>&1
 OUT="$(python3 -I gates/contract.py --agent dev --phase post --workspace "$CT" --no-escalate 2>&1 || true)"
 if printf '%s' "$OUT" | grep -q 'single-turn-is-one-iteration'; then
   bad "a when:equals premise fired for a delivery_mode it does not name"
@@ -3352,7 +3382,7 @@ fi
 # passed on dev's test_run and the role produced nothing.
 CT3="$(mktemp -d)"
 python3 -I tools/trace_writer.py emit --workspace "$CT3" --phase P3 --actor dev \
-  --action test_run --data '{"cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":5,"failed_count":0}' >/dev/null 2>&1
+  --action test_run --data '{"issue_key":"ZZZ-2", "cmd":"pytest","exit_code":0,"log_path":"t.log","test_count":5,"failed_count":0}' >/dev/null 2>&1
 # dev also writes back, so the *only* thing that can fail is the scoping.
 python3 -I tools/trace_writer.py writeback --workspace "$CT3" --phase P3 --actor dev \
   --field test_report --value "t.log" --target T --issue-id T >/dev/null 2>&1
@@ -3374,9 +3404,9 @@ fi
 # diagnostic pipelines elsewhere in this file.
 CT4="$(mktemp -d)"
 python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P0 --actor orchestrator \
-  --action handoff_enqueued --data '{"next_agent":"plan","reason":"start"}' >/dev/null 2>&1
+  --action handoff_enqueued --data '{"issue_key":"ZZZ-2", "next_agent":"plan","reason":"start"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$CT4" --phase P1 --actor plan \
-  --action handoff_enqueued --data '{"next_agent":"dev","reason":"plan done"}' >/dev/null 2>&1
+  --action handoff_enqueued --data '{"issue_key":"ZZZ-2", "next_agent":"dev","reason":"plan done"}' >/dev/null 2>&1
 OUT="$(python3 -I gates/contract.py --agent plan --phase post --workspace "$CT4" --no-escalate 2>&1 || true)"
 if printf '%s' "$OUT" | grep -q "outside this role's hand_off_to"; then
   bad "plan was charged with orchestrator's handoff"
@@ -3388,7 +3418,7 @@ fi
 # a dispatch straight to dev satisfied "routed through plan".
 CT5="$(mktemp -d)"
 python3 -I tools/trace_writer.py emit --workspace "$CT5" --phase P0 --actor orchestrator \
-  --action handoff_enqueued --data '{"next_agent":"finalize","reason":"close it"}' >/dev/null 2>&1
+  --action handoff_enqueued --data '{"issue_key":"ZZZ-2", "next_agent":"finalize","reason":"close it"}' >/dev/null 2>&1
 if python3 -I gates/contract.py --agent orchestrator --phase post --workspace "$CT5" --no-escalate >/dev/null 2>&1; then
   bad "any_of accepted a handoff to finalize as a route through plan or dev"
 else
@@ -3467,7 +3497,7 @@ fi
 # merge sha is recorded *by* finalize, in the pr_merged event it emits after
 # this check. Requiring the merge before the close-out is circular.
 python3 -I tools/trace_writer.py emit --workspace "$CT7" --phase P2 --actor dev \
-  --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
+  --action code_changed --data '{"issue_key":"ZZZ-2", "files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P2 --actor dev \
   --field pr_url --value "https://github.com/o/r/pull/9" --target QUANT-900 --issue-id QUANT-900 >/dev/null 2>&1
 python3 -I tools/trace_writer.py writeback --workspace "$CT7" --phase P1 --actor plan \
@@ -3491,13 +3521,17 @@ export QUANT_CONTEXT_DIR="$CT8/issue-context"
 mkdir -p "$QUANT_CONTEXT_DIR"
 bash bin/ctx init QUANT-901 --id x --title t --agent orchestrator >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P3 --actor test \
-  --action test_run --data '{"cmd":"pytest","exit_code":1,"log_path":"t.log","test_count":5,"failed_count":3}' >/dev/null 2>&1
+  --action test_run --data '{"issue_key":"ZZZ-2", "cmd":"pytest","exit_code":1,"log_path":"t.log","test_count":5,"failed_count":3}' >/dev/null 2>&1
 if python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
   ok "dev-debug can start on the failure that routed it"
 else
   bad "dev-debug cannot start: $(python3 -I gates/contract.py --agent dev-debug --phase pre --workspace "$CT8" --no-escalate 2>&1 | tr -d '\n' | head -c 150)"
 fi
 
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P0 --actor dev-debug \
+  --action task_started --data '{"issue_key":"QUANT-901","agent":"dev-debug","role":"dev-debug"}' >/dev/null 2>&1
+python3 -I tools/trace_writer.py emit --workspace "$CT8" --phase P0 --actor dev-debug \
+  --action context_read --data '{"issue_key":"QUANT-901"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py writeback --workspace "$CT8" --phase P4 --actor dev-debug \
   --field finding --value "the config value was stale, not the code" --target QUANT-901 --issue-id QUANT-901 >/dev/null 2>&1
 if python3 -I gates/contract.py --agent dev-debug --phase post --workspace "$CT8" --no-escalate >/dev/null 2>&1; then
@@ -3524,7 +3558,8 @@ chmod +x "$MS9/multica"
 mkdir -p "$CT9/task"
 QUANT_WORKSPACE="$CT9" QUANT_AGENT=plan MULTICA_BIN="$MS9/multica" \
   bash bin/mc metadata DEV-1 set --key delivery_mode --value complete_single_turn >/dev/null 2>&1
-if grep -q '"field": *"delivery_mode"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+TF="$(traces "$CT9")"
+if [ -n "$TF" ] && grep -q '"field": *"delivery_mode"' $TF 2>/dev/null; then
   ok "bin/mc metadata set records the write on the trace"
 else
   bad "bin/mc metadata set left no trace of the write"
@@ -3534,7 +3569,8 @@ fi
 # human, never a role that would then own someone else's outputs.
 QUANT_WORKSPACE="$CT9" QUANT_AGENT=not_a_role MULTICA_BIN="$MS9/multica" \
   bash bin/mc metadata DEV-1 set --key recommended_mode --value split_by_ac >/dev/null 2>&1
-if grep -q '"actor": *"human"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+TF="$(traces "$CT9")"
+if [ -n "$TF" ] && grep -q '"actor": *"human"' $TF 2>/dev/null; then
   ok "a metadata write by an unknown caller is recorded as human"
 else
   bad "a metadata write invented a role for its actor"
@@ -3596,7 +3632,7 @@ BT="$(mktemp -d)"
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor dev \
   --action task_started --data '{"issue_key":"K","agent":"dev","role":"dev"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
-  --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
+  --action code_changed --data '{"issue_key":"K","files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
 G3JSON="$(python3 -I gates/g03_metadata_writeback.py --workspace "$BT" --json 2>/dev/null || true)"
 if printf '%s' "$G3JSON" | grep -q '"bounce_to": *"dev"'; then
   ok "a failing gate emits its bounce_to"
@@ -3616,7 +3652,7 @@ rm -rf "$BT"
 # gate's own verdict is never rewritten; the override rides alongside it.
 BT="$(mktemp -d)"
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
-  --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
+  --action code_changed --data '{"issue_key":"K","files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
 
 # An override with no end date is a permanent hole wearing an escape hatch's
 # clothes, so the writer requires expires_at and the CLI insists on a future one.
@@ -3833,7 +3869,7 @@ else
 fi
 
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
-  --action prod_op_executed --data '{"operation":"backfill","target":"positions/x","exit_code":0}' >/dev/null 2>&1
+  --action prod_op_executed --data '{"issue_key":"K","operation":"backfill","target":"positions/x","exit_code":0}' >/dev/null 2>&1
 if python3 -I gates/g18_prod_op_approval.py --workspace "$BT" >/dev/null 2>&1; then
   ok "G18 accepts a pre-authorised production operation"
 else
@@ -3842,7 +3878,7 @@ fi
 
 # The order is the point: permission written after the fact is not permission.
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase M-1 --actor dev \
-  --action prod_op_executed --data '{"operation":"prod_ddl","target":"public.orders","exit_code":0}' >/dev/null 2>&1
+  --action prod_op_executed --data '{"issue_key":"K","operation":"prod_ddl","target":"public.orders","exit_code":0}' >/dev/null 2>&1
 G18="$(python3 -I gates/g18_prod_op_approval.py --workspace "$BT" 2>&1 || true)"
 if printf '%s' "$G18" | grep -q "prod_ddl ran with no human approval"; then
   ok "G18 refuses a production operation nobody approved"
@@ -4601,19 +4637,25 @@ def run(args, env=None):
     e["FAKE_OCR_REPO_SEEN"] = str(td / "repo-seen")
     if env:
         e.update(env)
-    return subprocess.run(["bash", str(TPR)] + args, capture_output=True,
-                          text=True, env=e, cwd=str(repo))
+    return subprocess.run(["bash", str(TPR), "--issue", "K"] + list(args),
+                          capture_output=True, text=True, env=e, cwd=str(repo))
 
 def trace_events():
-    tr = ws / "task" / "execution_trace.jsonl"
-    if not tr.is_file():
-        return []
+    # Shared or per-issue: see the note on run() above. Pinned to one
+    # filename, this reported "events=[]" as soon as the writer moved.
     out = []
-    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
+    files = [ws / "task" / "execution_trace.jsonl"]
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        files += sorted(per.glob("*.jsonl"))
+    for f in files:
+        if not f.is_file():
             continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     return out
 
 def verdict_event():
@@ -4623,7 +4665,11 @@ def verdict_event():
     return None
 
 def reset_trace():
-    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    # Only the traces. `ws/task/` also holds the ocr report this tool writes,
+    # and the directory has to survive between cases.
+    d = ws / "task"
+    for f in list(d.glob("*.jsonl")) + list((d / "execution_traces").glob("*.jsonl")):
+        f.unlink(missing_ok=True)
 
 # #29 A report whose findings key is unreadable is a tooling error, not an
 # empty review. "Could not parse" and "found nothing" are two facts.
@@ -4791,15 +4837,21 @@ def run(args, body, agent="Dev"):
         capture_output=True, text=True, env=e, cwd=str(repo))
 
 def trace_events():
-    tr = ws / "task" / "execution_trace.jsonl"
-    if not tr.is_file():
-        return []
+    # Shared or per-issue: see the note on run() above. Pinned to one
+    # filename, this reported "events=[]" as soon as the writer moved.
     out = []
-    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
+    files = [ws / "task" / "execution_trace.jsonl"]
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        files += sorted(per.glob("*.jsonl"))
+    for f in files:
+        if not f.is_file():
             continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     return out
 
 def reset():
@@ -4958,7 +5010,7 @@ else
 fi
 
 # --- G11/G12 判的是本角色自己的声明，不是共享前缀 ---------------------
-# 前缀把 29 道门列给每个人，判拼装 prompt 就人人已接线。对象是 seat 自己的
+# 前缀曾把每道门列给每个人，判拼装 prompt 就人人已接线。对象是 seat 自己的
 # gates: 声明；G11 管「提到没有」，G12 管「有没有可抄可跑的调用」。
 GW_PY="$(mktemp)"
 cat > "$GW_PY" <<'PY'
@@ -4973,7 +5025,7 @@ from gates._lib import owner_gate_claim
 bad = []
 td = Path(tempfile.mkdtemp())
 
-# The shared prefix lists all 29 gates for everybody. Grading the *assembled*
+# The shared prefix runs the whole gate set for everybody. Grading the *assembled*
 # prompt made every owner read as wired for every gate it owns -- the false
 # green this whole pair of gates exists to refuse. The object is the seat's
 # own claim now.
@@ -5017,7 +5069,7 @@ else
 fi
 
 # --- 反向断言：core 齐全也不得替 owner 背书 --------------------------------
-# core 前缀末尾的 bash 块把 29 道门全列成可抄命令，装配进每个 agent。判
+# core 前缀末尾的 bash 块把整套门列成可抄命令，装配进每个 agent。判
 # assembled 就人人已接线。语料是 owner 自有层；self_test 走纯函数绕过了装配。
 GA_PY="$(mktemp)"
 cat > "$GA_PY" <<'PY'
@@ -5034,7 +5086,7 @@ bad = []
 td = Path(tempfile.mkdtemp())
 
 # The regression this whole group is about: `prompts/_prefix.core.md` ends
-# with a bash block listing all 29 gates as copyable `python3 gates/gNN_*.py`
+# with a bash block running every gate as a copyable `python3 gates/gNN_*.py`
 # lines, and `assemble_prompt` puts that file in front of every agent. G11's
 # `_cited` and G12's `_invoked` graded that assembled text and answered yes
 # for every owner, for every gate -- both permanently green while nobody
@@ -5113,9 +5165,9 @@ python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orche
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P0 --actor orchestrator \
   --action writeback --data '{"field":"contract_terminal_intent","value":"cancelled","target":"K","issue_id":"K"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P2 --actor dev \
-  --action code_changed --data '{"files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
+  --action code_changed --data '{"issue_key":"K","files":["a.py"],"diff_stat":"x"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$BT" --phase P6 --actor dev \
-  --action pr_merged --data '{"url":"https://github.com/o/r/pull/9","merge_commit_sha":"deadbeef"}' >/dev/null 2>&1
+  --action pr_merged --data '{"issue_key":"K","url":"https://github.com/o/r/pull/9","merge_commit_sha":"deadbeef"}' >/dev/null 2>&1
 FJSON="$(python3 -I gates/finalize.py --workspace "$BT" --no-gh --json 2>/dev/null || true)"
 if printf '%s' "$FJSON" | grep -q '"first_fail": *"H7"' && printf '%s' "$FJSON" | grep -q '"bounce_to": *"orchestrator"'; then
   ok "a wash-trade bounces to the orchestrator as first_fail"
@@ -5234,7 +5286,7 @@ chmod +x "$BT/stub/ocr"
 # Exit codes: 0 recorded and approved, 1 recorded and needs_changes, 2 the
 # run itself broke. A refused change is a result, not a tooling failure.
 set +e
-PATH="$BT/stub:$PATH" bash bin/third-party-review --workspace "$BT" \
+PATH="$BT/stub:$PATH" bash bin/third-party-review --issue K --workspace "$BT" \
   --from main --to feat >/dev/null 2>&1
 TPR_RC=$?
 set -e
@@ -5242,7 +5294,8 @@ case "$TPR_RC" in
   0|1) ok "third-party-review records a second opinion (rc=$TPR_RC)" ;;
   *)   bad "third-party-review failed against a working ocr (rc=$TPR_RC)" ;;
 esac
-V="$(cat "$BT/task/execution_trace.jsonl" 2>/dev/null || true)"
+# shellcheck disable=SC2046  # `traces` lists files; splitting is the point
+V="$(cat $(traces "$BT") 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q 'needs_changes'; then
   ok "a high finding becomes needs_changes"
 else
@@ -5255,7 +5308,7 @@ else
 fi
 
 # and the dry run must not spend a review
-if bash bin/third-party-review --workspace "$BT" --from main --to feat \
+if bash bin/third-party-review --issue K --workspace "$BT" --from main --to feat \
      --dry-run >/dev/null 2>&1; then
   ok "third-party-review dry-run spends nothing"
 else
@@ -5285,8 +5338,8 @@ fi
 # C — code changed, nothing delivered: reject, and the missing action is named.
 rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
-gtemit P1 dev    plan_drafted  '{"path":"task/plan.md","sections":3,"ac_count":2}'
-gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
+gtemit P1 dev    plan_drafted  '{"issue_key":"K","path":"task/plan.md","sections":3,"ac_count":2}'
+gtemit P2 dev    code_changed  '{"issue_key":"K","files":["a.py"],"diff_stat":"a.py | 2 +"}'
 V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q '"verdict": *"reject"' \
    && printf '%s' "$V" | grep -q '"task_type": *"development"' \
@@ -5300,8 +5353,8 @@ fi
 # data still reject, because the claim is not an event the gates consume.
 rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev","verdict":"pass"}'
-gtemit P1 dev    plan_drafted  '{"path":"task/plan.md","sections":3,"ac_count":2,"verdict":"pass"}'
-gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +","verdict":"pass"}'
+gtemit P1 dev    plan_drafted  '{"issue_key":"K","path":"task/plan.md","sections":3,"ac_count":2,"verdict":"pass"}'
+gtemit P2 dev    code_changed  '{"issue_key":"K","files":["a.py"],"diff_stat":"a.py | 2 +","verdict":"pass"}'
 V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q '"verdict": *"reject"'; then
   ok "verdict: a self-awarded pass in the data is ignored"
@@ -5314,9 +5367,9 @@ fi
 # here is demanding evidence the work never promised.
 rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started  '{"issue_key":"K","agent":"dev","role":"dev"}'
-gtemit P2 dev    code_changed  '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
-gtemit P3 dev    test_run      '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
-gtemit P4 dev    pr_created    '{"url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"a","sha":"abc"}'
+gtemit P2 dev    code_changed  '{"issue_key":"K","files":["a.py"],"diff_stat":"a.py | 2 +"}'
+gtemit P3 dev    test_run      '{"issue_key":"K","cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
+gtemit P4 dev    pr_created    '{"issue_key":"K","url":"https://github.com/o/r/pull/1","target_branch":"develop","source_branch":"a","sha":"abc"}'
 V="$(python3 -I gates/verdict.py --workspace "$GT" --json 2>/dev/null || true)"
 # Scope the assertion to missing_actions: other gates may still mention
 # plan_drafted in their own evidence without it being a missing-action verdict.
@@ -5332,19 +5385,19 @@ fi
 # fixture carries the review agent's grade and ocr's.
 rm -rf "$GT"; mkdir -p "$GT"
 gtemit P0 dev    task_started      '{"issue_key":"K","agent":"dev","role":"dev"}'
-gtemit P1 dev    plan_drafted      '{"path":"task/plan.md","sections":3,"ac_count":1}'
-gtemit P2 dev    code_changed      '{"files":["a.py"],"diff_stat":"a.py | 2 +"}'
-gtemit P3 dev    test_run          '{"cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
-gtemit P4 dev    pr_created        '{"url":"https://github.com/o/r/pull/9","target_branch":"main","source_branch":"feat","sha":"abc"}'
-gtemit P5 dev    review_verdict    '{"verdict":"approved","reviewer":"review","findings_count":0,"must_fix_count":0}'
-gtemit P5 ocr    review_verdict    '{"verdict":"approved","reviewer":"ocr","findings_count":0,"must_fix_count":0,"severity_counts":{},"category_counts":{}}'
+gtemit P1 dev    plan_drafted      '{"issue_key":"K","path":"task/plan.md","sections":3,"ac_count":1}'
+gtemit P2 dev    code_changed      '{"issue_key":"K","files":["a.py"],"diff_stat":"a.py | 2 +"}'
+gtemit P3 dev    test_run          '{"issue_key":"K","cmd":"pytest","exit_code":0,"log_path":"task/t.log","test_count":1,"failed_count":0}'
+gtemit P4 dev    pr_created        '{"issue_key":"K","url":"https://github.com/o/r/pull/9","target_branch":"main","source_branch":"feat","sha":"abc"}'
+gtemit P5 dev    review_verdict    '{"issue_key":"K","verdict":"approved","reviewer":"review","findings_count":0,"must_fix_count":0}'
+gtemit P5 ocr    review_verdict    '{"issue_key":"K","verdict":"approved","reviewer":"ocr","findings_count":0,"must_fix_count":0,"severity_counts":{},"category_counts":{}}'
 gtemit P6 dev    writeback         '{"field":"pr_url","value":"https://github.com/o/r/pull/9","target":"K","issue_id":"K"}'
-gtemit M-1 dev   blocked_set       '{"reason_code":"env_missing","evidence":"Traceback: permission denied on the runner"}'
-gtemit P6 dev    iteration_completed '{"round":1,"verdict":"fail"}'
-gtemit P6 dev    iteration_completed '{"round":2,"verdict":"fail"}'
-gtemit P6 dev    iteration_completed '{"round":3,"verdict":"fail"}'
-gtemit P6 dev    iteration_completed '{"round":4,"verdict":"fail"}'
-gtemit P6 dev    iteration_completed '{"round":5,"verdict":"fail"}'
+gtemit M-1 dev   blocked_set       '{"issue_key":"K","reason_code":"env_missing","evidence":"Traceback: permission denied on the runner"}'
+gtemit P6 dev    iteration_completed '{"issue_key":"K","round":1,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"issue_key":"K","round":2,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"issue_key":"K","round":3,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"issue_key":"K","round":4,"verdict":"fail"}'
+gtemit P6 dev    iteration_completed '{"issue_key":"K","round":5,"verdict":"fail"}'
 F="$(python3 -I gates/finalize.py --workspace "$GT" --no-gh 2>&1 || true)"
 for want in "FAIL H1" "ok   H2" "ok   H3" "FAIL H4" "FAIL H5"; do
   if printf '%s' "$F" | grep -qF "$want"; then
@@ -5846,14 +5899,19 @@ else
 fi
 
 # --json is the machine-readable contract plan reads. A renamed or dropped key
-# would keep the text checks green and silently break that reader.
+# would keep the text checks green and silently break that reader. The set is
+# compared exactly, so adding `plan_equivalent` had to land here too -- it is
+# what G25 accepts instead of a plan, and it is computed by this tool rather
+# than declared by an agent.
 PI_JSON="$("$PI" --description-file "$PI_IN" --json 2>&1 || true)"
 if printf '%s' "$PI_JSON" | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-assert set(d) == {"sections", "checklist"}, sorted(d)
+assert set(d) == {"sections", "checklist", "plan_equivalent"}, sorted(d)
 assert isinstance(d["sections"], dict) and d["checklist"], d
 assert "目标" in d["sections"] and "实施时定稿项" in d["sections"], sorted(d["sections"])
+assert isinstance(d["plan_equivalent"], bool), d["plan_equivalent"]
+assert d["plan_equivalent"] is False, "a gap-ridden description is not plan-equivalent"
 ' 2>/dev/null; then
   ok "plan-intake --json carries sections and checklist"
 else
@@ -5958,6 +6016,36 @@ if [ -x "$WS/bin/plan-intake" ] && "$WS/bin/plan-intake" --self-test >/dev/null 
 else
   bad "assembled bin/plan-intake cannot run --self-test"
 fi
+
+# The harness is a thing with claims of its own -- a ladder table, a count of
+# gates, a set of links, contracts, commands, definitions -- and nothing graded
+# them. `verify.sh` grades the work agents do; this grades the harness against
+# its own descriptions. One level up, same problem: a claim that greps to
+# nothing.
+echo "harness audit"
+HA_RC=0
+HA="$(python3 -I scripts/harness_audit.py 2>&1)" || HA_RC=$?
+if [ "$HA_RC" -eq 0 ] && printf '%s' "$HA" | grep -q '^harness_audit: clean'; then
+  ok "harness_audit: the harness matches its own descriptions"
+else
+  bad "harness_audit (rc=$HA_RC): $(printf '%s' "$HA" | head -3 | tr -d '\n' | head -c 300)"
+fi
+
+# And it must fail loudly rather than quietly stop looking. An audit that
+# exits 0 because a directory it needs is gone is the false green it exists
+# to prevent -- so run it once with gates/ out of reach and demand a 2.
+HAT="$(mktemp -d)"
+mkdir -p "$HAT/scripts" "$HAT/rules"
+cp scripts/harness_audit.py "$HAT/scripts/"
+printf '# x\n' > "$HAT/rules/x.md"
+HA_RC=0
+HA="$( (cd "$HAT" && python3 -I scripts/harness_audit.py) 2>&1)" || HA_RC=$?
+if [ "$HA_RC" -eq 2 ]; then
+  ok "harness_audit: a missing gates/ is exit 2, not a clean bill of health"
+else
+  bad "harness_audit without gates/ returned $HA_RC, expected 2"
+fi
+rm -rf "$HAT"
 
 echo
 if [ "$FAIL" -eq 0 ]; then

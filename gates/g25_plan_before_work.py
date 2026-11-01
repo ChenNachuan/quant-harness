@@ -51,7 +51,15 @@ PLANNER = "plan"
 
 
 def _planned(events: list[dict], before_seq) -> list[str]:
-    """Reasons to believe planning happened strictly before `before_seq`."""
+    """Reasons to believe planning happened strictly before `before_seq`.
+
+    Three kinds, and the third is the escape hatch for a change too small to
+    cut. `plan_equivalent` is written by `bin/plan-intake` after it reads the
+    description and finds 完成定义 + 边界 + 红线 all filled — a spec a worker
+    can execute against. It is never self-declared: an agent that could write
+    "this is a small change" would make the exception the rule, which is the
+    failure this gate exists to stop.
+    """
     out: list[str] = []
     for e in events:
         seq = e.get("seq")
@@ -67,6 +75,9 @@ def _planned(events: list[dict], before_seq) -> list[str]:
             field = str((e.get("data") or {}).get("field") or "")
             if field == "assignment":
                 out.append(f"assignment@{seq}")
+            elif field == "plan_equivalent" and \
+                    str((e.get("data") or {}).get("value") or "").lower() in ("true", "yes", "1"):
+                out.append(f"plan_equivalent@{seq}")
     return out
 
 
@@ -153,6 +164,22 @@ def self_test() -> list[Case]:
         make("handoff-back-to-orchestrator-needs-no-plan",
              [ev("handoff_enqueued", "dev", 1, next_agent="orchestrator",
                  reason="blocked", comment="c1")], True),
+        # Direction B: a description that already carries 完成定义 + 边界 +
+        # 红线 is a spec, and the cut is bookkeeping. `bin/plan-intake` writes
+        # the marker after reading the text -- not the agent, which would call
+        # everything a small change and make this exception the rule.
+        make("plan-equivalent-counts-as-planning",
+             [ev("writeback", "plan", 1, field="plan_equivalent", value="true",
+                 target="K", issue_id="K"),
+              dispatch("dev", 2)], True),
+        make("plan-equivalent-from-the-wrong-seat-does-not-count",
+             [ev("writeback", "dev", 1, field="plan_equivalent", value="true",
+                 target="K", issue_id="K"),
+              dispatch("dev", 2)], False),
+        make("plan-equivalent-saying-false-is-not-an-excuse",
+             [ev("writeback", "plan", 1, field="plan_equivalent", value="false",
+                 target="K", issue_id="K"),
+              dispatch("dev", 2)], False),
     ]
 
 

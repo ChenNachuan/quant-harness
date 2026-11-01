@@ -80,7 +80,7 @@ tools/trace_writer.py             # execution_trace.jsonl 的唯一写入口
 
 gates/
 ├── _lib.py                       # GateResult / Case / trace 读取 / CLI 契约
-├── g01…g29                       # 29 道可执行硬门，G01..G29 连续
+├── g01…g30                       # 30 道可执行硬门，G01..G30 连续
 ├── verdict.py                    # 从 trace 反推单轮 verdict
 ├── finalize.py                   # 整体验收：硬门 + AC 主判
 └── contract.py                   # 开工前置 / 收尾契约校验
@@ -147,7 +147,7 @@ tests/                            # 单元测试（python3 -I -m unittest discov
 ## 后续方向
 
 - `gates/checklist.py`：从 trace 自动核验 checklist（G4 的完整形态）
-- `harness_audit.py`：harness 自审与知识飞轮
+- 知识飞轮的回流管道（`scripts/harness_audit.py` 已落地：harness 自审，六维合规）
 - 数据完整性门：回刷前后行数 / checksum / 主键对不上就拒收（G18 的下半场）
 - 研究 / 数据 / 运维 / 风控 squad
 - 云端 Orbit Pod

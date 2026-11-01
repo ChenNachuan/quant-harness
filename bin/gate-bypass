@@ -184,7 +184,7 @@ import trace_writer as tw  # noqa: E402
 
 today = datetime.datetime.now(datetime.timezone.utc).date()
 live = {}
-for e in tw.read_trace(tw.trace_path(ws)):
+for e in [x for _p in tw.all_trace_paths(ws) for x in tw.read_trace(_p)]:
     if e.get("actor") != tw.HUMAN_ACTOR:
         continue
     d = e.get("data") or {}
