@@ -47,7 +47,7 @@ from pathlib import Path
 # `gates/_lib.py` imports `trace_writer` lazily (in `load_writer`), so there
 # is no circular import at module level.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from gates._lib import is_int_count  # noqa: E402
+from gates._lib import _ctx_alias_map, is_int_count  # noqa: E402
 
 # ── closed enums ─────────────────────────────────────────────────────────────
 # Adding an action means adding it here AND to ACTION_SCHEMA. A gate that
@@ -210,11 +210,23 @@ class TraceError(Exception):
 # ── path ─────────────────────────────────────────────────────────────────────
 
 
-def trace_path(workspace: str | Path) -> Path:
-    """Pinned layout. There is no override on purpose."""
+def _safe_key(issue_key: str) -> str:
+    """Sanitise an issue key for use as a filename component."""
+    return issue_key.replace("/", "_").replace("\\", "_").replace(":", "_")
+
+
+def trace_path(workspace: str | Path, issue_key: str | None = None) -> Path:
+    """Pinned layout. There is no override on purpose.
+
+    When *issue_key* is given the trace is per-issue:
+    ``<workspace>/task/execution_traces/<issue_key>.jsonl``.  Without it the
+    shared file is used (legacy, kept as read fallback).
+    """
     ws = Path(workspace).expanduser().resolve()
     if not ws.is_dir():
         raise TraceError(f"workspace is not a directory: {ws}")
+    if issue_key is not None:
+        return ws / "task" / "execution_traces" / f"{_safe_key(issue_key)}.jsonl"
     return ws / "task" / "execution_trace.jsonl"
 
 
@@ -428,12 +440,26 @@ def _validate_event(phase: str, actor: str, action: str, data: dict,
         _require_issue_identity(action, data)
 
 
-def _next_seq(path: Path) -> int:
-    """Scan the whole file for max(seq) + 1.
+def _next_seq(workspace) -> int:
+    """max(seq) + 1 across every trace the workspace holds.
+
+    `seq` is the ordering key -- ts is second-precision and the writer says so
+    ("monotonicity of `seq` is what orders events"). Counting it per file kept
+    that true inside one file and made it meaningless across them: with one
+    file per issue plus a shared one for the workspace's authority decisions,
+    a waiver and the operation it authorises carried seqs from two unrelated
+    counters, and "did the approval come first" became unanswerable.
 
     Computed fresh on every write so a hand-appended line cannot fix an order.
     The agent has no say in it — a supplied --seq is discarded by the CLI.
     """
+    max_seq = 0
+    for path in all_trace_paths(workspace):
+        max_seq = max(max_seq, _max_seq_in(path))
+    return max_seq + 1
+
+
+def _max_seq_in(path: Path) -> int:
     max_seq = 0
     for _lineno, line, _bad in _lines(path):
         line = line.strip()
@@ -446,7 +472,7 @@ def _next_seq(path: Path) -> int:
         s = ev.get("seq") if isinstance(ev, dict) else None
         if isinstance(s, int) and not isinstance(s, bool) and s > max_seq:
             max_seq = s
-    return max_seq + 1
+    return max_seq
 
 
 def _now_iso() -> str:
@@ -463,21 +489,71 @@ def _now_iso() -> str:
 # ── write ────────────────────────────────────────────────────────────────────
 
 
+def _canonical_key(raw: str | None, workspace=None) -> str | None:
+    """Canonicalize an issue identity spelling via the alias map.
+
+    One issue speaks two spellings (identifier in ``task_started.issue_key``,
+    UUID in ``writeback.issue_id``).  The alias map bridges them through the
+    context doc.  A spelling with no doc is returned as-is.
+    """
+    if raw is None:
+        return None
+    from gates._lib import _ctx_alias_map
+    return _ctx_alias_map(workspace).get(raw, raw)
+
+
+def _derive_issue_key(data: dict, workspace=None) -> str | None:
+    """Best-effort issue_key for an event being emitted.
+
+    Priority: explicit data.issue_key / data.issue_id, then QUANT_ISSUE_KEY
+    env.  Canonicalised through the alias map so UUID emit writes to the
+    identifier-named file (not orphaned as ``<uuid>.jsonl``).
+    """
+    raw = data.get("issue_key") or data.get("issue_id") or os.environ.get("QUANT_ISSUE_KEY")
+    return _canonical_key(raw, workspace) if raw else None
+
+
 def emit_event(workspace: str | Path, phase: str, actor: str, action: str,
-               data: dict) -> dict:
-    path = trace_path(workspace)
-    # The key is decided here and recorded here. `QUANT_ISSUE_KEY` names the
-    # run, but an event whose `data` does not carry the key is one read time
-    # cannot attribute -- so the writer resolves it and writes it down.
-    if action not in HUMAN_ONLY_ACTIONS:
-        run_key = os.environ.get("QUANT_ISSUE_KEY")
-        if run_key and not (data.get("issue_key") or data.get("issue_id")):
-            data = dict(data)
-            data["issue_key"] = run_key
+               data: dict, issue_key: str | None = None) -> dict:
+    # Routing: an event lands in the file of the issue it names. `--issue` says
+    # it, or `data.issue_key` / `data.issue_id` / `QUANT_ISSUE_KEY` does. A file
+    # per issue is the stronger isolation -- a reader never has to filter
+    # anyone else's events out, because they were never in the file.
+    #
+    # There is deliberately no fallback to "whichever issue was touched most
+    # recently". That guess is what graded ZZZ-2 against AAA-1's evidence when
+    # it was made at read time; guessing at write time is the same mistake one
+    # step earlier, and worse -- the event is not merely misread, it is filed
+    # under the wrong issue and a reader has no way to notice. An event nobody
+    # named is refused instead.
+    if action in HUMAN_ONLY_ACTIONS:
+        if issue_key:
+            raise TraceError(
+                f"action {action!r} must not be routed to {issue_key!r}.\n"
+                f"  A waiver or a production go-ahead is a decision about the "
+                f"workspace, not one issue's evidence, and it stays in the "
+                f"shared trace where the reader that has to honour it will "
+                f"find it."
+            )
+        issue_key = None
+    elif issue_key is None:
+        # `_derive_issue_key` already canonicalises.
+        issue_key = _derive_issue_key(data, workspace)
+    else:
+        # Canonicalize: UUID emit must write to the identifier-named file, not
+        # orphan itself as <uuid>.jsonl.
+        issue_key = _canonical_key(issue_key, workspace)
+    # The resolved key is recorded on the event. A key that lives only in the
+    # environment or in a caller's argument is one the next reader cannot see.
+    if action not in HUMAN_ONLY_ACTIONS and issue_key \
+            and not (data.get("issue_key") or data.get("issue_id")):
+        data = dict(data)
+        data["issue_key"] = issue_key
+    path = trace_path(workspace, issue_key)
     _validate_event(phase, actor, action, data)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    seq = _next_seq(path)
+    seq = _next_seq(workspace)
     event = {
         "ts": _now_iso(),
         "seq": seq,
@@ -672,7 +748,8 @@ def _parse_data(raw: str | None, data_file: str | None) -> dict:
 
 def cmd_emit(a: argparse.Namespace) -> int:
     data = _parse_data(a.data, a.data_file)
-    ev = emit_event(a.workspace, a.phase, a.actor, a.action, data)
+    ev = emit_event(a.workspace, a.phase, a.actor, a.action, data,
+                    issue_key=a.issue)
     print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
     return 0
 
@@ -685,7 +762,8 @@ def cmd_test_run(a: argparse.Namespace) -> int:
         "test_count": a.test_count,
         "failed_count": a.failed_count,
     }
-    ev = emit_event(a.workspace, a.phase, a.actor, "test_run", data)
+    ev = emit_event(a.workspace, a.phase, a.actor, "test_run", data,
+                    issue_key=a.issue)
     print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
     return 0
 
@@ -696,20 +774,26 @@ def cmd_code_compile(a: argparse.Namespace) -> int:
         "tool": a.tool,
         "exit_code": a.exit_code,
     }
-    ev = emit_event(a.workspace, a.phase, a.actor, "code_compiled", data)
+    ev = emit_event(a.workspace, a.phase, a.actor, "code_compiled", data,
+                    issue_key=a.issue)
     print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
     return 0
 
 
 def cmd_writeback(a: argparse.Namespace) -> int:
     data = {"field": a.field, "value": a.value, "target": a.target, "issue_id": a.issue_id}
-    ev = emit_event(a.workspace, a.phase, a.actor, "writeback", data)
+    ev = emit_event(a.workspace, a.phase, a.actor, "writeback", data,
+                    issue_key=a.issue)
     print(json.dumps(ev, ensure_ascii=False, sort_keys=True))
     return 0
 
 
 def cmd_read(a: argparse.Namespace) -> int:
-    events = read_trace(trace_path(a.workspace))
+    paths = ([trace_path(a.workspace, a.issue)] if a.issue
+             else all_trace_paths(a.workspace)) or [trace_path(a.workspace, None)]
+    events = []
+    for _p in paths:
+        events += read_trace(_p)
     if a.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
     else:
@@ -718,8 +802,33 @@ def cmd_read(a: argparse.Namespace) -> int:
     return 0
 
 
+def all_trace_paths(workspace) -> list[Path]:
+    """Every trace the workspace holds: the shared file, and one per issue.
+
+    `check --workspace .` is a question about the workspace, not about one
+    file. It used to ask only about `task/execution_trace.jsonl`, so once the
+    writer began putting events in `task/execution_traces/<issue>.jsonl` the
+    check read an empty path and reported the workspace sound -- or reported
+    a missing trace when there were three of them, one directory over.
+    """
+    ws = Path(workspace).expanduser().resolve()
+    shared = ws / "task" / "execution_trace.jsonl"
+    out = [shared] if shared.is_file() else []
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        out += sorted(per.glob("*.jsonl"))
+    return out
+
+
 def cmd_check(a: argparse.Namespace) -> int:
-    problems = check_trace(trace_path(a.workspace))
+    paths = ([trace_path(a.workspace, a.issue)] if a.issue
+             else all_trace_paths(a.workspace)) or [trace_path(a.workspace, None)]
+    problems = []
+    for _p in paths:
+        for q in check_trace(_p):
+            q = dict(q)
+            q.setdefault("file", str(_p))
+            problems.append(q)
     if a.json:
         print(json.dumps({"ok": not problems, "problems": problems}, ensure_ascii=False, indent=2))
     elif problems:
@@ -746,6 +855,140 @@ def cmd_classify(a: argparse.Namespace) -> int:
     return 0
 
 
+def _issue_key_of_event(ev: dict) -> str | None:
+    """Extract issue identity from a single event's data."""
+    d = ev.get("data") or {}
+    return d.get("issue_key") or d.get("issue_id")
+
+
+def cmd_migrate(a: argparse.Namespace) -> int:
+    """Split the shared execution_trace.jsonl into per-issue files.
+
+    Events are partitioned by window boundaries (task_started.issue_key) and
+    identity (data.issue_key / data.issue_id).  Events with no identity and no
+    window are written to a ``_unscoped`` file rather than lost.
+
+    Identity is bridged through the issue's context doc first: one issue
+    speaks both spellings (identifier in ``task_started``, UUID in
+    writebacks) and grouping on the raw string would split it across files.
+    The file is named by the canonical key (``issue.key``); an alias-named
+    file for the same issue is a split artifact of an unbridged run and is
+    consolidated here.  The shared file is preserved as fallback.
+    """
+    shared = trace_path(a.workspace)
+    if not shared.is_file():
+        print("migrate: no shared trace to migrate", file=sys.stderr)
+        return 0
+
+    events = read_trace(shared)
+    if not events:
+        print("migrate: shared trace is empty", file=sys.stderr)
+        return 0
+
+    aliases = _ctx_alias_map(a.workspace)
+
+    def canon(raw: str) -> str:
+        return aliases.get(raw, raw)
+
+    # Partition: window-based with identity check.
+    buckets: dict[str, list[dict]] = {}
+    in_window: str | None = None
+
+    for ev in events:
+        d = ev.get("data") or {}
+        key = _issue_key_of_event(ev)
+
+        # task_started opens a window for its issue.
+        if ev.get("action") == "task_started" and d.get("issue_key"):
+            in_window = canon(str(d["issue_key"]))
+            buckets.setdefault(in_window, []).append(ev)
+            continue
+
+        # Identity-bearing events go to their own issue AND set the window
+        # so subsequent identity-less events (test_run, code_changed, ...)
+        # land in the right bucket instead of _unscoped.
+        if key is not None:
+            ck = canon(str(key))
+            in_window = ck
+            buckets.setdefault(ck, []).append(ev)
+            continue
+
+        # Identity-less events go to the current window's issue.
+        if in_window is not None:
+            buckets.setdefault(in_window, []).append(ev)
+        else:
+            buckets.setdefault("_unscoped", []).append(ev)
+
+    migrated = 0
+    for key, evts in sorted(buckets.items()):
+        out_path = trace_path(a.workspace, key)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        # Merge with existing per-issue events: re-migration must never
+        # destroy evidence emitted directly into per-issue files since the
+        # last run (review verdicts, test results, ...).  Dedup by content
+        # fingerprint (everything except seq, which is renumbered).
+        existing: list[dict] = []
+        if out_path.is_file():
+            existing = read_trace(out_path)
+        seen: set[str] = set()
+        merged: list[dict] = []
+        for ev in existing + evts:
+            fp = json.dumps(
+                {k: v for k, v in ev.items() if k != "seq"},
+                sort_keys=True, ensure_ascii=False,
+            )
+            if fp not in seen:
+                seen.add(fp)
+                merged.append(ev)
+        # Stable-sort by ts so seq reflects chronological order (the
+        # contract G2/G18 rely on).  Python's sort is stable, so events
+        # with identical ts keep their insertion order.
+        merged.sort(key=lambda e: str(e.get("ts") or ""))
+        # Write with per-issue seq (1..N within the bucket).
+        with open(out_path, "w", encoding="utf-8") as f:
+            for i, ev in enumerate(merged, 1):
+                ev2 = dict(ev)
+                ev2["seq"] = i
+                f.write(json.dumps(ev2, ensure_ascii=False, sort_keys=True) + "\n")
+        migrated += len(merged)
+        print(f"migrate: {key} -> {out_path.name} ({len(merged)} events)")
+        # Same issue, one file: a file named by another spelling of this
+        # issue is superseded by the canonical one.  Read its events and
+        # merge them in before unlinking — never lose evidence.
+        for alias in sorted({al for al, c in aliases.items() if c == key} - {key}):
+            stale = trace_path(a.workspace, alias)
+            if stale != out_path and stale.is_file():
+                alias_events = read_trace(stale)
+                if alias_events:
+                    seen2: set[str] = set()
+                    for ev in merged:
+                        fp = json.dumps(
+                            {k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False,
+                        )
+                        seen2.add(fp)
+                    for ev in alias_events:
+                        fp = json.dumps(
+                            {k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False,
+                        )
+                        if fp not in seen2:
+                            seen2.add(fp)
+                            merged.append(ev)
+                    # Re-sort and renumber after merge
+                    merged.sort(key=lambda e: str(e.get("ts") or ""))
+                    with open(out_path, "w", encoding="utf-8") as f:
+                        for i, ev in enumerate(merged, 1):
+                            ev2 = dict(ev)
+                            ev2["seq"] = i
+                            f.write(json.dumps(ev2, ensure_ascii=False, sort_keys=True) + "\n")
+                stale.unlink()
+                print(f"migrate: consolidated split artifact {stale.name} into {out_path.name}")
+
+    print(f"migrate: {migrated} events across {len(buckets)} issue(s)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="trace_writer", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -754,8 +997,13 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--workspace", required=True,
                         help="task working directory; the trace is pinned to <workspace>/task/")
 
+    def issue(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--issue", default=None,
+                        help="issue key for per-issue trace (omit for shared legacy file)")
+
     e = sub.add_parser("emit", help="append one event")
     ws(e)
+    issue(e)
     e.add_argument("--phase", required=True, help="|".join(ALLOWED_PHASES))
     e.add_argument("--actor", required=True, help="|".join(ALLOWED_ACTORS))
     e.add_argument("--action", required=True, help="closed enum, see `actions`")
@@ -766,6 +1014,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = sub.add_parser("test-run", help="emit test_run with its evidence")
     ws(t)
+    issue(t)
     t.add_argument("--phase", default="P3")
     t.add_argument("--actor", required=True)
     t.add_argument("--cmd", required=True)
@@ -777,6 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     cc = sub.add_parser("code-compile", help="emit code_compiled with its evidence")
     ws(cc)
+    issue(cc)
     cc.add_argument("--phase", default="P3")
     cc.add_argument("--actor", required=True)
     cc.add_argument("--tool", required=True, help="checker name (ruff, mypy, …)")
@@ -786,6 +1036,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     w = sub.add_parser("writeback", help="emit writeback for an issue metadata write")
     ws(w)
+    issue(w)
     w.add_argument("--phase", default="P7")
     w.add_argument("--actor", required=True)
     w.add_argument("--field", required=True)
@@ -796,11 +1047,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     r = sub.add_parser("read", help="print the trace in seq order")
     ws(r)
+    issue(r)
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=cmd_read)
 
     c = sub.add_parser("check", help="report integrity problems")
     ws(c)
+    issue(c)
     c.add_argument("--json", action="store_true")
     c.set_defaults(func=cmd_check)
 
@@ -809,6 +1062,10 @@ def build_parser() -> argparse.ArgumentParser:
     cl = sub.add_parser("classify", help="classify a command as test_run or code_compiled")
     cl.add_argument("--cmd", required=True, help="command string to classify")
     cl.set_defaults(func=cmd_classify)
+
+    m = sub.add_parser("migrate", help="split shared trace into per-issue files")
+    ws(m)
+    m.set_defaults(func=cmd_migrate)
     return p
 
 

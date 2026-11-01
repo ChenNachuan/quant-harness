@@ -29,6 +29,7 @@ import argparse
 import importlib.util
 import json
 import os
+import os
 import sys
 from pathlib import Path
 
@@ -122,14 +123,23 @@ def _validate_shape(doc: dict, path: str) -> None:
 # ── evidence lookups (Q4: trace + ctx, never prose) ──────────────────────────
 
 
-def _events(workspace) -> list[dict]:
+def _events(workspace, issue_key: str | None = None) -> list[dict]:
     tools = HARNESS_DIR / "tools"
     if str(tools) not in sys.path:
         sys.path.insert(0, str(tools))
     import trace_writer  # noqa: E402
 
     try:
-        return trace_writer.read_trace(trace_writer.trace_path(workspace))
+        if issue_key is not None:
+            return trace_writer.read_trace(trace_writer.trace_path(workspace, issue_key))
+        # No issue named: the question is about the workspace, and the
+        # workspace may hold one shared trace or one file per issue. Asking
+        # only the legacy path reads an empty file and reports every input
+        # missing while the events sit one directory over.
+        out: list[dict] = []
+        for p in trace_writer.all_trace_paths(workspace):
+            out += trace_writer.read_trace(p)
+        return out
     except Exception:  # noqa: BLE001 - no trace yet is not a contract failure
         return []
 
@@ -410,12 +420,12 @@ def check_constraints(rows, events, meta, ctx, workspace) -> list[str]:
 # ── the check itself ─────────────────────────────────────────────────────────
 
 
-def check_contract(agent: str, phase: str, workspace=None) -> dict:
+def check_contract(agent: str, phase: str, workspace=None, issue_key: str | None = None) -> dict:
     """One phase's requirements, and what is missing."""
     if phase not in ("pre", "post"):
         raise ContractError(f"phase must be pre or post, got {phase!r}")
     doc = load_contract(agent)
-    events = _events(workspace)
+    events = _events(workspace, issue_key)
     meta = _metadata_map(events)
     ctx = _ctx_doc(workspace, events)
 
@@ -533,13 +543,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", required=True)
     p.add_argument("--phase", required=True, choices=("pre", "post"))
     p.add_argument("--workspace")
+    p.add_argument("--issue", help="issue key for per-issue trace (or set QUANT_ISSUE_KEY)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-escalate", action="store_true",
                    help="report the gap without emitting an escalate_request")
     a = p.parse_args(argv)
 
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
     try:
-        res = check_contract(a.agent, a.phase, a.workspace)
+        res = check_contract(a.agent, a.phase, a.workspace, issue_key=issue_key)
     except ContractError as exc:
         print(f"contract: {exc}", file=sys.stderr)
         return 2

@@ -18,7 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gates._lib import (  # noqa: E402
     Case, GateResult, events_with, has, pr_url_written_back, run_cli,
-    filter_issue_events, _issue_key_of,
 )
 
 GATE_ID = "G3"
@@ -29,7 +28,6 @@ BOUNCE_TARGET = "dev"
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     prs = events_with(events, "pr_created")
     writes = events_with(events, "writeback")
     problems: list[str] = []

@@ -391,7 +391,6 @@ def check_no_open_blocked(events: list[dict], use_gh: bool = True) -> dict:
 
 def check_loop_iteration(events: list[dict], use_gh: bool = True, workspace=None, issue_key=None) -> dict:
     del use_gh
-    events = _lib.filter_issue_events(events, issue_key=issue_key or _lib._issue_key_of(events), workspace=workspace)
     rounds = _lib.events_with(events, "iteration_completed")
     claimed = 0
     for e in rounds:
@@ -588,7 +587,6 @@ def layer2_verdict(events: list[dict], workspace=None, issue_key=None) -> dict |
     Not development work — an operation, a pure doc change — has no AC layer
     and is not held to one.
     """
-    events = _lib.filter_issue_events(events, issue_key=issue_key or _lib._issue_key_of(events), workspace=workspace)
     if not layer2_needed(events):
         return None
     items: list[dict] = []
@@ -676,7 +674,6 @@ def run_all(events: list[dict], use_gh: bool = True, workspace=None, issue_key=N
     a run that never had an MR produces noise, and noise is what trains people
     to ignore the output.
     """
-    events = _lib.filter_issue_events(events, issue_key=issue_key or _lib._issue_key_of(events), workspace=workspace)
     skip = TASK_TYPE_SKIP.get(_infer_task_type(events), set())
     out = []
     for c in CHECKS:
@@ -759,10 +756,19 @@ def main(argv: list[str] | None = None) -> int:
         print("finalize: need --workspace or --trace", file=sys.stderr)
         return 2
 
-    events = _lib.read_events(a.workspace, a.trace)
-    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or _lib._issue_key_of(events)
-    events = _lib.filter_issue_events(events, issue_key=issue_key, workspace=a.workspace)
-    results = run_all(events, use_gh=not a.no_gh, workspace=a.workspace)
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
+    events = _lib.read_events(a.workspace, a.trace, issue_key=issue_key)
+    # Derive key from events when not set — the documented invocation
+    # (gates/finalize.py --workspace .) must still scope to one issue.
+    if issue_key is None and a.workspace and not a.trace:
+        derived = _lib._issue_key_of(events)
+        if derived:
+            derived = _lib._ctx_alias_map(a.workspace).get(derived, derived)
+            per_issue = _lib.read_events(a.workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
+    results = run_all(events, use_gh=not a.no_gh, workspace=a.workspace, issue_key=issue_key)
 
     # A check a human overrode is still a failure the gate found. It is not
     # counted as one to bounce, because there is nobody left to bounce to —

@@ -16,6 +16,22 @@ note() { printf '  %s\n' "$*"; }
 ok()   { printf 'ok   %s\n' "$*"; }
 bad()  { printf 'FAIL %s\n' "$*" >&2; FAIL=1; }
 
+# The writer keeps one shared trace, or one file per issue. Assertions below
+# want the facts, not a filename -- a reader pinned to
+# `task/execution_trace.jsonl` reports "nothing happened" the moment the
+# writer changes shape, which is exactly how three checks went red without
+# anything being wrong.
+traces() {
+  local d="$1/task"
+  if [ -f "$d/execution_trace.jsonl" ]; then
+    printf '%s\n' "$d/execution_trace.jsonl"
+  fi
+  if [ -d "$d/execution_traces" ]; then
+    find "$d/execution_traces" -name '*.jsonl' | sort
+  fi
+  return 0
+}
+
 # git is optional for the structural checks: a TCC-denied worktree or a plain
 # tarball should still get the assembly exercise rather than an early exit.
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
@@ -341,9 +357,12 @@ def run(body, outcomes):
     outcomes_file.write_text(json.dumps(outcomes), encoding="utf-8")
     bodyf = td / "body.md"
     bodyf.write_text(body, encoding="utf-8")
-    tr = ws / "task" / "execution_trace.jsonl"
-    if tr.is_file():
-        tr.unlink()
+    # Read whatever layout the writer used -- shared, per-issue, or both --
+    # and reset the whole trace between cases. A test pinned to one filename
+    # goes red the moment the writer moves, which is what happened here: the
+    # per-issue layout landed and this assertion read an empty file and
+    # reported "actions=[]" as if the tool had done nothing.
+    shutil.rmtree(ws / "task", ignore_errors=True)
     e = dict(os.environ)
     e["PATH"] = f"{fakebin}:{e['PATH']}"
     e["QUANT_WORKSPACE"] = str(ws)
@@ -352,14 +371,19 @@ def run(body, outcomes):
     subprocess.run(["bash", str(PC), "QUANT-901", "--content-file", str(bodyf),
                     "--agent", "dev"], capture_output=True, text=True,
                    env=e, cwd=str(repo))
-    if not tr.is_file():
-        return []
     out = []
-    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
+    files = [ws / "task" / "execution_trace.jsonl"]
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        files += sorted(per.glob("*.jsonl"))
+    for f in files:
+        if not f.is_file():
             continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     return out
 
 def wrote_delivery(events):
@@ -3018,11 +3042,14 @@ tw emit --workspace "$TT" --phase P1 --actor dev --action context_read \
 tw emit --workspace "$TT" --phase P1 --actor dev --action context_read \
   --data '{"issue_key":"K"}' >/dev/null 2>&1
 
+# shellcheck disable=SC2046  # `traces` lists files; splitting is the point
 SEQS="$(python3 -I -c '
 import json,sys
-rows=[json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+rows=[]
+for p in sys.argv[1:]:
+    rows += [json.loads(l) for l in open(p) if l.strip()]
 print(",".join(str(r["seq"]) for r in rows))
-' "$TT/task/execution_trace.jsonl" 2>/dev/null || echo "?")"
+' $(traces "$TT") 2>/dev/null || echo "?")"
 if [ "$SEQS" = "1,2,3" ]; then
   ok "seq is assigned by the writer and --seq is ignored ($SEQS)"
 else
@@ -3031,20 +3058,21 @@ fi
 
 # Rewrite history and the integrity check must notice. An agent that could
 # edit past events could make any gate pass.
-cp "$TT/task/execution_trace.jsonl" "$TT/task/execution_trace.jsonl.good"
+TR1="$(traces "$TT" | head -1)"
+cp "$TR1" "$TR1.good"
 python3 -I -c '
 import json,sys
 p=sys.argv[1]
 rows=[json.loads(l) for l in open(p) if l.strip()]
 rows[0]["seq"]=5
 open(p,"w").write("".join(json.dumps(r)+"\n" for r in rows))
-' "$TT/task/execution_trace.jsonl"
+' "$TR1"
 if tw check --workspace "$TT" >/dev/null 2>&1; then
   bad "trace check accepted a rewritten seq"
 else
   ok "trace check detects a rewritten seq"
 fi
-mv "$TT/task/execution_trace.jsonl.good" "$TT/task/execution_trace.jsonl"
+mv "$TR1.good" "$TR1"
 if tw check --workspace "$TT" >/dev/null 2>&1; then
   ok "trace check passes an unmodified trace"
 else
@@ -3277,7 +3305,8 @@ fi
 
 # a failed pre escalates rather than starting badly
 python3 -I gates/contract.py --agent review --phase pre --workspace "$CT" >/dev/null 2>&1 || true
-if grep -q 'contract_input_missing' "$CT/task/execution_trace.jsonl" 2>/dev/null; then
+TF="$(traces "$CT")"
+if [ -n "$TF" ] && grep -q 'contract_input_missing' $TF 2>/dev/null; then
   ok "a missing input emits escalate_request instead of starting anyway"
 else
   bad "a missing input produced no escalate_request"
@@ -3529,7 +3558,8 @@ chmod +x "$MS9/multica"
 mkdir -p "$CT9/task"
 QUANT_WORKSPACE="$CT9" QUANT_AGENT=plan MULTICA_BIN="$MS9/multica" \
   bash bin/mc metadata DEV-1 set --key delivery_mode --value complete_single_turn >/dev/null 2>&1
-if grep -q '"field": *"delivery_mode"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+TF="$(traces "$CT9")"
+if [ -n "$TF" ] && grep -q '"field": *"delivery_mode"' $TF 2>/dev/null; then
   ok "bin/mc metadata set records the write on the trace"
 else
   bad "bin/mc metadata set left no trace of the write"
@@ -3539,7 +3569,8 @@ fi
 # human, never a role that would then own someone else's outputs.
 QUANT_WORKSPACE="$CT9" QUANT_AGENT=not_a_role MULTICA_BIN="$MS9/multica" \
   bash bin/mc metadata DEV-1 set --key recommended_mode --value split_by_ac >/dev/null 2>&1
-if grep -q '"actor": *"human"' "$CT9/task/execution_trace.jsonl" 2>/dev/null; then
+TF="$(traces "$CT9")"
+if [ -n "$TF" ] && grep -q '"actor": *"human"' $TF 2>/dev/null; then
   ok "a metadata write by an unknown caller is recorded as human"
 else
   bad "a metadata write invented a role for its actor"
@@ -4610,15 +4641,21 @@ def run(args, env=None):
                           capture_output=True, text=True, env=e, cwd=str(repo))
 
 def trace_events():
-    tr = ws / "task" / "execution_trace.jsonl"
-    if not tr.is_file():
-        return []
+    # Shared or per-issue: see the note on run() above. Pinned to one
+    # filename, this reported "events=[]" as soon as the writer moved.
     out = []
-    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
+    files = [ws / "task" / "execution_trace.jsonl"]
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        files += sorted(per.glob("*.jsonl"))
+    for f in files:
+        if not f.is_file():
             continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     return out
 
 def verdict_event():
@@ -4628,7 +4665,11 @@ def verdict_event():
     return None
 
 def reset_trace():
-    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    # Only the traces. `ws/task/` also holds the ocr report this tool writes,
+    # and the directory has to survive between cases.
+    d = ws / "task"
+    for f in list(d.glob("*.jsonl")) + list((d / "execution_traces").glob("*.jsonl")):
+        f.unlink(missing_ok=True)
 
 # #29 A report whose findings key is unreadable is a tooling error, not an
 # empty review. "Could not parse" and "found nothing" are two facts.
@@ -4796,15 +4837,21 @@ def run(args, body, agent="Dev"):
         capture_output=True, text=True, env=e, cwd=str(repo))
 
 def trace_events():
-    tr = ws / "task" / "execution_trace.jsonl"
-    if not tr.is_file():
-        return []
+    # Shared or per-issue: see the note on run() above. Pinned to one
+    # filename, this reported "events=[]" as soon as the writer moved.
     out = []
-    for line in tr.read_text(encoding="utf-8", errors="replace").splitlines():
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
+    files = [ws / "task" / "execution_trace.jsonl"]
+    per = ws / "task" / "execution_traces"
+    if per.is_dir():
+        files += sorted(per.glob("*.jsonl"))
+    for f in files:
+        if not f.is_file():
             continue
+        for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
     return out
 
 def reset():
@@ -5247,7 +5294,8 @@ case "$TPR_RC" in
   0|1) ok "third-party-review records a second opinion (rc=$TPR_RC)" ;;
   *)   bad "third-party-review failed against a working ocr (rc=$TPR_RC)" ;;
 esac
-V="$(cat "$BT/task/execution_trace.jsonl" 2>/dev/null || true)"
+# shellcheck disable=SC2046  # `traces` lists files; splitting is the point
+V="$(cat $(traces "$BT") 2>/dev/null || true)"
 if printf '%s' "$V" | grep -q 'needs_changes'; then
   ok "a high finding becomes needs_changes"
 else

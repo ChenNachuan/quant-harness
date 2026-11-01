@@ -39,7 +39,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
-    filter_issue_events,
     run_cli,
 )
 
@@ -136,10 +135,8 @@ def has_judgement(doc: dict, actor: str) -> bool:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    # filter_issue_events derives the current key from the unfiltered trace
     # itself (latest task_started wins, with a writeback fallback), so let it
     # decide rather than using the module-local first-wins helper here.
-    events = filter_issue_events(events, issue_key=issue_key, workspace=workspace)
     workers = [e for e in events if e.get("action") in WORK_ACTIONS]
     if not workers:
         return GateResult(

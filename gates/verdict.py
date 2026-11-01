@@ -97,12 +97,11 @@ def run_gates(events: list[dict], workspace, issue_key=None) -> list[dict]:
 
 
 def compute(events: list[dict], workspace=None, issue_key=None) -> dict:
-    # Derive from the issue's own slice, not the shared trace. A foreign
-    # issue's task_started or test_run would otherwise mask a missing one here.
-    scoped = _lib.filter_issue_events(events, issue_key=issue_key, workspace=workspace)
-    task_type = infer_task_type(scoped)
-    missing = [a for a in required_actions(task_type, scoped)
-               if not _lib.has(scoped, a)]
+    # Events are already scoped: per-issue traces contain only this issue's
+    # events.  No post-hoc filtering needed.
+    task_type = infer_task_type(events)
+    missing = [a for a in required_actions(task_type, events)
+               if not _lib.has(events, a)]
 
     gate_results = run_gates(events, workspace, issue_key=issue_key)
     by_id = {g["gate"]: g for g in gate_results}
@@ -142,8 +141,8 @@ def compute(events: list[dict], workspace=None, issue_key=None) -> dict:
         "unverified": unverified,
         "live_bypasses": overrides,
         "gates": gate_results,
-        "derived_from": _lib.seqs(scoped),
-        "event_count": len(scoped),
+        "derived_from": _lib.seqs(events),
+        "event_count": len(events),
     }
 
 
@@ -160,8 +159,18 @@ def main(argv: list[str] | None = None) -> int:
         print("verdict: need --workspace or --trace", file=sys.stderr)
         return 2
 
-    events = _lib.read_events(a.workspace, a.trace)
     issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
+    events = _lib.read_events(a.workspace, a.trace, issue_key=issue_key)
+    # Derive key from events when not set — the documented invocation
+    # (gates/verdict.py --workspace .) must still scope to one issue.
+    if issue_key is None and a.workspace and not a.trace:
+        derived = _lib._issue_key_of(events)
+        if derived:
+            derived = _lib._ctx_alias_map(a.workspace).get(derived, derived)
+            per_issue = _lib.read_events(a.workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
     result = compute(events, a.workspace, issue_key=issue_key)
 
     if a.out:

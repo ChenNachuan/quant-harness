@@ -287,6 +287,18 @@ AUTHORITATIVE_PAIRS: dict = {
     "description_backfill": {("plan", "filled"), ("human", "declined")},
 }
 
+#: Actions that record a human authority decision (approval, bypass).  These
+#: carry no issue identity — a human's go-ahead for a production operation or
+#: a gate waiver is not scoped to one issue — so they can only land in the
+#: shared file.  ``read_events`` merges them into every per-issue read so
+#: G18 and ``apply_bypass`` can always see them.  ``prod_op_executed`` is
+#: deliberately absent: it is an execution fact emitted by an agent, not a
+#: human authority decision (see ``trace_writer.HUMAN_ONLY_ACTIONS``).
+AUTHORITY_ACTIONS = frozenset({
+    "prod_op_approved",
+    "gate_bypass_set", "gate_bypass_cleared",
+})
+
 
 def authored_value(events: list[dict], field: str):
     """The last value written for `field` by whoever is allowed to write it.
@@ -428,13 +440,171 @@ def load_writer():
     return trace_writer
 
 
-def read_events(workspace: str | Path | None = None, trace: str | Path | None = None) -> list[dict]:
+def _sweep_shared_for_issue(shared_events: list[dict],
+                            canon: str, raw: str,
+                            workspace=None) -> list[dict]:
+    """Collect shared-trace events belonging to one issue.
+
+    The shared file accumulates events from every issue and from before the
+    per-issue split.  Three kinds belong to a per-issue read:
+
+    * events whose identity (``data.issue_key`` / ``data.issue_id``)
+      canonicalises to this issue;
+    * authority events (human approvals, bypasses) — no issue identity, but
+      every issue's gates need them;
+    * identity-less events (``test_run``, ``code_changed``, …) that fall
+      inside this issue's window boundaries (``task_started`` … next
+      ``task_started``).
+    """
+    aliases = _ctx_alias_map(workspace)
+    targets = {canon, raw}
+
+    def _canon(key: str) -> str:
+        return aliases.get(key, key)
+
+    result: list[dict] = []
+    in_window = False
+
+    for ev in shared_events:
+        d = ev.get("data") or {}
+        action = ev.get("action")
+
+        # task_started opens a window for its issue.
+        if action == "task_started" and d.get("issue_key"):
+            ek = _canon(str(d["issue_key"]))
+            in_window = ek in targets
+            if in_window:
+                result.append(ev)
+            continue
+
+        # Identity-bearing events: match by canonicalised identity.
+        key = d.get("issue_key") or d.get("issue_id")
+        if key is not None:
+            ck = _canon(str(key))
+            if ck in targets:
+                result.append(ev)
+                in_window = True   # identity sets the window too
+            else:
+                in_window = False  # a different issue's window
+            continue
+
+        # Authority events: no identity but always relevant.
+        if action in AUTHORITY_ACTIONS:
+            result.append(ev)
+            continue
+
+        # Identity-less events: include if inside this issue's window.
+        if in_window:
+            result.append(ev)
+
+    return result
+
+
+def read_events(workspace: str | Path | None = None,
+                trace: str | Path | None = None,
+                issue_key: str | None = None) -> list[dict]:
+    """Read the trace for one issue.
+
+    With *issue_key* the per-issue file is read
+    (``task/execution_traces/<key>.jsonl``); without it the shared legacy
+    file is used.  Each per-issue file holds only that issue's events, so
+    no post-hoc filtering is needed.  The lookup is bridged: one issue has
+    two identity spellings (identifier and UUID) but one file, so either
+    spelling resolves to it.
+
+    Events from the shared file that belong to this issue — by identity,
+    by authority, or by window boundaries — are swept in and merged.  The
+    merged result is stable-sorted by ``ts`` and renumbered so that ``seq``
+    reflects chronological order (the contract G2/G18 rely on).
+    """
     w = load_writer()
     if trace is not None:
         return w.read_trace(Path(trace))
     if workspace is None:
         return []
-    return w.read_trace(w.trace_path(workspace))
+    if issue_key is None:
+        # No issue named: the question is about the workspace, and the
+        # workspace may hold a legacy shared trace, one file per issue, or
+        # both -- a shared trace carrying the workspace's authority decisions
+        # and per-issue files carrying the work. Returning whichever file was
+        # non-empty first meant a gate asked about the workspace ran on the
+        # bypasses and never saw the code.
+        groups: list[list[dict]] = []
+        shared = w.trace_path(workspace)
+        if shared.is_file():
+            groups.append(w.read_trace(shared))
+        traces_dir = Path(workspace) / "task" / "execution_traces"
+        if traces_dir.is_dir():
+            for p in sorted(traces_dir.glob("*.jsonl")):
+                groups.append(w.read_trace(p))
+        return _merge_and_order(*groups)
+    raw = str(issue_key)
+    canon = _ctx_alias_map(workspace).get(raw, raw)
+    per_issue: list[dict] = []
+    for k in dict.fromkeys((canon, raw)):
+        path = w.trace_path(workspace, k)
+        if path.is_file():
+            per_issue.extend(w.read_trace(path))
+    shared = w.trace_path(workspace)
+    if shared.is_file():
+        shared_events = w.read_trace(shared)
+        swept = _sweep_shared_for_issue(shared_events, canon, raw, workspace)
+        if per_issue:
+            return _merge_and_order(per_issue, swept)
+        # No per-issue file yet: swept events are all we have.
+        if swept:
+            swept.sort(key=lambda e: str(e.get("ts") or ""))
+            for i, ev in enumerate(swept, 1):
+                ev["seq"] = i
+            return swept
+        # Nothing matched: fall back to the whole shared trace so a run
+        # that predates the split is still graded rather than empty.
+        return shared_events
+    return per_issue
+
+
+def _merge_and_order(*groups: list[dict]) -> list[dict]:
+    """One run's events from several sources, in `seq` order.
+
+    Two rules, and the difference between them is the whole point.
+
+    *Within a source, keep everything.* Two writes that happen to be
+    identical are two writes -- `gate_bypass_cleared` twice for the same gate,
+    by the same person, within the same second. Collapsing them left the
+    second clear discarded as a duplicate of the first, so the waiver it
+    revoked stayed live. It only ever looked correct when the pair straddled
+    a second boundary, which is how it survived being green half the time.
+
+    *Across sources, keep one.* A migration that copies rather than moves
+    leaves the same event in two files, renumbered, so `seq` is not the
+    identity to dedupe on -- the content is, and only when it arrives from
+    somewhere else.
+
+    `seq` is the writer's order across the whole workspace and is left alone.
+    """
+    merged: list[dict] = []
+    known: set[str] = set()          # fingerprints taken from earlier sources
+    for group in groups:
+        here: set[str] = set()
+        for ev in group:
+            fp = json.dumps({k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False)
+            if fp in known:
+                continue             # a copy of something already taken
+            merged.append(ev)
+            here.add(fp)
+        known |= here
+    # Chronological, with the writer's `seq` breaking ties inside a second --
+    # ts is second-precision on purpose, and two writes in the same second
+    # still happened in an order the writer knows. Renumber afterwards so the
+    # merged view's `seq` means "chronological", which is what G2 and G18
+    # compare. (`check_trace` reads the file's own seq; each is consistent
+    # within its own view.)
+    merged.sort(key=lambda e: (str(e.get("ts") or ""),
+                               e.get("seq") if isinstance(e.get("seq"), int) else 0))
+    for i, ev in enumerate(merged, 1):
+        ev["seq"] = i
+    return merged
 
 
 def _assembly_roots() -> list[Path]:
@@ -483,15 +653,22 @@ def _ctx_dir() -> Path:
     return Path.home() / "multica-issue-context"
 
 
-def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) -> set[str]:
-    """Return the alias set from the issue's context document, if reachable.
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                      r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
-    The context doc carries both spellings (``issue.key`` and ``issue.id``)
-    so it is the authoritative UUID↔identifier bridge — the same pattern as
-    ``g17._matches``.  Returns an empty set when no doc is found.
+
+def _ctx_alias_map(workspace: str | Path | None = None) -> dict[str, str]:
+    """Map every known identity spelling to its issue's canonical key.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``),
+    and one issue may have more than one doc (one per spelling).  Spellings
+    that co-occur name the same issue, so they are grouped; the canonical key
+    is the identifier (non-UUID) spelling when the group has one — that is
+    what gates pass as ``issue_key`` and what ``bin/ctx`` keys the doc by.
+    A spelling with no reachable doc is not in the map; callers keep it as-is.
     """
     import json as _json
-    out: set[str] = set()
+    groups: list[set[str]] = []
     candidates: list[Path] = [_ctx_dir()]
     if workspace:
         ws = Path(workspace)
@@ -514,15 +691,38 @@ def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) ->
             issue = doc.get("issue") or {}
             if not isinstance(issue, dict):
                 continue
-            key = str(issue.get("key") or "")
-            iid = str(issue.get("id") or "")
-            if key == current_key or iid == current_key:
-                if key:
-                    out.add(key)
-                if iid:
-                    out.add(iid)
-                return out
+            members = {str(x) for x in (issue.get("key"), issue.get("id")) if x}
+            if not members:
+                continue
+            merged, rest = set(members), []
+            for g in groups:
+                if g & merged:
+                    merged |= g
+                else:
+                    rest.append(g)
+            rest.append(merged)
+            groups = rest
+    out: dict[str, str] = {}
+    for members in groups:
+        ident = sorted(m for m in members if not _UUID_RE.match(m))
+        canon = ident[0] if ident else sorted(members)[0]
+        for m in members:
+            out[m] = canon
     return out
+
+
+def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) -> set[str]:
+    """Return the alias set from the issue's context document, if reachable.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``)
+    so it is the authoritative UUID↔identifier bridge — the same pattern as
+    ``g17._matches``.  Returns an empty set when no doc is found.
+    """
+    aliases = _ctx_alias_map(workspace)
+    canon = aliases.get(current_key)
+    if not canon:
+        return set()
+    return {alias for alias, c in aliases.items() if c == canon}
 
 
 def _issue_key_of(events: list[dict]) -> str | None:
@@ -541,141 +741,6 @@ def _issue_key_of(events: list[dict]) -> str | None:
         elif e.get("action") == "writeback" and d.get("issue_id"):
             wb_key = str(d["issue_id"])
     return key if key is not None else wb_key
-
-
-def filter_issue_events(events: list[dict], issue_key: str | None = None,
-                         workspace: str | Path | None = None) -> list[dict]:
-    """Scope a shared trace to one issue's slice of it.
-
-    A workspace holds one trace file for every issue that ran in it. An
-    unscoped gate grades the current issue against every historical event —
-    the same wrong-answer-sheet failure ``_ctx_doc`` documents.  This narrows
-    the event list to the current issue.
-
-    Production spells issue identity in two namespaces: ``task_started.issue_key``
-    is the identifier (``QUANT-34``) while ``writeback.issue_id`` is the UUID
-    (``01a17010-…``).  A single ``current_key`` cannot match both, so the
-    filter bridges the gap with an alias set (same idea as ``g17._matches``):
-
-    - ``context_read.issue_key`` values (identifier namespace).
-    - The issue's context document, which carries both ``issue.key`` and
-      ``issue.id`` — the authoritative UUID↔identifier bridge.
-
-    Events with identity (``issue_key`` or ``issue_id``) are kept only when
-    they match the alias set — both inside and outside the window.  A foreign
-    writeback naming another issue must not leak into the rollup even when it
-    falls inside the current segment.  Events without identity
-    (iteration_completed, pr_created, …) are kept only inside the window.
-
-    Callers should pass *issue_key* explicitly (plumbed from the gate main).
-    When it is None the latest ``task_started.issue_key`` is used — the run's
-    own claim about which issue it is on.  With no ``task_started`` the latest
-    ``writeback.issue_id`` is used; without even that the events are returned
-    unchanged.
-    """
-    if not events:
-        return list(events)
-
-    # Determine current_key: explicit parameter, then trace-derived.
-    current_key = issue_key
-    if current_key is None:
-        current_key = _issue_key_of(events)
-
-    if current_key is None:
-        return list(events)
-
-    # ── Build alias set: the UUID↔identifier bridge ───────────────────────
-    # The bridge's two spellings (key + UUID from the context doc) are what
-    # the *window* predicate matches against — not the raw current_key string
-    # (a UUID --issue would never open a window for task_started.issue_key)
-    # and not the full alias set (context_read values are not window anchors).
-    bridge = _ctx_issue_mapping(current_key, workspace)
-    window_keys: set[str] = {current_key} | bridge
-
-    aliases: set[str] = {current_key}
-
-    # Context doc: authoritative UUID↔identifier bridge.
-    # Do NOT harvest context_read.issue_key values — they come from every
-    # issue sharing the trace and would let foreign events pass identity.
-    aliases |= bridge
-
-    def _identity_matches(d: dict) -> bool:
-        for fld in ("issue_key", "issue_id"):
-            v = d.get(fld)
-            if v is not None and str(v) in aliases:
-                return True
-        return False
-
-    # Human-authority events carry no issue_key/issue_id and are written
-    # before task_started (prod-approve grant, gate-bypass set).  They must
-    # survive filtering regardless of window position — they authorise the
-    # run, they do not belong to it.  Only the identity-less form is exempt;
-    # an identity-bearing one falls through to the identity check below.
-    HUMAN_AUTHORITY = {"prod_op_approved", "gate_bypass_set", "gate_bypass_cleared"}
-
-    def _is_human_authority(e: dict) -> bool:
-        return e.get("action") in HUMAN_AUTHORITY
-
-    def _identity_less(e: dict) -> bool:
-        d = e.get("data") or {}
-        return d.get("issue_key") is None and d.get("issue_id") is None
-
-    # ── Window-based filtering with identity check ────────────────────────
-    out: list[dict] = []
-    in_window = False
-    window_opened = False
-    for e in events:
-        d = e.get("data") or {}
-
-        # Identity-less human-authority events always survive — they
-        # authorise the run from outside it.
-        if _is_human_authority(e) and _identity_less(e):
-            out.append(e)
-            continue
-
-        # Track segment boundaries via task_started.  Only the current
-        # issue's task_started opens a window and is kept.  Match against
-        # the bridge's two spellings so --issue <UUID> still opens a window
-        # for task_started.issue_key="QUANT-34".
-        if e.get("action") == "task_started" and d.get("issue_key"):
-            k = str(d["issue_key"])
-            in_window = (k in window_keys)
-            if in_window:
-                window_opened = True
-                out.append(e)
-            continue
-
-        if d.get("issue_key") is not None or d.get("issue_id") is not None:
-            # Identity match against alias set — both inside and outside
-            # the window.  A foreign writeback naming another issue must
-            # not leak into the rollup even in the current segment.
-            if _identity_matches(d):
-                out.append(e)
-            continue
-
-        # No identity — keep only inside the current issue's window.
-        if in_window:
-            out.append(e)
-
-    # Fallback: when no task_started for the current issue opened a window
-    # (other issues' task_started are the only boundaries, or current_key
-    # matches none), there is no honest boundary.  Keep identity-less events
-    # rather than emitting a partial slice — same rule as the no-task_started
-    # path.  Identity-bearing events are still checked against the alias set.
-    if not window_opened:
-        out = []
-        for e in events:
-            if _is_human_authority(e) and _identity_less(e):
-                out.append(e)
-                continue
-            d = e.get("data") or {}
-            if d.get("issue_key") is not None or d.get("issue_id") is not None:
-                if _identity_matches(d):
-                    out.append(e)
-            else:
-                out.append(e)  # no identity, no boundary — keep
-
-    return out
 
 
 def events_with(events: list[dict], action: str) -> list[dict]:
@@ -771,7 +836,18 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
 
     try:
-        events = read_events(a.workspace, a.trace)
+        events = read_events(a.workspace, a.trace, issue_key=issue_key)
+        # Derive key from events when not set: a gate run without --issue
+        # must still scope to one issue.  Read the shared file first, find
+        # the run's own claim (latest task_started), then re-read per-issue.
+        if issue_key is None and a.workspace and not a.trace:
+            derived = _issue_key_of(events)
+            if derived:
+                derived = _ctx_alias_map(a.workspace).get(derived, derived)
+                per_issue = read_events(a.workspace, issue_key=derived)
+                if per_issue:
+                    events = per_issue
+                    issue_key = derived
     except Exception as exc:  # noqa: BLE001 - a gate must report, not crash
         print(f"{gid}: cannot read trace: {exc}", file=sys.stderr)
         return 2

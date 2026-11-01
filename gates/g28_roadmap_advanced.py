@@ -22,8 +22,8 @@ is a finding, not a rest state.
 
 Refuses: a fully-`done` stage whose successor stage has no sub-issues.
 
-**Data source (cross-issue).** Like the other 28 gates, G28 reads the local
-`execution_trace.jsonl`; unlike them it keys off a `writeback` event with field
+**Data source (cross-issue).** G28 scans the entire `task/execution_traces/`
+directory (plus the shared legacy file) for a `writeback` event with field
 `roadmap_children` — a snapshot of the tracker's sub-issue stages written by
 `bin/orch-reconcile roadmap-scan`. This is a cross-issue judgement: a single
 run's trace cannot see the parent roadmap's children.
@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
+    load_writer,
     run_cli,
 )
 
@@ -116,13 +117,28 @@ def parse_snapshot(raw) -> tuple[dict[int, list[str]], int] | None:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    del workspace, issue_key  # cross-issue: the snapshot rides in the trace like every other fact
+    del issue_key  # cross-issue: the snapshot rides in the traces like every other fact
+    # G28 is cross-issue: the roadmap_children writeback may be in any
+    # issue's per-issue trace file.  Scan the entire execution_traces/
+    # directory (plus the shared legacy file) for the snapshot.
+    all_events = list(events)
+    if workspace:
+        w = load_writer()
+        traces_dir = Path(workspace) / "task" / "execution_traces"
+        if traces_dir.is_dir():
+            for p in sorted(traces_dir.glob("*.jsonl")):
+                all_events.extend(w.read_trace(p))
+        # Shared legacy file as fallback
+        shared = w.trace_path(workspace)
+        if shared.is_file():
+            all_events.extend(w.read_trace(shared))
+
     problems: list[str] = []
     snapshot = None
     seen_field = False
     unreadable = False
 
-    for e in events:
+    for e in all_events:
         if e.get("action") != "writeback":
             continue
         d = e.get("data") or {}

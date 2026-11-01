@@ -23,8 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gates._lib import (  # noqa: E402
-    Case, GateResult, INTEGRATION_BRANCH, base_is_deliverable, events_with,
-    filter_issue_events, run_cli, _issue_key_of,
+    Case, GateResult, INTEGRATION_BRANCH, base_is_deliverable, events_with, run_cli,
 )
 
 GATE_ID = "G10"
@@ -65,7 +64,6 @@ def check(events: list[dict], workspace=None, issue_key=None, live=None) -> Gate
     front of `gh` with the CLI on PATH — that is a real network request from
     the gate's own test suite. Live runs use `_live_target`.
     """
-    events = filter_issue_events(events, issue_key=issue_key or _issue_key_of(events), workspace=workspace)
     live = live if live is not None else _live_target
     prs = events_with(events, "pr_created")
     if not prs:
