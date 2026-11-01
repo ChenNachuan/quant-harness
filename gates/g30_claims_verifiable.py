@@ -196,6 +196,14 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     )
 
 
+def _path_stem_is_not_a_gate(events, ws):
+    """`g11_repro_local` is a filename, not a gate id."""
+    paths, _tests, gates = claim_tokens("log at task/g11_repro_local.log")
+    ok = bool(paths) and not gates
+    return GateResult(gate=GATE_ID, passed=ok,
+                      evidence=f"paths={paths} gate-tokens={gates}")
+
+
 def self_test() -> list[Case]:
     def note(text: str, action: str = "test_run") -> dict:
         return {"action": action, "actor": "dev", "phase": "P2",
@@ -224,9 +232,14 @@ def self_test() -> list[Case]:
         # `test_key` is a field name, not a test name.
         Case("one-underscore-test-is-a-field-name",
              [wb("data.test_key and data.test_value are the fields")], True),
-        # A path is the truth even when its stem looks like a symbol.
+        # A path is the truth even when its stem looks like a symbol. The
+        # assertion is about classification, not about the file existing --
+        # `task/` is runtime output and is not in the repository, so a fixture
+        # that leaned on one passed on the machine that happened to have a
+        # scratch directory and failed on CI's clean checkout.
         Case("path-stem-is-not-a-gate",
-             [wb("log at task/g11_repro_local.log")], True),
+             [wb("log at task/g11_repro_local.log")], True,
+             check_fn=_path_stem_is_not_a_gate),
         # Real names resolve.
         Case("real-names",
              [wb("tests/test_gate_lib.py and gates/g05_loop_breaker run")], True),
