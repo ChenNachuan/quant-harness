@@ -179,12 +179,14 @@ if [ "$METADATA" -eq 1 ]; then
 import datetime, json, sys
 from pathlib import Path
 ws, root = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(root))
 sys.path.insert(0, str(root / "tools"))
+from gates._lib import read_events  # noqa: E402
 import trace_writer as tw  # noqa: E402
 
 today = datetime.datetime.now(datetime.timezone.utc).date()
 live = {}
-for e in [x for _p in tw.all_trace_paths(ws) for x in tw.read_trace(_p)]:
+for e in read_events(ws):
     if e.get("actor") != tw.HUMAN_ACTOR:
         continue
     d = e.get("data") or {}

@@ -765,7 +765,11 @@ def _trace_files(trace):
     if trace is None:
         return []
     if trace.is_file():
-        return [trace]
+        out = [trace]
+        sub = trace.parent / "execution_traces"
+        if trace.name == "execution_trace.jsonl" and sub.is_dir():
+            out += sorted(sub.glob("*.jsonl"))
+        return out
     if not trace.is_dir():
         if not trace.name:
             return []
@@ -779,19 +783,57 @@ def _trace_files(trace):
     return out
 
 
-def _distill_into(key: str, args: argparse.Namespace) -> int:
-    doc = read_doc(key)
+def _read_distill_events(key: str, trace: Path | None) -> list[dict]:
+    if trace is None:
+        return []
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from gates import _lib as gates_lib
 
-    events: list[dict] = []
-    for src in _trace_files(Path(args.trace) if args.trace else None):
+    resolved = trace.expanduser().resolve()
+    ws: Path | None = None
+    if resolved.name == "execution_trace.jsonl" and resolved.parent.name == "task" and resolved.parent.parent.name == ".multica":
+        ws = resolved.parent.parent.parent
+    elif resolved.is_dir() and resolved.name == "task" and resolved.parent.name == ".multica":
+        ws = resolved.parent.parent
+    elif resolved.is_dir() and resolved.name == "execution_traces" and resolved.parent.name == "task" and resolved.parent.parent.name == ".multica":
+        ws = resolved.parent.parent.parent
+    elif resolved.is_dir() and (resolved / ".multica" / "task").is_dir():
+        ws = resolved
+    if ws is not None:
+        scoped = gates_lib.read_events(ws, issue_key=key)
+        if scoped:
+            return scoped
+        # Legacy single-issue / test fixtures may pass a key that differs from
+        # the trace's issue_key (e.g. verify.sh: DEV-3 distilling from K.jsonl).
+        # Only fall back when the workspace holds at most one per-issue file.
+        per_dir = ws / ".multica" / "task" / "execution_traces"
+        per_files = list(per_dir.glob("*.jsonl")) if per_dir.is_dir() else []
+        if len(per_files) <= 1:
+            return gates_lib.read_events(ws)
+        return []
+
+    groups: list[list[dict]] = []
+    for src in _trace_files(trace):
+        group: list[dict] = []
         for line in src.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
-                events.append(json.loads(line))
+                group.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
+        if group:
+            groups.append(group)
+    return gates_lib._merge_and_order(*groups)
+
+
+def _distill_into(key: str, args: argparse.Namespace) -> int:
+    doc = read_doc(key)
+
+    events = _read_distill_events(key, Path(args.trace) if args.trace else None)
 
     meta: dict = {}
     if args.metadata:

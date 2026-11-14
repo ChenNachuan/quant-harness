@@ -587,6 +587,8 @@ def layer2_verdict(events: list[dict], workspace=None, issue_key=None) -> dict |
     Not development work — an operation, a pure doc change — has no AC layer
     and is not held to one.
     """
+    if workspace is not None and issue_key is not None:
+        events = _lib.read_events(workspace, issue_key=issue_key)
     if not layer2_needed(events):
         return None
     items: list[dict] = []
@@ -616,11 +618,17 @@ def ac_rollup(items: list[dict]) -> dict:
     """
     items = [i for i in items if isinstance(i, dict)]
     # Deduplicate by ac_id, keeping the latest (last) entry for each.
+    # Unlabelled items have nothing to supersede by — keep every one so a
+    # rejected unlabelled item cannot be masked by a later pass.
     deduped: dict[str, dict] = {}
+    unlabelled: list[dict] = []
     for i in items:
-        ac = str(i.get("ac_id") or "?")
+        ac = str(i.get("ac_id") or "").strip()
+        if not ac:
+            unlabelled.append(i)
+            continue
         deduped[ac] = i
-    items = list(deduped.values())
+    items = list(deduped.values()) + unlabelled
     if not items:
         return {"passed": False, "verdict": "reject",
                 "reason": "no AC judgement on record",
@@ -756,18 +764,7 @@ def main(argv: list[str] | None = None) -> int:
         print("finalize: need --workspace or --trace", file=sys.stderr)
         return 2
 
-    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
-    events = _lib.read_events(a.workspace, a.trace, issue_key=issue_key)
-    # Derive key from events when not set — the documented invocation
-    # (gates/finalize.py --workspace .) must still scope to one issue.
-    if issue_key is None and a.workspace and not a.trace:
-        derived = _lib._issue_key_of(events)
-        if derived:
-            derived = _lib._ctx_alias_map(a.workspace).get(derived, derived)
-            per_issue = _lib.read_events(a.workspace, issue_key=derived)
-            if per_issue:
-                events = per_issue
-                issue_key = derived
+    events, issue_key = _lib.read_events_for_cli(a.workspace, a.trace, a.issue)
     results = run_all(events, use_gh=not a.no_gh, workspace=a.workspace, issue_key=issue_key)
 
     # A check a human overrode is still a failure the gate found. It is not

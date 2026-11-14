@@ -4856,6 +4856,10 @@ def trace_events():
 
 def reset():
     (ws / ".multica" / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    per = ws / ".multica" / "task" / "execution_traces"
+    if per.is_dir():
+        for f in per.glob("*.jsonl"):
+            f.unlink(missing_ok=True)
     (td / "ctx-state.json").unlink(missing_ok=True)
 
 # #24 The mandatory `## 结论` heading is Chinese. Counting the whole body means

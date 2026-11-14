@@ -72,7 +72,10 @@ BOUNCE_TARGET = "review"
 
 # A path is a run of slash-separated segments ending in a dotted filename.
 # Absolute paths are allowed: a run reports where it actually was.
-PATH_RE = re.compile(r"(?:/[\w.\-]+)+/\w[\w.\-]*\.\w{1,5}\b|(?<![\w/.\-])(?:[\w.\-]+/)+[\w.\-]+\.\w{1,5}\b")
+PATH_RE = re.compile(
+    r"(?<![\w:/.\-])(?:/[\w.\-]+)+/\w[\w.\-]*\.\w{1,5}\b"
+    r"|(?<![\w/.\-])(?:[\w.\-]+/)+[\w.\-]+\.\w{1,5}\b"
+)
 TEST_RE = re.compile(r"\btest_[a-z0-9_]+\b")
 GATE_RE = re.compile(r"\bg\d{2}_[a-z0-9_]+\b")
 

@@ -222,15 +222,18 @@ class TestPerIssueTrace(_CtxDocMixin, unittest.TestCase):
         self.assertFalse(orphan.is_file(), "no UUID-named orphan file")
 
     def test_read_events_fallback_to_shared(self):
-        """read_events falls back to shared when per-issue file doesn't exist."""
+        """read_events sweeps matching events from shared when per-issue file doesn't exist,
+        and refuses to leak another issue's events when nothing matches."""
         from tools.trace_writer import trace_path
         shared = trace_path(self._ws)
         shared.parent.mkdir(parents=True, exist_ok=True)
         shared.write_text(json.dumps(
             {"seq": 1, "action": "task_started", "actor": "dev", "phase": "M-1",
              "data": {"issue_key": "AAA-1"}}) + "\n")
-        events = read_events(self._ws, issue_key="NONEXISTENT")
-        self.assertEqual(len(events), 1, "fallback to shared when per-issue missing")
+        events = read_events(self._ws, issue_key="AAA-1")
+        self.assertEqual(len(events), 1, "sweeps matching issue from shared when per-issue missing")
+        unmatched = read_events(self._ws, issue_key="NONEXISTENT")
+        self.assertEqual(len(unmatched), 0, "must not leak another issue's shared events")
 
     def test_migrate_unscoped_only_truly_unscoped(self):
         """After fix 1, only events with no identity AND no window go to

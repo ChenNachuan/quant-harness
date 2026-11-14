@@ -557,10 +557,32 @@ def read_events(workspace: str | Path | None = None,
             for i, ev in enumerate(swept, 1):
                 ev["seq"] = i
             return swept
-        # Nothing matched: fall back to the whole shared trace so a run
-        # that predates the split is still graded rather than empty.
-        return shared_events
+        # Nothing matched this issue: there is no evidence for it here.
+        # Returning the whole shared file would grade another issue's events.
+        return []
     return per_issue
+
+
+def read_events_for_cli(workspace, trace=None, issue=None) -> tuple[list[dict], str | None]:
+    """Read trace events for a CLI invocation and scope to a single issue if unambiguous."""
+    issue_key = issue or os.environ.get("QUANT_ISSUE_KEY") or None
+    events = read_events(workspace, trace, issue_key=issue_key)
+    if issue_key is None and workspace and not trace:
+        aliases = _ctx_alias_map(workspace)
+        claims = {
+            aliases.get(k, k)
+            for e in events
+            if e.get("action") == "task_started"
+            for k in [(e.get("data") or {}).get("issue_key")]
+            if k
+        }
+        if len(claims) == 1:
+            derived = next(iter(claims))
+            per_issue = read_events(workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
+    return events, issue_key
 
 
 def _merge_and_order(*groups: list[dict]) -> list[dict]:
@@ -833,21 +855,8 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         print(f"{gid}: need --workspace or --trace", file=sys.stderr)
         return 2
 
-    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
-
     try:
-        events = read_events(a.workspace, a.trace, issue_key=issue_key)
-        # Derive key from events when not set: a gate run without --issue
-        # must still scope to one issue.  Read the shared file first, find
-        # the run's own claim (latest task_started), then re-read per-issue.
-        if issue_key is None and a.workspace and not a.trace:
-            derived = _issue_key_of(events)
-            if derived:
-                derived = _ctx_alias_map(a.workspace).get(derived, derived)
-                per_issue = read_events(a.workspace, issue_key=derived)
-                if per_issue:
-                    events = per_issue
-                    issue_key = derived
+        events, issue_key = read_events_for_cli(a.workspace, a.trace, a.issue)
     except Exception as exc:  # noqa: BLE001 - a gate must report, not crash
         print(f"{gid}: cannot read trace: {exc}", file=sys.stderr)
         return 2

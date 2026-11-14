@@ -136,6 +136,8 @@ def self_test() -> list[Case]:
              "data": {"cmd": "pytest", "exit_code": 0, "log_path": "task/t.log",
                       "test_count": 1, "failed_count": 0}},
         ], False),
+        Case("empty-issue-slice-refused", [], False,
+             check_fn=lambda ev, ws=None: check(ev, ws, issue_key="QUANT-99")),
     ]
 
 

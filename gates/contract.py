@@ -29,7 +29,6 @@ import argparse
 import importlib.util
 import json
 import os
-import os
 import sys
 from pathlib import Path
 
@@ -124,22 +123,9 @@ def _validate_shape(doc: dict, path: str) -> None:
 
 
 def _events(workspace, issue_key: str | None = None) -> list[dict]:
-    tools = HARNESS_DIR / "tools"
-    if str(tools) not in sys.path:
-        sys.path.insert(0, str(tools))
-    import trace_writer  # noqa: E402
-
     try:
-        if issue_key is not None:
-            return trace_writer.read_trace(trace_writer.trace_path(workspace, issue_key))
-        # No issue named: the question is about the workspace, and the
-        # workspace may hold one shared trace or one file per issue. Asking
-        # only the legacy path reads an empty file and reports every input
-        # missing while the events sit one directory over.
-        out: list[dict] = []
-        for p in trace_writer.all_trace_paths(workspace):
-            out += trace_writer.read_trace(p)
-        return out
+        from gates import _lib as gates_lib
+        return gates_lib.read_events(workspace, issue_key=issue_key)
     except Exception:  # noqa: BLE001 - no trace yet is not a contract failure
         return []
 
@@ -490,7 +476,7 @@ def check_contract(agent: str, phase: str, workspace=None, issue_key: str | None
     }
 
 
-def _issue_identity(workspace, events=None) -> str:
+def _issue_identity(workspace, events=None, issue_key: str | None = None) -> str:
     """Who this run is for, as one string.
 
     The run's own trace says it first (`task_started.issue_key`, the
@@ -499,6 +485,9 @@ def _issue_identity(workspace, events=None) -> str:
     document says it instead. Both are statements the run was handed, so
     neither is a guess at read time.
     """
+    if issue_key:
+        from gates import _lib as gates_lib
+        return gates_lib._ctx_alias_map(workspace).get(issue_key, issue_key)
     events = list(events if events is not None else _events(workspace))
     who = (_issue_key_of(events) or "").strip()
     if who:
@@ -509,7 +498,7 @@ def _issue_identity(workspace, events=None) -> str:
         if isinstance(iss, dict) else str(iss or "").strip()
 
 
-def emit_escalate(agent: str, missing: list[dict], workspace) -> None:
+def emit_escalate(agent: str, missing: list[dict], workspace, issue_key: str | None = None) -> None:
     """A run that cannot start records why, rather than starting badly."""
     tools = HARNESS_DIR / "tools"
     if str(tools) not in sys.path:
@@ -522,7 +511,7 @@ def emit_escalate(agent: str, missing: list[dict], workspace) -> None:
         # writer refuses an event that names none, because read time would
         # have to guess which issue it is about. `_issue_identity` asks the
         # run's own trace, then its issue context document.
-        who = _issue_identity(workspace)
+        who = _issue_identity(workspace, issue_key=issue_key)
         payload = {
             "reason_code": ESCALATE_REASON,
             "evidence_path": f"contract:{agent}:missing {keys}",
@@ -573,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"     bounce_to: {res['bounce_to']}")
 
     if not res["passed"] and res["phase"] == "pre" and not a.no_escalate:
-        emit_escalate(a.agent, res["missing"], a.workspace)
+        emit_escalate(a.agent, res["missing"], a.workspace, issue_key=issue_key)
     return 0 if res["passed"] else 1
 
 

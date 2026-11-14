@@ -175,7 +175,7 @@ def self_test() -> list[Case]:
         Case("pr-as-final-act", [pr], False),
         Case("sha-before-merge", [pr, wb_sha, test], False),
         Case("status-done-after-merge", [pr, test, merged, wb_done], True),
-        Case("status-done-before-merge", [pr, wb_done, test], False),
+        Case("status-done-before-merge", [pr, wb_done, merged, test], False),
     ]
 
 

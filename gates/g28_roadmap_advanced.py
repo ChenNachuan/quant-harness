@@ -117,12 +117,17 @@ def parse_snapshot(raw) -> tuple[dict[int, list[str]], int] | None:
 
 
 def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
-    del issue_key  # cross-issue: the snapshot rides in the traces like every other fact
-    # G28 is cross-issue: the roadmap_children writeback may be in any
-    # issue's per-issue trace file.  Scan the entire execution_traces/
-    # directory (plus the shared legacy file) for the snapshot.
+    # Prefer snapshots in the caller-provided `events` (already scoped to
+    # `issue_key` when one was given). Only scan the workspace's other
+    # per-issue/shared traces as a fallback when `events` has no snapshot,
+    # so another roadmap's writeback cannot override this issue's snapshot.
     all_events = list(events)
-    if workspace:
+    has_snapshot_in_events = any(
+        e.get("action") == "writeback"
+        and str((e.get("data") or {}).get("field") or "") == SNAPSHOT_FIELD
+        for e in all_events
+    )
+    if workspace and not has_snapshot_in_events and issue_key is None:
         w = load_writer()
         traces_dir = Path(workspace) / ".multica" / "task" / "execution_traces"
         if traces_dir.is_dir():

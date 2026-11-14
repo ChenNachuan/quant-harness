@@ -625,7 +625,7 @@ def _ts_key(raw: str):
     return dt
 
 
-def check_trace(path: Path) -> list[dict]:
+def check_trace(path: Path, *, check_seq_contiguous: bool = True) -> list[dict]:
     """Integrity problems. Empty list means the file is sound."""
     problems: list[dict] = []
     if not path.is_file():
@@ -714,7 +714,7 @@ def check_trace(path: Path) -> list[dict]:
         if isinstance(ts, str):
             last_ts = ts
 
-    if seen:
+    if seen and check_seq_contiguous:
         # Do not materialise `range(1, max(seen) + 1)`. One hand-appended
         # record with seq 999999999 made that list 8GB wide and took the
         # process down before the gap could be reported. The seqs are 1..N
@@ -789,11 +789,11 @@ def cmd_writeback(a: argparse.Namespace) -> int:
 
 
 def cmd_read(a: argparse.Namespace) -> int:
-    paths = ([trace_path(a.workspace, a.issue)] if a.issue
-             else all_trace_paths(a.workspace)) or [trace_path(a.workspace, None)]
-    events = []
-    for _p in paths:
-        events += read_trace(_p)
+    if a.issue:
+        events = read_trace(trace_path(a.workspace, a.issue))
+    else:
+        from gates import _lib as gates_lib
+        events = gates_lib.read_events(a.workspace)
     if a.json:
         print(json.dumps(events, ensure_ascii=False, indent=2))
     else:
@@ -823,12 +823,28 @@ def all_trace_paths(workspace) -> list[Path]:
 def cmd_check(a: argparse.Namespace) -> int:
     paths = ([trace_path(a.workspace, a.issue)] if a.issue
              else all_trace_paths(a.workspace)) or [trace_path(a.workspace, None)]
+    is_split = len(paths) > 1 or any(_p.parent.name == "execution_traces" for _p in paths)
     problems = []
     for _p in paths:
-        for q in check_trace(_p):
+        for q in check_trace(_p, check_seq_contiguous=not is_split):
             q = dict(q)
             q.setdefault("file", str(_p))
             problems.append(q)
+    if is_split and not a.issue:
+        all_seqs: set[int] = set()
+        for _p in paths:
+            for ev in read_trace(_p):
+                s = ev.get("seq")
+                if isinstance(s, int) and not isinstance(s, bool):
+                    all_seqs.add(s)
+        if all_seqs:
+            top = max(all_seqs)
+            low = min(all_seqs)
+            if top != len(all_seqs) or low != 1:
+                problems.append({
+                    "kind": "seq_gap",
+                    "detail": f"workspace seqs {sorted(all_seqs)[:20]}… are not 1..{top}",
+                })
     if a.json:
         print(json.dumps({"ok": not problems, "problems": problems}, ensure_ascii=False, indent=2))
     elif problems:

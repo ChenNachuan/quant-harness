@@ -15,10 +15,14 @@
 # another in the audit.
 #
 # Usage:
-#   third-party-review [--workspace <dir>] [--from <ref>] [--to <ref>]
+#   third-party-review [--workspace <dir>] [--issue <key>]
+#                      [--from <ref>] [--to <ref>]
 #                      [--commit <sha>] [--background "..."]
 #                      [--exclude <glob>] [--effort low|medium|high]
 #                      [--dry-run]
+#
+#   --issue      issue key to record the review_verdict under (or set
+#                QUANT_ISSUE_KEY). Required for non-dry runs.
 #
 #   --from/--to  review a branch range (PR base -> head). Prefer this.
 #   --commit     review one commit against its parent.
@@ -130,6 +134,8 @@ if [ "$DRY" -eq 1 ]; then
   printf '\n'
   exit 0
 fi
+
+[ -n "$ISSUE" ] || die "no issue -- pass --issue or set QUANT_ISSUE_KEY"
 
 # default mode, never `ocr delegate`. Delegation hands the review to a host
 # agent's own LLM, which puts the judgement back inside the context this

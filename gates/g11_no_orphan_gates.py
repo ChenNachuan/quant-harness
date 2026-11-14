@@ -154,16 +154,20 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     # buries that in noise the reader has to count. One environment fault, one
     # row.
     expected_owners = sorted({o for s in specs for o in s["owners"]})
-    resolved = [o for o in expected_owners if prompts.get(o)]
     if _environment_fault(expected_owners, prompts):
+        ev_msg = (
+            f"no owner prompt could be assembled ({problems[0]})"
+            if problems else
+            "no owner prompt could be assembled - agents/ is missing "
+            "or the assembly has not run"
+        )
         return GateResult(
             gate=GATE_ID, passed=False,
-            evidence="no owner prompt could be assembled - agents/ is missing "
-                     "or the assembly has not run",
+            evidence=ev_msg,
             hint="run scripts/sync-agents.py and check the assembly; this is "
                  "an environment fault, not orphaned gates",
             detail={"owners_expected": expected_owners, "owners_resolved": [],
-                    "gates": len(specs)},
+                    "gates": len(specs), "problems": problems},
         )
 
     for o in orphans:

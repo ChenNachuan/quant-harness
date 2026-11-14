@@ -403,16 +403,17 @@ def main(argv: list[str] | None = None) -> int:
     checklist = build_checklist(parsed)
     equivalent = plan_equivalent(parsed)
 
-    if a.workspace and a.issue_key:
+    if bool(a.workspace) != bool(a.issue_key):
+        print("plan-intake: --workspace and --issue-key must be provided together",
+              file=sys.stderr)
+        return 2
+
+    if a.workspace and a.issue_key and equivalent:
         # The marker is produced here, by reading the text -- that is the
         # whole point. G25 refuses a plan-less run unless this exists, and an
         # agent that could declare itself "a small change" would make the
         # exception the rule. `writeback` is where a fact about the issue
         # lives, and it already carries `issue_id`.
-        if not equivalent:
-            print("plan-intake: not plan-equivalent, nothing recorded",
-                  file=sys.stderr)
-            return 2
         writer = Path(__file__).resolve().parent.parent / "tools" / "trace_writer.py"
         cmd = [sys.executable, str(writer),
                "emit", "--workspace", a.workspace, "--phase", "P0", "--actor", "plan",
@@ -420,11 +421,10 @@ def main(argv: list[str] | None = None) -> int:
                "--data", json.dumps({"field": "plan_equivalent", "value": "true",
                                      "target": a.issue_key, "issue_id": a.issue_key},
                                     ensure_ascii=False)]
-        if subprocess.run(cmd).returncode != 0:
+        if subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode != 0:
             return 2
 
     if a.json:
-        import json
         print(json.dumps({
             "sections": {name: section_status(parsed.get(name, ""))
                          for name in SECTION_HEADINGS},
