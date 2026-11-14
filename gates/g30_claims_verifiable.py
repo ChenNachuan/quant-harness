@@ -51,6 +51,7 @@ of the run, not a standing check.
 
 from __future__ import annotations
 
+import ast
 import re
 import sys
 import unittest
@@ -104,9 +105,18 @@ def claim_tokens(text: str) -> tuple[list[str], list[str], list[str]]:
     return paths, tests, gates
 
 
-def discoverable_tests() -> set[str]:
-    """What `python3 -I -m unittest discover tests` can name."""
+def discoverable_tests(root: Path | None = None) -> set[str]:
+    """Tests in ``<root>/tests`` via unittest discovery and AST scan.
+
+    Using ``ast`` alongside ``unittest`` covers pytest repositories (nested
+    under ``tests/unit/``, ``async def test_*``, or importing packages absent
+    under ``python3 -I``) without executing test modules.
+    """
     names: set[str] = set()
+    base = Path(root) if root else Path.cwd()
+    tests_dir = base / "tests"
+    if not tests_dir.is_dir():
+        return names
     try:
         loader = unittest.TestLoader()
         seen: set[int] = set()
@@ -119,31 +129,41 @@ def discoverable_tests() -> set[str]:
                     seen.add(id(t))
                     names.add(t.id().split(".")[-1])
 
-        walk(loader.discover("tests"))
+        walk(loader.discover(str(tests_dir), top_level_dir=str(base)))
     except Exception:  # noqa: BLE001 - discovery is a hint, not the whole answer
         pass
-    # The module itself is a legitimate thing to name ("tests/test_x.py covers
-    # it" says `test_x`).
-    tests_dir = Path("tests")
-    if tests_dir.is_dir():
-        for p in tests_dir.glob("*.py"):
-            names.add(p.stem)
+    # Module stems and AST-parsed test functions cover nested pytest suites.
+    for p in tests_dir.rglob("*.py"):
+        names.add(p.stem)
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name.startswith("test_")):
+                names.add(node.name)
     return names
 
 
-def gate_modules() -> set[str]:
+def gate_modules(root: Path | None = None) -> set[str]:
     """The stems `gates/g*.py` -- what each gate's `--self-test` lists."""
-    gdir = Path("gates")
+    gdir = (Path(root) if root else Path.cwd()) / "gates"
+    if not gdir.is_dir():
+        gdir = Path(__file__).resolve().parent
     if not gdir.is_dir():
         return set()
     return {p.stem for p in gdir.glob("g*.py") if p.stem[1:2].isdigit()}
 
 
-def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None,
+          repo_root=None) -> GateResult:
     del issue_key  # a claim is checked against the tree, not against one issue
-    root = Path(workspace) if workspace else Path.cwd()
-    tests = discoverable_tests()
-    mods = gate_modules()
+    root = Path(repo_root) if repo_root else (
+        Path(workspace) if workspace else Path.cwd()
+    )
+    tests = discoverable_tests(root)
+    mods = gate_modules(root)
 
     problems: list[str] = []
     checked = 0
@@ -204,6 +224,19 @@ def _path_stem_is_not_a_gate(events, ws):
                       evidence=f"paths={paths} gate-tokens={gates}")
 
 
+def _nested_pytest_workspace(events, ws):
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        sub = Path(td) / "tests" / "unit"
+        sub.mkdir(parents=True)
+        (sub / "test_alpha.py").write_text(
+            "import nonexistent_pytest_dep\n"
+            "async def test_alpha_signal_runs():\n    assert True\n",
+            encoding="utf-8",
+        )
+        return check(events, workspace=td)
+
+
 def self_test() -> list[Case]:
     def note(text: str, action: str = "test_run") -> dict:
         return {"action": action, "actor": "dev", "phase": "P2",
@@ -247,6 +280,11 @@ def self_test() -> list[Case]:
         # case that caught a wrong fixture in this very file: it reported a
         # real test as fabricated because the tree had moved under the claim.
         Case("real-test-name", [wb("test_bounce_targets_closed_set passes")], True),
+        # Nested pytest / async tests in a product workspace resolve via AST
+        # without requiring unittest importability from CWD.
+        Case("nested-pytest-workspace",
+             [wb("test_alpha_signal_runs passes")], True,
+             check_fn=_nested_pytest_workspace),
     ]
 
 

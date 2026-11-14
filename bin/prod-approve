@@ -143,16 +143,10 @@ from pathlib import Path
 
 op, ws, before, root = sys.argv[1], Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
 
-trace = ws / ".multica" / "task" / "execution_trace.jsonl"
-events = []
-if trace.is_file():
-    for line in trace.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line:
-            try:
-                events.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+sys.path.insert(0, str(root / "tools"))
+import trace_writer as tw  # noqa: E402
+
+events = [x for _p in tw.all_trace_paths(ws) for x in tw.read_trace(_p)]
 
 # A tool failure must not read as a policy refusal. `int(before)` on a
 # non-numeric `--before-seq` and a failed `exec_module` both used to raise
