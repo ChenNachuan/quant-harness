@@ -754,8 +754,8 @@ def cmd_distill(args: argparse.Namespace) -> int:
 def _trace_files(trace):
     """Every trace file behind a `--trace` argument, whatever the layout.
 
-    A workspace used to hold one `task/execution_trace.jsonl`. It now holds
-    one file per issue under `task/execution_traces/`. Accept the old file,
+    A workspace used to hold one `.multica/task/execution_trace.jsonl`. It now holds
+    one file per issue under `.multica/task/execution_traces/`. Accept the old file,
     any single file, or the directory that holds them -- and when the old
     path is named but is no longer where the writer puts anything, look in
     the directory beside it rather than return no facts at all. "Read the

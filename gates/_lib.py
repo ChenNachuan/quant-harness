@@ -506,7 +506,7 @@ def read_events(workspace: str | Path | None = None,
     """Read the trace for one issue.
 
     With *issue_key* the per-issue file is read
-    (``task/execution_traces/<key>.jsonl``); without it the shared legacy
+    (``.multica/task/execution_traces/<key>.jsonl``); without it the shared legacy
     file is used.  Each per-issue file holds only that issue's events, so
     no post-hoc filtering is needed.  The lookup is bridged: one issue has
     two identity spellings (identifier and UUID) but one file, so either
@@ -533,7 +533,7 @@ def read_events(workspace: str | Path | None = None,
         shared = w.trace_path(workspace)
         if shared.is_file():
             groups.append(w.read_trace(shared))
-        traces_dir = Path(workspace) / "task" / "execution_traces"
+        traces_dir = Path(workspace) / ".multica" / "task" / "execution_traces"
         if traces_dir.is_dir():
             for p in sorted(traces_dir.glob("*.jsonl")):
                 groups.append(w.read_trace(p))
@@ -818,7 +818,7 @@ def run_cli(module, argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog=f"gates/{gid}")
     p.add_argument("--workspace", help="task working directory")
     p.add_argument("--issue", help="issue key for this run (or set QUANT_ISSUE_KEY)")
-    p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/task/…)")
+    p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/.multica/task/…)")
     p.add_argument("--repo-root",
                    help="the checkout the change was made in, when it is not "
                         "the workspace (read by the gates that resolve files)")

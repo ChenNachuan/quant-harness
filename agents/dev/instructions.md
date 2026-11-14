@@ -35,7 +35,7 @@ repository that is usually:
 
 Report shape: what changed (one line) + the command that verifies it + its
 exit code. Not the route, the result. A check asserted without its exit code
-is not evidence. **The output belongs in `task/*.log` and the trace's
+is not evidence. **The output belongs in `.multica/task/*.log` and the trace's
 `log_path`.** Cap: 1200 bytes.
 
 ## Don't

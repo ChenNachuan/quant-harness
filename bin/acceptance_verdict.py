@@ -13,7 +13,7 @@ something real — not "see above", "n/a", "none", "见上文".
 
 Usage:
   acceptance-verdict --workspace . --issue-id QUANT-24 \\
-      --items '[{"ac_id":"AC-1","verdict":"pass","reason":"...","evidence_ref":"task/test.log"}]'
+      --items '[{"ac_id":"AC-1","verdict":"pass","reason":"...","evidence_ref":".multica/task/test.log"}]'
   acceptance-verdict --workspace . --issue-id QUANT-24 --items-file ./items.json
 
 exit 0 ok · exit 2 refused (malformed items)

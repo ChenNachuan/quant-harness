@@ -25,7 +25,7 @@ worth less than nothing. Measured against the real trace before writing this:
       `complete_single_turn` -- contract vocabulary and metadata keys, not
       code symbols. Not checked.
   path tokens                   almost no noise, and it caught a real one
-      (`task/pytest.log` narrated, absent on disk)
+      (`.multica/task/pytest.log` narrated, absent on disk)
   test_* with >=2 underscores   clean once paths are stripped
   gate ids (gNN_*)              clean once paths are stripped
 
@@ -35,7 +35,7 @@ Three classes are checked, and nothing else:
   2. test names      -- must be discoverable (unittest discover) or defined
   3. gate names      -- must be a gate module (what `--self-test` lists)
 
-Paths are blanked out *before* the symbol scan. `task/g11_repro_local.log` is
+Paths are blanked out *before* the symbol scan. `.multica/task/g11_repro_local.log` is
 a log file; read as a bare token it is `g11_repro_local`, a gate that does not
 exist. The path is the truth, so the path goes first.
 
@@ -43,7 +43,7 @@ Existence only. This gate does not re-run anything: a test that exists but
 passes for the wrong reason is a finding for CI's real run, not for a scan of
 prose (see the risk list). What it refuses is a name with nothing behind it.
 
-Reads the trace and nothing else. Commit messages and `task/*.json` carry the
+Reads the trace and nothing else. Commit messages and `.multica/task/*.json` carry the
 same kind of narration and are just as writable -- a gate that trusts the
 thing it is auditing is not a gate. Those surfaces are a one-time manual audit
 of the run, not a standing check.
@@ -71,7 +71,7 @@ BOUNCE_TARGET = "review"
 
 # A path is a run of slash-separated segments ending in a dotted filename.
 # Absolute paths are allowed: a run reports where it actually was.
-PATH_RE = re.compile(r"(?:/[\w.\-]+)+/\w[\w.\-]*\.\w{1,5}\b|\b(?:[\w.\-]+/)+[\w.\-]+\.\w{1,5}\b")
+PATH_RE = re.compile(r"(?:/[\w.\-]+)+/\w[\w.\-]*\.\w{1,5}\b|(?<![\w/.\-])(?:[\w.\-]+/)+[\w.\-]+\.\w{1,5}\b")
 TEST_RE = re.compile(r"\btest_[a-z0-9_]+\b")
 GATE_RE = re.compile(r"\bg\d{2}_[a-z0-9_]+\b")
 
@@ -198,7 +198,7 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
 
 def _path_stem_is_not_a_gate(events, ws):
     """`g11_repro_local` is a filename, not a gate id."""
-    paths, _tests, gates = claim_tokens("log at task/g11_repro_local.log")
+    paths, _tests, gates = claim_tokens("log at .multica/task/g11_repro_local.log")
     ok = bool(paths) and not gates
     return GateResult(gate=GATE_ID, passed=ok,
                       evidence=f"paths={paths} gate-tokens={gates}")
@@ -223,7 +223,7 @@ def self_test() -> list[Case]:
              [wb("test_this_name_is_in_no_file_anywhere_xyz passes under discover")],
              False),
         Case("phantom-gate", [wb("g99_not_a_gate now blocks it")], False),
-        Case("phantom-file", [wb("see task/report_that_never_happened.log")], False),
+        Case("phantom-file", [wb("see .multica/task/report_that_never_happened.log")], False),
         # Names that are vocabulary, not claims. These five are the ones that
         # measured as noise on the real trace; they must not fail the gate.
         Case("contract-vocabulary-is-not-a-claim",
@@ -234,11 +234,11 @@ def self_test() -> list[Case]:
              [wb("data.test_key and data.test_value are the fields")], True),
         # A path is the truth even when its stem looks like a symbol. The
         # assertion is about classification, not about the file existing --
-        # `task/` is runtime output and is not in the repository, so a fixture
+        # `.multica/task/` is runtime output and is not in the repository, so a fixture
         # that leaned on one passed on the machine that happened to have a
         # scratch directory and failed on CI's clean checkout.
         Case("path-stem-is-not-a-gate",
-             [wb("log at task/g11_repro_local.log")], True,
+             [wb("log at .multica/task/g11_repro_local.log")], True,
              check_fn=_path_stem_is_not_a_gate),
         # Real names resolve.
         Case("real-names",

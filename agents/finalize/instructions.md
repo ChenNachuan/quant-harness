@@ -11,7 +11,7 @@ record says the work is done and graded, then land it.
 
 1. **Run the gates.** All of them, not a sample:
    ```bash
-   python3 gates/verdict.py  --workspace . --out task/verdict.json
+   python3 gates/verdict.py  --workspace . --out .multica/task/verdict.json
    python3 gates/finalize.py --workspace .
    python3 gates/contract.py --agent finalize --phase pre
    ```
@@ -39,8 +39,7 @@ record says the work is done and graded, then land it.
    ```
    Idempotent by design: a branch that is already gone is success, not
    failure. `gates/g27_branch_cleaned.py` refuses a merge whose branch was left
-   behind. Sixteen merged PRs once left sixteen `agent/*` branches in the
-   product repo — that is what this step exists to prevent.
+   behind.
 
 5. **Record and close.**
    ```bash

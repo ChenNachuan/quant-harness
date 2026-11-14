@@ -29,7 +29,7 @@
 #                tree recorded against another workspace's trace is a
 #                conclusion about the wrong code.
 #
-# Writes task/ocr-report.json and emits a `review_verdict` trace event with
+# Writes .multica/task/ocr-report.json and emits a `review_verdict` trace event with
 # reviewer=ocr, the severity/category counts, the verdict those counts imply,
 # and the revision range that was reviewed -- a conclusion has to say what it
 # is a conclusion about.
@@ -107,7 +107,7 @@ TW="${QUANT_TOOLS:-$ROOT/tools}/trace_writer.py"
 G19="$ROOT/gates/g19_thirdparty_review.py"
 [ -f "$G19" ] || die "g19_thirdparty_review.py not found at $G19"
 
-REPORT_DIR="$WORKSPACE/task"
+REPORT_DIR="$WORKSPACE/.multica/task"
 mkdir -p "$REPORT_DIR"
 OUT="$REPORT_DIR/ocr-report.json"
 

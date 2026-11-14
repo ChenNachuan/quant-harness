@@ -22,7 +22,7 @@ is a finding, not a rest state.
 
 Refuses: a fully-`done` stage whose successor stage has no sub-issues.
 
-**Data source (cross-issue).** G28 scans the entire `task/execution_traces/`
+**Data source (cross-issue).** G28 scans the entire `.multica/task/execution_traces/`
 directory (plus the shared legacy file) for a `writeback` event with field
 `roadmap_children` — a snapshot of the tracker's sub-issue stages written by
 `bin/orch-reconcile roadmap-scan`. This is a cross-issue judgement: a single
@@ -124,7 +124,7 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     all_events = list(events)
     if workspace:
         w = load_writer()
-        traces_dir = Path(workspace) / "task" / "execution_traces"
+        traces_dir = Path(workspace) / ".multica" / "task" / "execution_traces"
         if traces_dir.is_dir():
             for p in sorted(traces_dir.glob("*.jsonl")):
                 all_events.extend(w.read_trace(p))

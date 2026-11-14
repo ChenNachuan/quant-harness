@@ -83,7 +83,7 @@ hook 只配一份逻辑、三份配置（plugin / 本地 settings / codex runtim
 ```bash
 python3 gates/gNN_name.py --workspace .      # exit 0 pass · 1 fail · 2 refused
 python3 gates/gNN_name.py --self-test        # 内置夹具
-python3 gates/verdict.py  --workspace . --out task/verdict.json
+python3 gates/verdict.py  --workspace . --out .multica/task/verdict.json
 python3 gates/finalize.py --workspace .      # --no-gh offline
 ```
 

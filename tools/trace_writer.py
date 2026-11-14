@@ -14,14 +14,14 @@ four rules are enforced here and nowhere else:
   4. `seq` and `ts` are assigned here. A caller-supplied `--seq` is ignored, so
      the ordering of events is a property of the file, not of the agent.
 
-The path is pinned to <workspace>/task/execution_trace.jsonl. There is no
+The path is pinned to <workspace>/.multica/task/execution_trace.jsonl. There is no
 --path flag: a trace that could be written elsewhere is not a trace.
 
 Usage:
   trace_writer.py emit --workspace . --phase P2 --actor dev \\
       --action code_changed --data '{"files":["a.py"],"diff_stat":{"additions":1,"deletions":0}}'
   trace_writer.py test-run --workspace . --phase P3 --actor dev \\
-      --cmd "pytest tests/ -q" --exit-code 0 --log-path task/pytest.log \\
+      --cmd "pytest tests/ -q" --exit-code 0 --log-path .multica/task/pytest.log \\
       --test-count 41 --failed-count 0
   trace_writer.py code-compile --workspace . --phase P3 --actor dev \\
       --tool ruff --status ok --exit-code 0
@@ -219,15 +219,15 @@ def trace_path(workspace: str | Path, issue_key: str | None = None) -> Path:
     """Pinned layout. There is no override on purpose.
 
     When *issue_key* is given the trace is per-issue:
-    ``<workspace>/task/execution_traces/<issue_key>.jsonl``.  Without it the
+    ``<workspace>/.multica/task/execution_traces/<issue_key>.jsonl``.  Without it the
     shared file is used (legacy, kept as read fallback).
     """
     ws = Path(workspace).expanduser().resolve()
     if not ws.is_dir():
         raise TraceError(f"workspace is not a directory: {ws}")
     if issue_key is not None:
-        return ws / "task" / "execution_traces" / f"{_safe_key(issue_key)}.jsonl"
-    return ws / "task" / "execution_trace.jsonl"
+        return ws / ".multica" / "task" / "execution_traces" / f"{_safe_key(issue_key)}.jsonl"
+    return ws / ".multica" / "task" / "execution_trace.jsonl"
 
 
 # ── read ─────────────────────────────────────────────────────────────────────
@@ -806,15 +806,15 @@ def all_trace_paths(workspace) -> list[Path]:
     """Every trace the workspace holds: the shared file, and one per issue.
 
     `check --workspace .` is a question about the workspace, not about one
-    file. It used to ask only about `task/execution_trace.jsonl`, so once the
-    writer began putting events in `task/execution_traces/<issue>.jsonl` the
+    file. It used to ask only about `.multica/task/execution_trace.jsonl`, so once the
+    writer began putting events in `.multica/task/execution_traces/<issue>.jsonl` the
     check read an empty path and reported the workspace sound -- or reported
     a missing trace when there were three of them, one directory over.
     """
     ws = Path(workspace).expanduser().resolve()
-    shared = ws / "task" / "execution_trace.jsonl"
+    shared = ws / ".multica" / "task" / "execution_trace.jsonl"
     out = [shared] if shared.is_file() else []
-    per = ws / "task" / "execution_traces"
+    per = ws / ".multica" / "task" / "execution_traces"
     if per.is_dir():
         out += sorted(per.glob("*.jsonl"))
     return out
@@ -995,7 +995,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     def ws(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--workspace", required=True,
-                        help="task working directory; the trace is pinned to <workspace>/task/")
+                        help="task working directory; the trace is pinned to <workspace>/.multica/task/")
 
     def issue(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--issue", default=None,

@@ -44,7 +44,7 @@ Do not restate what the diff does. The author wrote it; they know. Your
 output is what is wrong with it.
 
 Cap: 2000 bytes — eight findings is a legitimate long conclusion and must not
-be truncated. Evidence goes in `task/*.log`, not in the comment.
+be truncated. Evidence goes in `.multica/task/*.log`, not in the comment.
 
 ## Don't
 

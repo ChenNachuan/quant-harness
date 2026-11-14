@@ -18,11 +18,11 @@ bad()  { printf 'FAIL %s\n' "$*" >&2; FAIL=1; }
 
 # The writer keeps one shared trace, or one file per issue. Assertions below
 # want the facts, not a filename -- a reader pinned to
-# `task/execution_trace.jsonl` reports "nothing happened" the moment the
+# `.multica/task/execution_trace.jsonl` reports "nothing happened" the moment the
 # writer changes shape, which is exactly how three checks went red without
 # anything being wrong.
 traces() {
-  local d="$1/task"
+  local d="$1/.multica/task"
   if [ -f "$d/execution_trace.jsonl" ]; then
     printf '%s\n' "$d/execution_trace.jsonl"
   fi
@@ -362,7 +362,7 @@ def run(body, outcomes):
     # goes red the moment the writer moves, which is what happened here: the
     # per-issue layout landed and this assertion read an empty file and
     # reported "actions=[]" as if the tool had done nothing.
-    shutil.rmtree(ws / "task", ignore_errors=True)
+    shutil.rmtree(ws / ".multica" / "task", ignore_errors=True)
     e = dict(os.environ)
     e["PATH"] = f"{fakebin}:{e['PATH']}"
     e["QUANT_WORKSPACE"] = str(ws)
@@ -372,8 +372,8 @@ def run(body, outcomes):
                     "--agent", "dev"], capture_output=True, text=True,
                    env=e, cwd=str(repo))
     out = []
-    files = [ws / "task" / "execution_trace.jsonl"]
-    per = ws / "task" / "execution_traces"
+    files = [ws / ".multica" / "task" / "execution_trace.jsonl"]
+    per = ws / ".multica" / "task" / "execution_traces"
     if per.is_dir():
         files += sorted(per.glob("*.jsonl"))
     for f in files:
@@ -1301,7 +1301,7 @@ fi
 # distill: facts come from the trace, never from an agent's typing. The trace
 # owns the event-shaped ones; issue metadata owns the issue-shaped ones.
 T3="$T/ctx-trace"
-mkdir -p "$T3/task"
+mkdir -p "$T3/.multica/task"
 python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P2 \
   --actor dev --action code_changed --data '{"issue_key":"K","files":["a.py"],"diff_stat":"a.py | 2 +"}' >/dev/null 2>&1
 python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P3 \
@@ -1309,7 +1309,7 @@ python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P3 \
 python3 -I tools/trace_writer.py emit --workspace "$T3" --phase P4 \
   --actor dev --action pr_created --data '{"issue_key":"K","url":"https://github.com/o/r/pull/9","target_branch":"feat/x","source_branch":"feat","sha":"abc"}' >/dev/null 2>&1
 printf '{"pr_url":"https://github.com/o/r/pull/4"}\n' > "$T/meta.json"
-if "$CTX" distill DEV-3 --trace "$T3/task/execution_trace.jsonl" --metadata "$T/meta.json" >/dev/null 2>&1; then
+if "$CTX" distill DEV-3 --trace "$T3/.multica/task/execution_trace.jsonl" --metadata "$T/meta.json" >/dev/null 2>&1; then
   ok "ctx distill writes the structured layer"
 else
   bad "ctx distill failed"
@@ -3005,8 +3005,8 @@ fi
 # a lint run recorded as test_run is history: `check` re-validating it would
 # report FAIL schema on events that were legal when written, and move the
 # "refused forever" problem from G14 onto the integrity checker.
-mkdir -p "$TT2/task"
-printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/task/execution_trace.jsonl"
+mkdir -p "$TT2/.multica/task"
+printf '%s\n' '{"ts":"2026-01-01T00:00:00Z","seq":1,"phase":"P3","actor":"dev","action":"test_run","data":{"cmd":"uv run ruff check .","exit_code":0,"log_path":"t.log","test_count":0,"failed_count":0}}' > "$TT2/.multica/task/execution_trace.jsonl"
 if tw check --workspace "$TT2" >/dev/null 2>&1; then
   ok "trace_writer check accepts historical evidence that was legal when written"
 else
@@ -3555,7 +3555,7 @@ cat > "$MS9/multica" <<'STUB'
 exit 0
 STUB
 chmod +x "$MS9/multica"
-mkdir -p "$CT9/task"
+mkdir -p "$CT9/.multica/task"
 QUANT_WORKSPACE="$CT9" QUANT_AGENT=plan MULTICA_BIN="$MS9/multica" \
   bash bin/mc metadata DEV-1 set --key delivery_mode --value complete_single_turn >/dev/null 2>&1
 TF="$(traces "$CT9")"
@@ -3796,7 +3796,7 @@ rm -rf "$MS" "$MT"
 python3 -I - "$BT" <<'PY'
 import json, sys
 from pathlib import Path
-p = Path(sys.argv[1]) / "task" / "execution_trace.jsonl"
+p = Path(sys.argv[1]) / ".multica" / "task" / "execution_trace.jsonl"
 p.parent.mkdir(parents=True, exist_ok=True)
 seq = 1
 if p.is_file():
@@ -4504,8 +4504,8 @@ from tools import trace_writer as tw
 bad = []
 td = Path(os.environ.get("BT5", "/tmp/tw-batch5"))
 td.mkdir(parents=True, exist_ok=True)
-tracedir = td / "task"
-tracedir.mkdir(exist_ok=True)
+tracedir = td / ".multica" / "task"
+tracedir.mkdir(parents=True, exist_ok=True)
 p = tracedir / "execution_trace.jsonl"
 
 # #180 一个坏字节不得打死整个读取。坏行跳过，好行照读——这是 read_trace
@@ -4597,7 +4597,7 @@ bad = []
 TPR = Path("bin/third-party-review").resolve()
 td = Path(tempfile.mkdtemp())
 ws = td / "ws"
-(ws / "task").mkdir(parents=True)
+(ws / ".multica" / "task").mkdir(parents=True)
 repo = td / "repo"
 repo.mkdir()
 (repo / "a.py").write_text("x = 1\n", encoding="utf-8")
@@ -4644,8 +4644,8 @@ def trace_events():
     # Shared or per-issue: see the note on run() above. Pinned to one
     # filename, this reported "events=[]" as soon as the writer moved.
     out = []
-    files = [ws / "task" / "execution_trace.jsonl"]
-    per = ws / "task" / "execution_traces"
+    files = [ws / ".multica" / "task" / "execution_trace.jsonl"]
+    per = ws / ".multica" / "task" / "execution_traces"
     if per.is_dir():
         files += sorted(per.glob("*.jsonl"))
     for f in files:
@@ -4665,9 +4665,9 @@ def verdict_event():
     return None
 
 def reset_trace():
-    # Only the traces. `ws/task/` also holds the ocr report this tool writes,
+    # Only the traces. `ws/.multica/task/` also holds the ocr report this tool writes,
     # and the directory has to survive between cases.
-    d = ws / "task"
+    d = ws / ".multica" / "task"
     for f in list(d.glob("*.jsonl")) + list((d / "execution_traces").glob("*.jsonl")):
         f.unlink(missing_ok=True)
 
@@ -4690,13 +4690,13 @@ elif not ev or (ev.get("data") or {}).get("verdict") not in ("approved", "approv
 # #108 ocr succeeds but writes no report: the previous round's report is still
 # on disk and must not be graded as this round's conclusion.
 reset_trace()
-(ws / "task" / "ocr-report.json").write_text(
+(ws / ".multica" / "task" / "ocr-report.json").write_text(
     '{"comments": [{"severity": "critical", "category": "bug"}]}', encoding="utf-8")
 r = run([], env={"FAKE_OCR_NOWRITE": "1"})
 ev = verdict_event()
 if r.returncode != 2 or ev is not None:
     bad.append(f"#108 a run that wrote no report exited {r.returncode} and recorded {ev}")
-(ws / "task" / "ocr-report.json").unlink(missing_ok=True)
+(ws / ".multica" / "task" / "ocr-report.json").unlink(missing_ok=True)
 
 # #110 An unclassifiable severity must not be downgraded to low. A finding this
 # harness cannot place is a blocking one until someone maps it.
@@ -4840,8 +4840,8 @@ def trace_events():
     # Shared or per-issue: see the note on run() above. Pinned to one
     # filename, this reported "events=[]" as soon as the writer moved.
     out = []
-    files = [ws / "task" / "execution_trace.jsonl"]
-    per = ws / "task" / "execution_traces"
+    files = [ws / ".multica" / "task" / "execution_trace.jsonl"]
+    per = ws / ".multica" / "task" / "execution_traces"
     if per.is_dir():
         files += sorted(per.glob("*.jsonl"))
     for f in files:
@@ -4855,7 +4855,7 @@ def trace_events():
     return out
 
 def reset():
-    (ws / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
+    (ws / ".multica" / "task" / "execution_trace.jsonl").unlink(missing_ok=True)
     (td / "ctx-state.json").unlink(missing_ok=True)
 
 # #24 The mandatory `## 结论` heading is Chinese. Counting the whole body means
@@ -5273,7 +5273,7 @@ fi
 # End to end with a stub `ocr`, so the whole path is exercised without an LLM
 # and without a network. The mapping is the gate's, not a second copy here.
 BT="$(mktemp -d)"
-mkdir -p "$BT/task" "$BT/stub"
+mkdir -p "$BT/.multica/task" "$BT/stub"
 cat > "$BT/stub/ocr" <<'STUB'
 #!/usr/bin/env bash
 out=""

@@ -29,9 +29,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-#: Directories the audit reads. `task/` is run output and `.git/` is history --
+#: Directories the audit reads. `.multica/task/` is run output and `.git/` is history --
 #: neither is a statement the repo makes, so neither is audited.
-SKIP = (".git", "task", "__pycache__", ".venv", "venv", "node_modules")
+SKIP = (".git", ".multica", "task", "__pycache__", ".venv", "venv", "node_modules")
 
 #: Markdown that addresses a reader of this repo. `docs/` is guidance,
 #: `prompts/` and `agents/` are instructions a worker will follow, so a dead

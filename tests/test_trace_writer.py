@@ -368,7 +368,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
         self._tmpdir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self._tmpdir, ignore_errors=True)
         self._ws = self._tmpdir / "ws"
-        (self._ws / "task").mkdir(parents=True)
+        (self._ws / ".multica" / "task").mkdir(parents=True)
         ctx = self._tmpdir / "issue-context"
         ctx.mkdir()
         (ctx / "QUANT-34.json").write_text(json.dumps({
@@ -379,7 +379,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
         self.addCleanup(env.stop)
 
     def _write_shared(self, events):
-        path = self._ws / "task" / "execution_trace.jsonl"
+        path = self._ws / ".multica" / "task" / "execution_trace.jsonl"
         with path.open("w", encoding="utf-8") as f:
             for i, ev in enumerate(events, 1):
                 ev = dict(ev)
@@ -406,7 +406,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
     def test_mixed_identity_groups_into_one_file(self):
         self._write_shared(self._events())
         self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
-        traces = self._ws / "task" / "execution_traces"
+        traces = self._ws / ".multica" / "task" / "execution_traces"
         self.assertEqual(sorted(p.name for p in traces.glob("*.jsonl")),
                          ["BBB-2.jsonl", "QUANT-34.jsonl"],
                          "one issue, one file — identity spellings must not split")
@@ -415,13 +415,13 @@ class TestMigrateMixedIdentity(unittest.TestCase):
         self.assertEqual(len(read_events(self._ws, issue_key="uuid-34")), 3,
                          "a read under the UUID spelling must see the same events")
         self.assertEqual(len(read_events(self._ws, issue_key="BBB-2")), 2)
-        self.assertTrue((self._ws / "task" / "execution_trace.jsonl").is_file(),
+        self.assertTrue((self._ws / ".multica" / "task" / "execution_trace.jsonl").is_file(),
                         "AC4: the shared file is preserved as fallback")
 
     def test_re_migrate_consolidates_split_artifacts(self):
         """A file left under the UUID spelling by an unbridged run is the same
         issue — a re-run must consolidate it, not leave it beside the key."""
-        traces = self._ws / "task" / "execution_traces"
+        traces = self._ws / ".multica" / "task" / "execution_traces"
         traces.mkdir(parents=True)
         (traces / "uuid-34.jsonl").write_text(
             json.dumps({"action": "writeback", "actor": "dev", "phase": "P7",
@@ -449,7 +449,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
              "data": {"files": "y.py", "diff_stat": "2 +0"}},
         ])
         self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
-        traces = self._ws / "task" / "execution_traces"
+        traces = self._ws / ".multica" / "task" / "execution_traces"
         self.assertEqual(sorted(p.name for p in traces.glob("*.jsonl")),
                          ["QUANT-34.jsonl"])
         self.assertEqual(len(read_events(self._ws, issue_key="uuid-34")), 3)
@@ -474,7 +474,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
                       "target": "multica", "issue_id": uuid}},
         ])
         self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
-        traces = self._ws / "task" / "execution_traces"
+        traces = self._ws / ".multica" / "task" / "execution_traces"
         self.assertEqual([p.name for p in traces.glob("*.jsonl")],
                          ["QUANT-34.jsonl"])
         self.assertEqual(len(read_events(self._ws, issue_key=uuid)), 2)
@@ -485,7 +485,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
         migration (review verdicts, test results) survive a re-run."""
         self._write_shared(self._events())
         self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
-        traces = self._ws / "task" / "execution_traces"
+        traces = self._ws / ".multica" / "task" / "execution_traces"
         before = read_trace(traces / "QUANT-34.jsonl")
         self.assertEqual(len(before), 3)
         # Simulate post-migration evidence written directly to per-issue file.
@@ -519,7 +519,7 @@ class TestMigrateMixedIdentity(unittest.TestCase):
              "data": {"files": "a.py", "diff_stat": "1 +0"}},
         ])
         self.assertEqual(main(["migrate", "--workspace", str(self._ws)]), 0)
-        traces = self._ws / "task" / "execution_traces"
+        traces = self._ws / ".multica" / "task" / "execution_traces"
         # Simulate a post-migration event with EARLIER ts written directly.
         early = {"ts": "2026-01-01T09:00:00Z",
                  "action": "review_verdict", "actor": "review", "phase": "P6",

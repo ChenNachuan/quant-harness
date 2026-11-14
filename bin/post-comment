@@ -41,7 +41,7 @@ MENTION="$HERE/mention"
 
 # Where the trace lives is not "wherever the shell happened to be". The three
 # sibling tools all resolve the workspace; hardcoding `--workspace "$WORKSPACE"` wrote
-# every writeback into the cwd's task/ and the audit read a different file.
+# every writeback into the cwd's .multica/task/ and the audit read a different file.
 WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
 
 if [ -f "$HERE/../quant-context.env" ]; then
@@ -301,7 +301,7 @@ sys.exit(0 if re.search(r"[一-鿿]", text) else 1)
       echo "post-comment: body is ${SIZE}B over the ${ROLE} cap of ${LIMIT}B; --force overrides and the override is recorded" >&2
       OVERRIDDEN="${OVERRIDDEN:+$OVERRIDDEN,}size:${ROLE:-dev}:${SIZE}B>${LIMIT}B"
     else
-      die "body is ${SIZE}B and the ${ROLE} cap is ${LIMIT}B. Command output belongs in task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
+      die "body is ${SIZE}B and the ${ROLE} cap is ${LIMIT}B. Command output belongs in .multica/task/*.log and the trace's log_path — write the conclusion. Use --force if this really is that long."
     fi
   fi
 

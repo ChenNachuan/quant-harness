@@ -143,7 +143,7 @@ from pathlib import Path
 
 op, ws, before, root = sys.argv[1], Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
 
-trace = ws / "task" / "execution_trace.jsonl"
+trace = ws / ".multica" / "task" / "execution_trace.jsonl"
 events = []
 if trace.is_file():
     for line in trace.read_text(encoding="utf-8").splitlines():

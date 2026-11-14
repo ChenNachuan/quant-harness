@@ -33,7 +33,7 @@ Finalize's AC layer reads — prose in a comment is not a record.
 
 ```bash
 bin/acceptance-verdict --workspace . --issue-id QUANT-24 \
-  --items '[{"ac_id":"AC-1","verdict":"pass","reason":"tool rejects bad items","evidence_ref":"task/test.log"}]'
+  --items '[{"ac_id":"AC-1","verdict":"pass","reason":"tool rejects bad items","evidence_ref":".multica/task/test.log"}]'
 ```
 
 Each item: `{ac_id, verdict: pass|reject|unclear, reason, evidence_ref}`.
@@ -52,7 +52,7 @@ Verdict first: **pass** or **fail**.
   reason. Then any defect, with the exact condition that triggers it and the
   component it lands in.
 
-Cap: 600 bytes. Command output goes in `task/*.log` and the trace's
+Cap: 600 bytes. Command output goes in `.multica/task/*.log` and the trace's
 `log_path`, never in the comment.
 
 

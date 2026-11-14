@@ -8,7 +8,7 @@ Two design facts sit above all thirty:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
-`task/execution_trace.jsonl`, written by `tools/trace_writer.py`, with a closed
+`.multica/task/execution_trace.jsonl`, written by `tools/trace_writer.py`, with a closed
 action set and a system-assigned `seq`. `gates/verdict.py` derives the verdict
 from those events. Agents do not grade themselves.
 
@@ -22,7 +22,7 @@ that cannot happen again.
 ```bash
 python3 gates/gNN_name.py --workspace .      # exit 0 pass · 1 fail · 2 refused
 python3 gates/gNN_name.py --self-test        # built-in fixtures
-python3 gates/verdict.py  --workspace . --out task/verdict.json
+python3 gates/verdict.py  --workspace . --out .multica/task/verdict.json
 python3 gates/finalize.py --workspace .      # --no-gh offline
 ```
 
@@ -334,7 +334,7 @@ properties make the trace trustworthy:
 4. **System-assigned `seq`.** The next number is computed from the file.
    `--seq` is accepted and ignored — an agent cannot reorder history.
 
-The path is pinned to `<workspace>/task/execution_trace.jsonl`. Events carry six
+The path is pinned to `<workspace>/.multica/task/execution_trace.jsonl`. Events carry six
 fields: `ts`, `seq`, `phase`, `actor`, `action`, `data`. Actors are a closed set
 too — `orchestrator`, `plan`, `dev`, `dev-debug`, `test`, `review`, `finalize`,
 `ocr`, `human`. A role that cannot appear in the trace cannot leave
@@ -401,7 +401,7 @@ decided by what the comment *is*, not by what the agent meant. A `blocked` or
 ## Results, not process
 
 A comment is for a peer. Command output is **evidence**, and evidence belongs
-in `task/*.log` and the trace event's `log_path` — the comment is the
+in `.multica/task/*.log` and the trace event's `log_path` — the comment is the
 conclusion. An agent that pastes its terminal into a comment is not being
 thorough; it is making the next reader do the reading it should have done.
 
@@ -1023,7 +1023,7 @@ other's.
 is now the window predicate". Those sentences are read as evidence, and every
 other gate checks the work rather than the report of the work.
 
-G30 reads the trace and nothing else — commit messages and `task/*.json` carry
+G30 reads the trace and nothing else — commit messages and `.multica/task/*.json` carry
 the same narration and are just as writable, and a gate that trusts the thing
 it audits is not a gate. Three classes are checked and nothing else:
 
@@ -1033,7 +1033,7 @@ it audits is not a gate. Three classes are checked and nothing else:
 | test names (`test_*`, two underscores or more) | be discoverable |
 | gate names (`gNN_*`) | be a gate module |
 
-Paths are blanked before the symbol scan: `task/g11_repro_local.log` read as a
+Paths are blanked before the symbol scan: `.multica/task/g11_repro_local.log` read as a
 bare token is a gate named `g11_repro_local`. Existence only — a test that
 exists and passes for the wrong reason is a finding for CI's real run, not for
 a scan of prose.

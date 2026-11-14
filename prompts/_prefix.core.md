@@ -12,7 +12,7 @@ fact is an event that happened, not a conclusion about the work.
 ```
 python3 tools/trace_writer.py emit \
   --workspace . --phase P2 --actor <you> --action test_run \
-  --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
+  --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":".multica/task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
 **Export `QUANT_ISSUE_KEY` first**, then open with `task_started` and
@@ -69,7 +69,7 @@ which imply it). **Chinese (中文)**, and it **opens with `## 结论`**: this i
 the one comment they actually read. It carries the decision they have to
 make, not a replay of what you did. No jargon (`DoD`/`TL;DR`/`PRD`).
 
-Evidence is not a comment — command output belongs in `task/*.log`. Caps come from your agent name: `test` 600B, `review`
+Evidence is not a comment — command output belongs in `.multica/task/*.log`. Caps come from your agent name: `test` 600B, `review`
 2000B, `orchestrator` 800B, otherwise 1200B. A delegation is 400B and carries
 no code block.
 
@@ -85,7 +85,7 @@ close out:
 
 ```bash
 for p in gates/g*.py; do python3 "$p" --workspace .; done
-python3 gates/verdict.py --workspace . --out task/verdict.json
+python3 gates/verdict.py --workspace . --out .multica/task/verdict.json
 python3 gates/finalize.py --workspace .
 ```
 
