@@ -15,10 +15,14 @@
 # another in the audit.
 #
 # Usage:
-#   third-party-review [--workspace <dir>] [--from <ref>] [--to <ref>]
+#   third-party-review [--workspace <dir>] [--issue <key>]
+#                      [--from <ref>] [--to <ref>]
 #                      [--commit <sha>] [--background "..."]
 #                      [--exclude <glob>] [--effort low|medium|high]
 #                      [--dry-run]
+#
+#   --issue      issue key to record the review_verdict under (or set
+#                QUANT_ISSUE_KEY). Required for non-dry runs.
 #
 #   --from/--to  review a branch range (PR base -> head). Prefer this.
 #   --commit     review one commit against its parent.
@@ -29,7 +33,7 @@
 #                tree recorded against another workspace's trace is a
 #                conclusion about the wrong code.
 #
-# Writes task/ocr-report.json and emits a `review_verdict` trace event with
+# Writes .multica/task/ocr-report.json and emits a `review_verdict` trace event with
 # reviewer=ocr, the severity/category counts, the verdict those counts imply,
 # and the revision range that was reviewed -- a conclusion has to say what it
 # is a conclusion about.
@@ -58,6 +62,7 @@ usage() {
 }
 
 WORKSPACE="${QUANT_WORKSPACE:-${MULTICA_WORKSPACE:-.}}"
+ISSUE="${QUANT_ISSUE_KEY:-}"
 FROM=""
 TO=""
 COMMIT=""
@@ -77,6 +82,7 @@ need_value() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --workspace)  need_value "$@"; WORKSPACE="$2"; shift 2 ;;
+    --issue)      need_value "$@"; ISSUE="$2"; shift 2 ;;
     --from)       need_value "$@"; FROM="$2"; shift 2 ;;
     --to)         need_value "$@"; TO="$2"; shift 2 ;;
     --commit)     need_value "$@"; COMMIT="$2"; shift 2 ;;
@@ -105,7 +111,7 @@ TW="${QUANT_TOOLS:-$ROOT/tools}/trace_writer.py"
 G19="$ROOT/gates/g19_thirdparty_review.py"
 [ -f "$G19" ] || die "g19_thirdparty_review.py not found at $G19"
 
-REPORT_DIR="$WORKSPACE/task"
+REPORT_DIR="$WORKSPACE/.multica/task"
 mkdir -p "$REPORT_DIR"
 OUT="$REPORT_DIR/ocr-report.json"
 
@@ -129,6 +135,8 @@ if [ "$DRY" -eq 1 ]; then
   exit 0
 fi
 
+[ -n "$ISSUE" ] || die "no issue -- pass --issue or set QUANT_ISSUE_KEY"
+
 # default mode, never `ocr delegate`. Delegation hands the review to a host
 # agent's own LLM, which puts the judgement back inside the context this
 # whole arrangement exists to avoid.
@@ -144,13 +152,14 @@ fi
 
 # Grade it with the gate's own rule, then emit the verdict it implies. Both
 # halves read one mapping.
-python3 -I - "$OUT" "$WORKSPACE" "$TW" "$G19" "$FROM" "$TO" "$COMMIT" <<'PY'
+python3 -I - "$OUT" "$WORKSPACE" "$TW" "$G19" "$FROM" "$TO" "$COMMIT" "$ISSUE" <<'PY'
 import importlib.util, json, sys
 from pathlib import Path
 
 report_path, ws, tw, g19p = (Path(sys.argv[1]), Path(sys.argv[2]),
                              Path(sys.argv[3]), Path(sys.argv[4]))
 FROM, TO, COMMIT = (sys.argv[5], sys.argv[6], sys.argv[7])
+ISSUE = sys.argv[8] if len(sys.argv) > 8 else ""
 
 spec = importlib.util.spec_from_file_location("g19", g19p)
 g19 = importlib.util.module_from_spec(spec)
@@ -225,6 +234,7 @@ data = {
     "must_fix_count": must_fix,
     "severity_counts": sev,
     "category_counts": cat,
+    "issue_key": ISSUE,
     "report_path": str(report_path),
     "reviewed_from": FROM or "",
     "reviewed_to": TO or "",
@@ -232,6 +242,12 @@ data = {
     "unplaceable_findings": unplaceable,
 }
 
+# A verdict is evidence about one issue's work, and the writer refuses an
+# event that names none -- read time would have to guess which issue it grades.
+if not ISSUE:
+    print("third-party-review: no issue -- pass --issue or set QUANT_ISSUE_KEY",
+          file=sys.stderr)
+    sys.exit(2)
 rc = subprocess.run(
     [sys.executable, "-I", str(tw), "emit", "--workspace", str(ws),
      "--phase", "P5", "--actor", "ocr", "--action", "review_verdict",

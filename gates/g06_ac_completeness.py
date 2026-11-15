@@ -107,7 +107,7 @@ def _coverable(events: list[dict], plan_seq, pr_seq) -> list[dict]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     plans = events_with(events, "plan_drafted")
     if not plans:
         return GateResult(gate=GATE_ID, passed=True,

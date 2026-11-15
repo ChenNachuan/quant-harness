@@ -52,7 +52,15 @@ def infer_task_type(events: list[dict]) -> str:
     return "unknown"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    if not events and issue_key is not None:
+        return GateResult(
+            gate=GATE_ID, passed=False,
+            evidence="no event in this trace belongs to the issue being graded "
+                     f"(issue_key={issue_key!r}) — refusing to grade an empty slice",
+            hint="pass --issue / QUANT_ISSUE_KEY in the spelling the trace's "
+                 "task_started.issue_key uses",
+        )
     task_type = infer_task_type(events)
     problems: list[str] = []
 
@@ -128,6 +136,8 @@ def self_test() -> list[Case]:
              "data": {"cmd": "pytest", "exit_code": 0, "log_path": "task/t.log",
                       "test_count": 1, "failed_count": 0}},
         ], False),
+        Case("empty-issue-slice-refused", [], False,
+             check_fn=lambda ev, ws=None: check(ev, ws, issue_key="QUANT-99")),
     ]
 
 

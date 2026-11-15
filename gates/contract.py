@@ -122,14 +122,10 @@ def _validate_shape(doc: dict, path: str) -> None:
 # ── evidence lookups (Q4: trace + ctx, never prose) ──────────────────────────
 
 
-def _events(workspace) -> list[dict]:
-    tools = HARNESS_DIR / "tools"
-    if str(tools) not in sys.path:
-        sys.path.insert(0, str(tools))
-    import trace_writer  # noqa: E402
-
+def _events(workspace, issue_key: str | None = None) -> list[dict]:
     try:
-        return trace_writer.read_trace(trace_writer.trace_path(workspace))
+        from gates import _lib as gates_lib
+        return gates_lib.read_events(workspace, issue_key=issue_key)
     except Exception:  # noqa: BLE001 - no trace yet is not a contract failure
         return []
 
@@ -410,12 +406,12 @@ def check_constraints(rows, events, meta, ctx, workspace) -> list[str]:
 # ── the check itself ─────────────────────────────────────────────────────────
 
 
-def check_contract(agent: str, phase: str, workspace=None) -> dict:
+def check_contract(agent: str, phase: str, workspace=None, issue_key: str | None = None) -> dict:
     """One phase's requirements, and what is missing."""
     if phase not in ("pre", "post"):
         raise ContractError(f"phase must be pre or post, got {phase!r}")
     doc = load_contract(agent)
-    events = _events(workspace)
+    events = _events(workspace, issue_key)
     meta = _metadata_map(events)
     ctx = _ctx_doc(workspace, events)
 
@@ -480,7 +476,29 @@ def check_contract(agent: str, phase: str, workspace=None) -> dict:
     }
 
 
-def emit_escalate(agent: str, missing: list[dict], workspace) -> None:
+def _issue_identity(workspace, events=None, issue_key: str | None = None) -> str:
+    """Who this run is for, as one string.
+
+    The run's own trace says it first (`task_started.issue_key`, the
+    authoritative statement). When the run never got that far -- which is
+    exactly the case where an escalation is emitted -- the issue context
+    document says it instead. Both are statements the run was handed, so
+    neither is a guess at read time.
+    """
+    if issue_key:
+        from gates import _lib as gates_lib
+        return gates_lib._ctx_alias_map(workspace).get(issue_key, issue_key)
+    events = list(events if events is not None else _events(workspace))
+    who = (_issue_key_of(events) or "").strip()
+    if who:
+        return who
+    ctx = _ctx_doc(workspace, events)
+    iss = (ctx or {}).get("issue")
+    return str(iss.get("key") or iss.get("id") or "").strip() \
+        if isinstance(iss, dict) else str(iss or "").strip()
+
+
+def emit_escalate(agent: str, missing: list[dict], workspace, issue_key: str | None = None) -> None:
     """A run that cannot start records why, rather than starting badly."""
     tools = HARNESS_DIR / "tools"
     if str(tools) not in sys.path:
@@ -489,13 +507,21 @@ def emit_escalate(agent: str, missing: list[dict], workspace) -> None:
         import trace_writer  # noqa: E402
 
         keys = ", ".join(m["key"] for m in missing)
+        # An escalation about this run has to name the run's issue -- the
+        # writer refuses an event that names none, because read time would
+        # have to guess which issue it is about. `_issue_identity` asks the
+        # run's own trace, then its issue context document.
+        who = _issue_identity(workspace, issue_key=issue_key)
+        payload = {
+            "reason_code": ESCALATE_REASON,
+            "evidence_path": f"contract:{agent}:missing {keys}",
+        }
+        if who:
+            payload["issue_key"] = who
         trace_writer.main([
             "emit", "--workspace", str(workspace or "."), "--phase", "M-1",
             "--actor", agent, "--action", "escalate_request",
-            "--data", json.dumps({
-                "reason_code": ESCALATE_REASON,
-                "evidence_path": f"contract:{agent}:missing {keys}",
-            }, ensure_ascii=False),
+            "--data", json.dumps(payload, ensure_ascii=False),
         ])
     except Exception:  # noqa: BLE001 - recording must not mask the refusal
         pass
@@ -506,13 +532,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--agent", required=True)
     p.add_argument("--phase", required=True, choices=("pre", "post"))
     p.add_argument("--workspace")
+    p.add_argument("--issue", help="issue key for per-issue trace (or set QUANT_ISSUE_KEY)")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-escalate", action="store_true",
                    help="report the gap without emitting an escalate_request")
     a = p.parse_args(argv)
 
+    issue_key = a.issue or os.environ.get("QUANT_ISSUE_KEY") or None
     try:
-        res = check_contract(a.agent, a.phase, a.workspace)
+        res = check_contract(a.agent, a.phase, a.workspace, issue_key=issue_key)
     except ContractError as exc:
         print(f"contract: {exc}", file=sys.stderr)
         return 2
@@ -534,7 +562,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"     bounce_to: {res['bounce_to']}")
 
     if not res["passed"] and res["phase"] == "pre" and not a.no_escalate:
-        emit_escalate(a.agent, res["missing"], a.workspace)
+        emit_escalate(a.agent, res["missing"], a.workspace, issue_key=issue_key)
     return 0 if res["passed"] else 1
 
 

@@ -751,20 +751,89 @@ def cmd_distill(args: argparse.Namespace) -> int:
         return _distill_into(key, args)
 
 
-def _distill_into(key: str, args: argparse.Namespace) -> int:
-    doc = read_doc(key)
+def _trace_files(trace):
+    """Every trace file behind a `--trace` argument, whatever the layout.
 
-    events: list[dict] = []
-    trace = Path(args.trace) if args.trace else None
-    if trace and trace.is_file():
-        for line in trace.read_text(encoding="utf-8").splitlines():
+    A workspace used to hold one `.multica/task/execution_trace.jsonl`. It now holds
+    one file per issue under `.multica/task/execution_traces/`. Accept the old file,
+    any single file, or the directory that holds them -- and when the old
+    path is named but is no longer where the writer puts anything, look in
+    the directory beside it rather than return no facts at all. "Read the
+    trace the gates use" has to keep meaning that while the writer changes
+    shape underneath it.
+    """
+    if trace is None:
+        return []
+    if trace.is_file():
+        out = [trace]
+        sub = trace.parent / "execution_traces"
+        if trace.name == "execution_trace.jsonl" and sub.is_dir():
+            out += sorted(sub.glob("*.jsonl"))
+        return out
+    if not trace.is_dir():
+        if not trace.name:
+            return []
+        trace = trace.parent
+        if not trace.is_dir():
+            return []
+    out = sorted(trace.glob("*.jsonl"))
+    sub = trace / "execution_traces"
+    if sub.is_dir():
+        out += sorted(sub.glob("*.jsonl"))
+    return out
+
+
+def _read_distill_events(key: str, trace: Path | None) -> list[dict]:
+    if trace is None:
+        return []
+    root = str(Path(__file__).resolve().parent.parent)
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from gates import _lib as gates_lib
+
+    resolved = trace.expanduser().resolve()
+    ws: Path | None = None
+    if resolved.name == "execution_trace.jsonl" and resolved.parent.name == "task" and resolved.parent.parent.name == ".multica":
+        ws = resolved.parent.parent.parent
+    elif resolved.is_dir() and resolved.name == "task" and resolved.parent.name == ".multica":
+        ws = resolved.parent.parent
+    elif resolved.is_dir() and resolved.name == "execution_traces" and resolved.parent.name == "task" and resolved.parent.parent.name == ".multica":
+        ws = resolved.parent.parent.parent
+    elif resolved.is_dir() and (resolved / ".multica" / "task").is_dir():
+        ws = resolved
+    if ws is not None:
+        scoped = gates_lib.read_events(ws, issue_key=key)
+        if scoped:
+            return scoped
+        # Legacy single-issue / test fixtures may pass a key that differs from
+        # the trace's issue_key (e.g. verify.sh: DEV-3 distilling from K.jsonl).
+        # Only fall back when the workspace holds at most one per-issue file.
+        per_dir = ws / ".multica" / "task" / "execution_traces"
+        per_files = list(per_dir.glob("*.jsonl")) if per_dir.is_dir() else []
+        if len(per_files) <= 1:
+            return gates_lib.read_events(ws)
+        return []
+
+    groups: list[list[dict]] = []
+    for src in _trace_files(trace):
+        group: list[dict] = []
+        for line in src.read_text(encoding="utf-8").splitlines():
             line = line.strip()
             if not line:
                 continue
             try:
-                events.append(json.loads(line))
+                group.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
+        if group:
+            groups.append(group)
+    return gates_lib._merge_and_order(*groups)
+
+
+def _distill_into(key: str, args: argparse.Namespace) -> int:
+    doc = read_doc(key)
+
+    events = _read_distill_events(key, Path(args.trace) if args.trace else None)
 
     meta: dict = {}
     if args.metadata:

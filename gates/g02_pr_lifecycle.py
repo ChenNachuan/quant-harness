@@ -70,7 +70,7 @@ def _merged_values(events: list[dict]) -> set[str]:
     return out
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     problems: list[str] = []
 
     # The merge-claim rule runs unconditionally. A writeback that says "done"
@@ -82,6 +82,27 @@ def check(events: list[dict], workspace=None) -> GateResult:
             continue
         val = str((e.get("data") or {}).get("value", ""))
         low = val.lower()
+        # `status_done=done` is the canonical close-out (G24's DONE_FIELDS).
+        # G24 treats status_done, status, and issue_status as equivalent
+        # close-out spellings.  A done close-out written before any pr_merged
+        # is premature.  Ordering is by seq; with no seq information, fall
+        # back to "any pr_merged exists".
+        if field in ("status_done", "status", "issue_status") and low == "done":
+            wb_seq = e.get("seq")
+            wb_seq = wb_seq if isinstance(wb_seq, int) and not isinstance(wb_seq, bool) else None
+            merged_before = False
+            for m in events_with(events, "pr_merged"):
+                m_seq = m.get("seq")
+                m_seq = m_seq if isinstance(m_seq, int) and not isinstance(m_seq, bool) else None
+                if wb_seq is not None and m_seq is not None:
+                    if m_seq < wb_seq:
+                        merged_before = True
+                        break
+                else:
+                    merged_before = True  # no ordering info — legacy fallback
+                    break
+            if merged_before:
+                continue
         claims_merge = (field.startswith("merge")
                         or field in ("status_done", "issue_status")
                         or low in ("done", "merged", "closed"))
@@ -143,6 +164,9 @@ def self_test() -> list[Case]:
     wb_note = {"action": "writeback", "actor": "dev", "phase": "P7",
                "data": {"field": "note", "value": "x", "target": "multica",
                         "issue_id": "QUANT-1"}}
+    wb_done = {"action": "writeback", "actor": "dev", "phase": "P7",
+               "data": {"field": "status_done", "value": "done",
+                        "target": "multica", "issue_id": "QUANT-1"}}
 
     return [
         Case("no-pr-vacuous-pass", [wb_note], True),
@@ -150,6 +174,8 @@ def self_test() -> list[Case]:
         Case("pr-then-merged-then-sha", [pr, test, merged, wb_sha], True),
         Case("pr-as-final-act", [pr], False),
         Case("sha-before-merge", [pr, wb_sha, test], False),
+        Case("status-done-after-merge", [pr, test, merged, wb_done], True),
+        Case("status-done-before-merge", [pr, wb_done, merged, test], False),
     ]
 
 

@@ -33,7 +33,7 @@ Finalize's AC layer reads — prose in a comment is not a record.
 
 ```bash
 bin/acceptance-verdict --workspace . --issue-id QUANT-24 \
-  --items '[{"ac_id":"AC-1","verdict":"pass","reason":"tool rejects bad items","evidence_ref":"task/test.log"}]'
+  --items '[{"ac_id":"AC-1","verdict":"pass","reason":"tool rejects bad items","evidence_ref":".multica/task/test.log"}]'
 ```
 
 Each item: `{ac_id, verdict: pass|reject|unclear, reason, evidence_ref}`.
@@ -52,16 +52,16 @@ Verdict first: **pass** or **fail**.
   reason. Then any defect, with the exact condition that triggers it and the
   component it lands in.
 
-Cap: 600 bytes. Command output goes in `task/*.log` and the trace's
+Cap: 600 bytes. Command output goes in `.multica/task/*.log` and the trace's
 `log_path`, never in the comment.
 
 
 ## Gates I run
 
 ```bash
-for p in gates/g01_task_type gates/g03_metadata_writeback gates/g04_checklist_completeness gates/g05_loop_breaker gates/g06_ac_completeness gates/g07_verdict_external gates/g08_phase_sequence gates/g12_gates_wired gates/g13_blocked_reason gates/g14_test_authenticity gates/g15_finalize_hard gates/g17_ctx_coverage gates/g26_delivery_shipped gates/g27_branch_cleaned; do python3 $p.py --workspace .; done
+for p in gates/g01_task_type gates/g03_metadata_writeback gates/g04_checklist_completeness gates/g05_loop_breaker gates/g06_ac_completeness gates/g07_verdict_external gates/g08_phase_sequence gates/g12_gates_wired gates/g13_blocked_reason gates/g14_test_authenticity gates/g15_finalize_hard gates/g17_ctx_coverage gates/g26_delivery_shipped gates/g27_branch_cleaned gates/g30_claims_verifiable; do python3 $p.py --workspace .; done
 ```
 
 ## Gates I run
 
-`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G1 G3 G4 G5 G6 G7 G8 G12 G13 G14 G15 G17 G26 G27`
+`for p in gates/g*.py; do python3 $p.py --workspace .; done  # mine: G1 G3 G4 G5 G6 G7 G8 G12 G13 G14 G15 G17 G26 G27 G30`

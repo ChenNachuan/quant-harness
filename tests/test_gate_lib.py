@@ -125,3 +125,47 @@ class TestImportPath(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTaskStartedIsNotAGhost(unittest.TestCase):
+    """`task_started` was the phantom requirement.
+
+    Every verdict type needs one (`gates/verdict.py` MUST_HAVE), g04/g08 put
+    it in P0, `gates/contract.py` calls `task_started.issue_key` the
+    authoritative statement of which issue a run is on -- and no contract,
+    brief or prompt ever named it. The gate graded an event nobody was asked
+    to emit. These two hold the ends together so it cannot drift apart again.
+    """
+
+    def test_every_seat_contract_requires_task_started(self):
+        seats = sorted(p for p in (REPO_ROOT / "agents").glob("*/contract.yaml"))
+        self.assertGreater(len(seats), 3, "no seat contracts found")
+        for c in seats:
+            with self.subTest(seat=c.parent.name):
+                text = c.read_text(encoding="utf-8")
+                head, sep, tail = text.partition("produces_required:")
+                self.assertTrue(sep, f"{c} declares no produces_required")
+                # The block runs to the next top-level key.
+                block = []
+                for line in tail.splitlines()[1:]:
+                    if line and not line[0].isspace():
+                        break
+                    block.append(line)
+                self.assertIn(
+                    "- key: task_started", "\n".join(block),
+                    f"{c} demands no task_started -- the ghost is back")
+
+    def test_every_verdict_must_have_action_can_be_emitted(self):
+        """A MUST_HAVE naming an action ACTION_SCHEMA does not declare is a
+        verdict that can never pass."""
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import trace_writer  # noqa: E402
+        from gates import verdict  # noqa: E402
+
+        known = set(trace_writer.ACTION_SCHEMA)
+        for kind, actions in verdict.MUST_HAVE.items():
+            for a in actions:
+                with self.subTest(task_type=kind, action=a):
+                    self.assertIn(a, known,
+                                  f"verdict.{kind} requires {a!r}, which the "
+                                  f"writer will not emit")

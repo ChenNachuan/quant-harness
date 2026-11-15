@@ -22,8 +22,8 @@ is a finding, not a rest state.
 
 Refuses: a fully-`done` stage whose successor stage has no sub-issues.
 
-**Data source (cross-issue).** Like the other 28 gates, G28 reads the local
-`execution_trace.jsonl`; unlike them it keys off a `writeback` event with field
+**Data source (cross-issue).** G28 scans the entire `.multica/task/execution_traces/`
+directory (plus the shared legacy file) for a `writeback` event with field
 `roadmap_children` — a snapshot of the tracker's sub-issue stages written by
 `bin/orch-reconcile roadmap-scan`. This is a cross-issue judgement: a single
 run's trace cannot see the parent roadmap's children.
@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from gates._lib import (  # noqa: E402
     Case,
     GateResult,
+    load_writer,
     run_cli,
 )
 
@@ -115,14 +116,34 @@ def parse_snapshot(raw) -> tuple[dict[int, list[str]], int] | None:
     return stages, known
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
-    del workspace  # the snapshot rides in the trace like every other fact
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    # Prefer snapshots in the caller-provided `events` (already scoped to
+    # `issue_key` when one was given). Only scan the workspace's other
+    # per-issue/shared traces as a fallback when `events` has no snapshot,
+    # so another roadmap's writeback cannot override this issue's snapshot.
+    all_events = list(events)
+    has_snapshot_in_events = any(
+        e.get("action") == "writeback"
+        and str((e.get("data") or {}).get("field") or "") == SNAPSHOT_FIELD
+        for e in all_events
+    )
+    if workspace and not has_snapshot_in_events and issue_key is None:
+        w = load_writer()
+        traces_dir = Path(workspace) / ".multica" / "task" / "execution_traces"
+        if traces_dir.is_dir():
+            for p in sorted(traces_dir.glob("*.jsonl")):
+                all_events.extend(w.read_trace(p))
+        # Shared legacy file as fallback
+        shared = w.trace_path(workspace)
+        if shared.is_file():
+            all_events.extend(w.read_trace(shared))
+
     problems: list[str] = []
     snapshot = None
     seen_field = False
     unreadable = False
 
-    for e in events:
+    for e in all_events:
         if e.get("action") != "writeback":
             continue
         d = e.get("data") or {}

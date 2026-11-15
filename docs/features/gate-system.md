@@ -72,7 +72,7 @@ exit 2  拒（输入不合法）
 
 **Gate 管「你交的对不对」，Hook 管「你到底交没交、能不能溜」。** 互补不是竞争。
 
-质量控制要的是细粒度、可测、能指路——全是 gate 的强项，所以 28 道门全是 gate。但 gate 是主动门，防不住「agent 根本不调用它就跑路」（[PAS-848](../postmortems/PAS-848-orphan-gates.md)）。这个唯一缺口由 hook 的唯一长处（强制触发）补：一个 Stop hook（[`require-context.sh`](../../hooks/require-context.sh)）守住「没产出就不许退出」。
+质量控制要的是细粒度、可测、能指路——全是 gate 的强项，所以 30 道门全是 gate。但 gate 是主动门，防不住「agent 根本不调用它就跑路」（[PAS-848](../postmortems/PAS-848-orphan-gates.md)）。这个唯一缺口由 hook 的唯一长处（强制触发）补：一个 Stop hook（[`require-context.sh`](../../hooks/require-context.sh)）守住「没产出就不许退出」。
 
 hook 只配一份逻辑、三份配置（plugin / 本地 settings / codex runtime），保证 agent 在哪个 runtime 被拉起都挂着同一道守卫。
 
@@ -83,7 +83,7 @@ hook 只配一份逻辑、三份配置（plugin / 本地 settings / codex runtim
 ```bash
 python3 gates/gNN_name.py --workspace .      # exit 0 pass · 1 fail · 2 refused
 python3 gates/gNN_name.py --self-test        # 内置夹具
-python3 gates/verdict.py  --workspace . --out task/verdict.json
+python3 gates/verdict.py  --workspace . --out .multica/task/verdict.json
 python3 gates/finalize.py --workspace .      # --no-gh offline
 ```
 

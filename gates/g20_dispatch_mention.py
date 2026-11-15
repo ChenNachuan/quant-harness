@@ -103,7 +103,7 @@ def _delivered_at(handoff: dict, writes: list[dict], next_seq: int | None = None
     return None
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     hands = _handoffs(events)
     if not hands:

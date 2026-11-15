@@ -12,6 +12,20 @@ inputs_required:
     from: dev
 
 produces_required:
+  # Opening the run. `task_started.issue_key` is the authoritative statement
+  # of which issue this work is on -- `gates/contract.py` says so and
+  # `gates/verdict.py` needs one before any verdict is considered. It sat in
+  # ACTION_SCHEMA and in every MUST_HAVE while no contract, brief or prompt
+  # ever asked for it.
+  - key: task_started
+    kind: trace_event
+  # The other half of opening a run. `gates/g04` and `gates/g08` both put
+  # `context_read` in P0 -- a run that concluded without looking at the issue
+  # it was answering is guessing -- and `verdict.py` demands it of every
+  # analysis. It sat in ACTION_SCHEMA and in all three with no contract, brief
+  # or prompt that ever asked for it.
+  - key: context_read
+    kind: trace_event
   - key: test_run
     kind: trace_event
   - key: writeback

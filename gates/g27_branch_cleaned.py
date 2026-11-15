@@ -60,8 +60,8 @@ def _who(e: dict) -> str:
     return str(e.get("actor") or "")
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
-    del workspace  # decides from the trace alone
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
+    del workspace, issue_key  # decides from the trace alone
     problems: list[str] = []
 
     created = {_branch_of(e): str((e.get("data") or {}).get("url") or "")

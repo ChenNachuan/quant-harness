@@ -27,7 +27,7 @@ GATE_STOPS = "delivering work that never reaches the issue record"
 BOUNCE_TARGET = "dev"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     prs = events_with(events, "pr_created")
     writes = events_with(events, "writeback")
     problems: list[str] = []

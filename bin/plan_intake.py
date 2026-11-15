@@ -20,7 +20,9 @@ rather than inventing an acceptance list from it.
 from __future__ import annotations
 
 import argparse
+import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -32,6 +34,14 @@ REQUIRED_SECTIONS = ("目标", "交付物", "完成定义", "边界", "红线")
 OPTIONAL_SECTIONS = ("实施时定稿项",)
 
 SECTION_HEADINGS = REQUIRED_SECTIONS + OPTIONAL_SECTIONS
+
+#: The three sections whose filled state is plan-equivalence. A description
+#: that already says what must be true (完成定义), what must not be touched
+#: (边界) and what must never happen (红线) is a spec a worker can execute
+#: against; the cut is then bookkeeping, not design. G25 accepts this marker
+#: instead of a `plan_finalized`, and it is produced here by reading the text
+#: -- never by an agent declaring itself a small change.
+PLAN_EQUIVALENT_SECTIONS = ("完成定义", "边界", "红线")
 
 #: A level-2 heading. Only `##` starts a section; `###` is body text. Trailing
 #: hashes and whitespace are tolerated (`## 目标 ##` is the same heading).
@@ -323,7 +333,33 @@ def self_test() -> int:
                            "边界": "不动 B。", "红线": "不许 C。"}),
           [])
 
+    # ── plan_equivalent ───────────────────────────────────────────────────
+    # The three that count are the spec, not the goal. A description can say
+    # what it wants and still have no idea what it may not touch.
+    FULL = {"完成定义": "跑 ruff", "边界": "不动 B。", "红线": "不许 C。"}
+    check("完成定义+边界+红线 all filled is plan-equivalent",
+          plan_equivalent(dict(FULL)), True)
+    check("a goal and a deliverable are not plan-equivalence",
+          plan_equivalent({"目标": "做 X。", "交付物": "a.py"}), False)
+    check("one missing sibling vetoes the whole thing",
+          plan_equivalent({"完成定义": "跑 ruff", "边界": "不动 B。"}), False)
+    check("a placeholder is not filled",
+          plan_equivalent({"完成定义": "<逐条跑命令>", "边界": "不动 B。",
+                           "红线": "不许 C。"}), False)
+
     return 1 if FAILURES else 0
+
+
+def plan_equivalent(parsed: dict[str, str]) -> bool:
+    """True when the description already carries the plan's substance.
+
+    Only these three, and only when all three are filled. `目标` and `交付物`
+    are the same thing said twice at different grain, so they do not count:
+    a description can state a goal and still have no idea what it may not
+    touch. Filled means filled -- an untouched template note line is not.
+    """
+    return all(section_status(parsed.get(name, "")) == "filled"
+               for name in PLAN_EQUIVALENT_SECTIONS)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -335,6 +371,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="machine-readable report instead of the checklist")
     p.add_argument("--self-test", action="store_true",
                    help="run the pure-function fixtures")
+    p.add_argument("--workspace",
+                   help="with --issue-key: record plan_equivalence on the trace")
+    p.add_argument("--issue-key",
+                   help="issue to record plan_equivalence for")
     a = p.parse_args(argv)
 
     if a.self_test:
@@ -361,13 +401,35 @@ def main(argv: list[str] | None = None) -> int:
 
     parsed = parse_sections(text)
     checklist = build_checklist(parsed)
+    equivalent = plan_equivalent(parsed)
+
+    if bool(a.workspace) != bool(a.issue_key):
+        print("plan-intake: --workspace and --issue-key must be provided together",
+              file=sys.stderr)
+        return 2
+
+    if a.workspace and a.issue_key and equivalent:
+        # The marker is produced here, by reading the text -- that is the
+        # whole point. G25 refuses a plan-less run unless this exists, and an
+        # agent that could declare itself "a small change" would make the
+        # exception the rule. `writeback` is where a fact about the issue
+        # lives, and it already carries `issue_id`.
+        writer = Path(__file__).resolve().parent.parent / "tools" / "trace_writer.py"
+        cmd = [sys.executable, str(writer),
+               "emit", "--workspace", a.workspace, "--phase", "P0", "--actor", "plan",
+               "--action", "writeback",
+               "--data", json.dumps({"field": "plan_equivalent", "value": "true",
+                                     "target": a.issue_key, "issue_id": a.issue_key},
+                                    ensure_ascii=False)]
+        if subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode != 0:
+            return 2
 
     if a.json:
-        import json
         print(json.dumps({
             "sections": {name: section_status(parsed.get(name, ""))
                          for name in SECTION_HEADINGS},
             "checklist": checklist,
+            "plan_equivalent": equivalent,
         }, ensure_ascii=False, indent=2))
     else:
         for line in checklist:

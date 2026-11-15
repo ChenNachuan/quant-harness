@@ -34,10 +34,10 @@ GATE_STOPS = "a close-out that any of the seven objective checks would refuse"
 BOUNCE_TARGET = "finalize"
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     from gates import finalize  # local import: finalize pulls in gh shelling
 
-    results = finalize.run_all(events, use_gh=False)
+    results = finalize.run_all(events, use_gh=False, workspace=workspace, issue_key=issue_key)
     # Act on `effective`, the same signal finalize's own close-out and the
     # gate CLI use. Grading on raw `passed` meant a check a human had already
     # overruled still bounced the close-out — three tools, three answers to
@@ -50,11 +50,29 @@ def check(events: list[dict], workspace=None) -> GateResult:
     overridden = [r for r in results if r.get("bypassed")]
 
     if failed:
+        # Routing was already on the result -- `bounce_to`, `reject_reason` --
+        # and it went into `detail`, which nothing reads aloud. A gate that
+        # knows where the work goes back to and prints only `name: evidence`
+        # is half a gate: the runner is parked with a verdict and no way out.
+        routed = []
+        for r in failed:
+            to = r.get("bounce_to")
+            why = r.get("why") or ""
+            if to:
+                line = f"{r['name']} → bounce to {to}"
+                if why:
+                    line += f": {why}"
+                routed.append(line)
+        hint = "hard checks are not negotiable; fix the fact, do not argue with it"
+        if routed:
+            hint += " — " + "; ".join(routed)
         return GateResult(
             gate=GATE_ID, passed=False,
             evidence="; ".join(f"{r['name']}: {r['evidence']}" for r in failed),
-            hint="hard checks are not negotiable; fix the fact, do not argue with it",
+            hint=hint,
             detail={"checks": results},
+            repair_hint=routed[0] if routed else "",
+            suggestions=routed,
         )
     note = ""
     if overridden:
@@ -97,6 +115,18 @@ def self_test() -> list[Case]:
     block = e("blocked_set", phase="M-1", reason_code="infra_unavailable",
               evidence="uv sync failed with Connection refused to pypi.org")
 
+    def _routing_renders(events):
+        r = check(events, workspace=None)
+        missing = [t for t in ("bounce to", "after the cap this is a decision")
+                   if t not in r.hint]
+        return GateResult(
+            gate=GATE_ID, passed=not missing,
+            evidence=("hint carries the routing" if not missing
+                      else f"hint is silent about {missing}"),
+            detail={"hint": r.hint, "repair_hint": r.repair_hint,
+                    "suggestions": r.suggestions},
+        )
+
     clean = [code, test, rev, ocr_rev, round_ok, pr, merged, wb]
     return [
         Case("all-pass", clean, True),
@@ -124,6 +154,12 @@ def self_test() -> list[Case]:
         Case("H4-open-block", clean + [block], False),
         Case("H5-too-many-rounds",
              [code, test, rev, ocr_rev] + five_rounds + [pr, merged, wb], False),
+        # Routing has to reach the sentence a human reads. It used to stop at
+        # `detail`, so H5 reported "4 rounds exceeds 3" and never said the cap
+        # is a decision for the orchestrator rather than another attempt.
+        Case("routing-reaches-the-hint", [], True,
+             check_fn=lambda _ev, _ws: _routing_renders(
+                 [code, test, rev, ocr_rev] + five_rounds + [pr, merged, wb])),
     ]
 
 

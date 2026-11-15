@@ -78,7 +78,7 @@ def _escalated_at_or_after(events: list[dict], limit_seq) -> bool:
     return False
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     problems: list[str] = []
 
     by_op: dict[str, list[dict]] = defaultdict(list)

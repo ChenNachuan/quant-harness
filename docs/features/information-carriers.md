@@ -15,9 +15,9 @@
 | `execution_trace.jsonl` | 做过的事实事件流 | append-only、不可改 | gate（机器读） |
 | `issue metadata` | 关键结论的静态快照 | 可覆盖的 key-value | orchestrator / gate / 下游 |
 | `issue comment` | 给人或下游看的结论摘要 | 按读者分语言与形状 | human + 下游 agent |
-| `workspace task/` 产物 | 原始证据、日志 | 文件 | gate 取证、human 排查 |
+| `workspace .multica/task/` 产物 | 原始证据、日志 | 文件 | gate 取证、human 排查 |
 
-**trace 是过程事实，metadata 是结论快照，comment 是人读摘要，`task/` 是原始证据。**
+**trace 是过程事实，metadata 是结论快照，comment 是人读摘要，`.multica/task/` 是原始证据。**
 
 ### trace 的写入契约
 
@@ -25,7 +25,7 @@
 
 1. `action` 不在封闭枚举
 2. `data` 缺必填字段
-3. 写入路径不在 `{workspace}/task/`
+3. 写入路径不在 `{workspace}/.multica/task/`
 4. `seq` 由 writer 分配——`--seq` 收到即忽略
 
 append-only 意味着错了不能删，只能让 gate 看到 `retry_attempt` 后紧跟一条成功事件。结果是**不可篡改 + 可回放**。
@@ -36,7 +36,7 @@ append-only 意味着错了不能删，只能让 gate 看到 `retry_attempt` 后
 
 ```
 agent 执行
-  ├─ 原始输出      ──→  task/*.log, result.json       （证据层）
+  ├─ 原始输出      ──→  .multica/task/*.log, result.json       （证据层）
   ├─ trace_writer  ──→  execution_trace.jsonl         （事实层）
   ├─ writeback     ──→  issue metadata                （结论快照）
   └─ comment       ──→  issue comment (+@mention)     （人读摘要 / 唤醒）
@@ -57,7 +57,7 @@ agent 执行
 |---|---|---|
 | G3 `metadata_writeback` | [`g03_metadata_writeback.py`](../../gates/g03_metadata_writeback.py) | 交付的结论必须回写到 issue 记录 |
 | G17 `ctx_coverage` | [`g17_ctx_coverage.py`](../../gates/g17_ctx_coverage.py) | 干了活就必须在 context 里留下判断 |
-| G26 `delivery_shipped` | [`g26_delivery_shipped.py`](../../gates/g26_delivery_shipped.py) | `task/` 与 git 产物要能被取回 |
+| G26 `delivery_shipped` | [`g26_delivery_shipped.py`](../../gates/g26_delivery_shipped.py) | `.multica/task/` 与 git 产物要能被取回 |
 
 规范陈述：[`rules/agent-quantities-principles.md`](../../rules/agent-quantities-principles.md) 的 trace contract 一节。
 

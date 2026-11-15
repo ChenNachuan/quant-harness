@@ -1,14 +1,14 @@
-# Agent quantities principles — the 22 hard gates
+# Agent quantities principles — the 30 hard gates
 
 This file is the normative statement of what the harness refuses. Each gate is
 a Python file under `gates/`, not a paragraph here. If this document and a gate
 disagree, the gate is right and this file is stale.
 
-Two design facts sit above all twenty-two:
+Two design facts sit above all thirty:
 
 **A claim is not a fact.** "Tests passed", "review approved", "done" — an agent
 saying so is not evidence. The only evidence is an event in
-`task/execution_trace.jsonl`, written by `tools/trace_writer.py`, with a closed
+`.multica/task/execution_trace.jsonl`, written by `tools/trace_writer.py`, with a closed
 action set and a system-assigned `seq`. `gates/verdict.py` derives the verdict
 from those events. Agents do not grade themselves.
 
@@ -22,7 +22,7 @@ that cannot happen again.
 ```bash
 python3 gates/gNN_name.py --workspace .      # exit 0 pass · 1 fail · 2 refused
 python3 gates/gNN_name.py --self-test        # built-in fixtures
-python3 gates/verdict.py  --workspace . --out task/verdict.json
+python3 gates/verdict.py  --workspace . --out .multica/task/verdict.json
 python3 gates/finalize.py --workspace .      # --no-gh offline
 ```
 
@@ -55,6 +55,14 @@ Every gate also supports `--trace <path>` and `--json`. The contract lives in
 | G20 | `gates/g20_dispatch_mention.py` | a dispatch that named nobody, named someone unreal, or never left | orchestrator |
 | G21 | `gates/g21_prompt_budget.py` | a prompt nobody can read and everyone pays for | orchestrator |
 | G22 | `gates/g22_contract_wired.py` | a contract nobody checks, or a role nobody declared an interface for | orchestrator |
+| G23 | `gates/g23_assignment_dispatched.py` | work that was allocated and never handed to anyone | orchestrator, plan |
+| G24 | `gates/g24_finalize_monopoly.py` | a merge or a done written by someone who is not the closer | finalize, orchestrator, dev, dev-debug |
+| G25 | `gates/g25_plan_before_work.py` | work that started before anyone planned it | orchestrator, plan |
+| G26 | `gates/g26_delivery_shipped.py` | a change that was made and then left in a directory nobody keeps | dev, dev-debug, test, review, finalize |
+| G27 | `gates/g27_branch_cleaned.py` | a merged PR whose source branch was left behind | finalize, dev, test, review |
+| G28 | `gates/g28_roadmap_advanced.py` | a roadmap that finished a stage and never opened the next one | orchestrator, plan |
+| G29 | `gates/g29_plan_description_settled.py` | a plan that committed to a cut while the description was still open | plan, orchestrator |
+| G30 | `gates/g30_claims_verifiable.py` | narrating a test, a gate or a file that is not in the tree | orchestrator, dev, dev-debug, test, review, finalize |
 
 `GATE_OWNERS` in each module is the source of truth for the Owners column. G11
 reads it and fails when a declared owner's assembled prompt does not cite the
@@ -326,7 +334,7 @@ properties make the trace trustworthy:
 4. **System-assigned `seq`.** The next number is computed from the file.
    `--seq` is accepted and ignored — an agent cannot reorder history.
 
-The path is pinned to `<workspace>/task/execution_trace.jsonl`. Events carry six
+The path is pinned to `<workspace>/.multica/task/execution_trace.jsonl`. Events carry six
 fields: `ts`, `seq`, `phase`, `actor`, `action`, `data`. Actors are a closed set
 too — `orchestrator`, `plan`, `dev`, `dev-debug`, `test`, `review`, `finalize`,
 `ocr`, `human`. A role that cannot appear in the trace cannot leave
@@ -393,7 +401,7 @@ decided by what the comment *is*, not by what the agent meant. A `blocked` or
 ## Results, not process
 
 A comment is for a peer. Command output is **evidence**, and evidence belongs
-in `task/*.log` and the trace event's `log_path` — the comment is the
+in `.multica/task/*.log` and the trace event's `log_path` — the comment is the
 conclusion. An agent that pastes its terminal into a comment is not being
 thorough; it is making the next reader do the reading it should have done.
 
@@ -804,6 +812,24 @@ the allowance expires, so it has to be resolved.
 `agents/*/contract.yaml` · `scripts/sync-agents.py` (`parse_template`, which
 now reads lists of maps).
 
+## G22 — a contract nobody checks is decoration
+
+**拦什么.** A contract that is written and never invoked, or a role with no
+declared interface at all.
+
+**怎么实现.** PAS-848/850 shipped three complete phase gates in
+`develop.py`, `ac_satisfaction.py` and `realtime_verify.py` and the dev prompt
+never called any of them. The agent walked past every one. A contract that is
+written and never checked is that same failure in a better costume.
+
+So G22 checks the wiring itself: `gates/contract.py` has to be invoked from
+the shared prompt, once, for every role — one place rather than seven copies
+of the same instruction. A role whose `contract.yaml` declares no interface is
+the other half of the same finding.
+
+**常踩的坑.** Writing the contract is not the work. If nothing calls it, the
+interface is a wish.
+
 ## G23 — what was allocated got dispatched
 
 **拦什么.** An `assignment` entry with no `agent` · one naming an agent that is
@@ -989,13 +1015,42 @@ other's.
 `tools/trace_writer.py` (`writeback`) ·
 `templates/issue-description.md` (write authority).
 
+## G30 — a claim about the tree has to name something in the tree
+
+**拦什么.** Narration that names a test, a gate or a file which is not there.
+
+**怎么实现.** A run narrates what it did: "the 107 tests pass", "`window_keys`
+is now the window predicate". Those sentences are read as evidence, and every
+other gate checks the work rather than the report of the work.
+
+G30 reads the trace and nothing else — commit messages and `.multica/task/*.json` carry
+the same narration and are just as writable, and a gate that trusts the thing
+it audits is not a gate. Three classes are checked and nothing else:
+
+| class | must |
+| --- | --- |
+| file paths | exist on disk |
+| test names (`test_*`, two underscores or more) | be discoverable |
+| gate names (`gNN_*`) | be a gate module |
+
+Paths are blanked before the symbol scan: `.multica/task/g11_repro_local.log` read as a
+bare token is a gate named `g11_repro_local`. Existence only — a test that
+exists and passes for the wrong reason is a finding for CI's real run, not for
+a scan of prose.
+
+**常踩的坑.** A name that is not there is not automatically a lie. A claim goes
+*stale* when a later rewrite deletes the code and leaves the narration — G30
+cannot tell that from a fabrication and does not pretend to. The sentence a
+human needs is the same either way.
+
 ## Adding a gate
 
 1. Write `gates/gNN_name.py` with `GATE_ID`, `GATE_NAME`, `GATE_OWNERS`,
    `GATE_STOPS`, `BOUNCE_TARGET`, `check`, `self_test`.
 2. Declare the owners that must call it.
 3. Declare where its failures go, from the closed enum.
-4. Add a real invocation line to `prompts/_prefix.core.md`.
+4. Wire it into the seats that own it: a command-shaped invocation in each
+   owner's `instructions.md`, the way the other gates are listed there.
 5. Document it here.
 
 Skip (4) and G12 fails. Skip (2) or (3) and G11 fails. That is the point.

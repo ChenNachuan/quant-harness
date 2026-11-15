@@ -121,7 +121,7 @@
 
 **代价：** 人不贴就真的不贴。原稿把「人确认」和「人贴」赌成同一个动作，会静默滑回残状态——所以必须有一道会说不的门（见 [issue-template](features/issue-template.md)：`plan_finalized` 前描述体真含六段，或 metadata 显式记「人选择不补」）。
 
-**落地位置：** [issue-template](features/issue-template.md) · [plan-intake](features/plan-intake.md)。写入权一句话钉在 [`templates/issue-description.md`](../../templates/issue-description.md)。
+**落地位置：** [issue-template](features/issue-template.md) · [plan-intake](features/plan-intake.md)。写入权一句话钉在 [`templates/issue-description.md`](../templates/issue-description.md)。
 
 ---
 
@@ -138,7 +138,7 @@
 
 **理由：** 与「把 orch 调度外置成 `orch-reconcile`、不塞进 orch prompt」是同一个手法——**prompt 只说做什么，工具负责怎么做**。188B 不是让你去剪散文，是信号：这个功能不属于 prompt，属于工具。
 
-**落地位置：** [`bin/plan-intake`](../../bin/plan-intake) · [plan-intake](features/plan-intake.md)。预算验收：`plan` 改后 10148B，余量 92B。
+**落地位置：** [`bin/plan-intake`](../bin/plan-intake) · [plan-intake](features/plan-intake.md)。预算验收：`plan` 改后 10148B，余量 92B。
 
 ---
 
@@ -150,7 +150,7 @@
 
 **已知的前置事实（侦察结果）：** 现网 20 个 issue **没有一个 assignee 是 Plan 个体**，全部挂在 `squad:Dev Team`（`b5824432-…`）身上。所以要测的其实是「人类 comment 唤不唤 **squad**」，而 squad 唤醒的是 leader（orchestrator）。评审给的两个选项都默认 assignee 是个体，与实际平台用法对不上。
 
-**实测方法：** 对一个 assignee 活跃的 issue 发一条**人类 comment**（无任何 mention），看 assignee 醒不醒；记 issue 号 + comment id + 耗时。**该假设目前编码在 [`bin/orch_reconcile.py`](../../bin/orch_reconcile.py) 的 `MENTION_RE` 注释里**（「Long-form mention is the only thing that wakes a worker」），实测推翻的话那句注释要改。
+**实测方法：** 对一个 assignee 活跃的 issue 发一条**人类 comment**（无任何 mention），看 assignee 醒不醒；记 issue 号 + comment id + 耗时。**该假设目前编码在 [`bin/orch_reconcile.py`](../bin/orch_reconcile.py) 的 `MENTION_RE` 注释里**（「Long-form mention is the only thing that wakes a worker」），实测推翻的话那句注释要改。
 
 **结论落地前，`resume-waiting-plan` 不写。** 不管那条约束真假，「orch 对账兜底」都不会错，只是决定它是主路还是保险——但为一个不存在的坑造机器是浪费。
 
@@ -177,4 +177,4 @@
 
 **代价：** 平台 agent 与团队 harness 耦合，这是选的取舍。耦合面收在**一条**：Mika 的 Bash 能调 `$HARNESS_ROOT/bin/`。harness 侧不 import 平台代码，平台侧不 import harness 代码。`HARNESS_ROOT` 由 daemon 注进 task env（与 `MULTICA_*` 同一批），Mika 的 chat turn 是 `agent_task_queue` 里的真 task，拿得到 token，也拿得到这个变量。
 
-**落地位置：** Multica 侧 `server/internal/handler/agent_identity.go`（`GET /api/agents/me`）· `cmd/multica/cmd_agent.go`（`agent whoami`）· `service/builtin_skills/multica-harness-ops/` · `builtin_agents/mika/INSTRUCTIONS.md`。harness 侧 [`bin/mc.py`](../../bin/mc.py)（`resolve_human_proxy`）· [`harness/daemon/CLAUDE.md`](../../harness/daemon/CLAUDE.md) · verify.sh 身份夹具。
+**落地位置：** Multica 侧 `server/internal/handler/agent_identity.go`（`GET /api/agents/me`）· `cmd/multica/cmd_agent.go`（`agent whoami`）· `service/builtin_skills/multica-harness-ops/` · `builtin_agents/mika/INSTRUCTIONS.md`。harness 侧 [`bin/mc.py`](../bin/mc.py)（`resolve_human_proxy`）· [`harness/daemon/CLAUDE.md`](../harness/daemon/CLAUDE.md) · verify.sh 身份夹具。

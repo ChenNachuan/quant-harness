@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -388,7 +389,7 @@ def check_no_open_blocked(events: list[dict], use_gh: bool = True) -> dict:
             "evidence": f"{len(open_ones)} open block(s)" if opened else "no blocks"}
 
 
-def check_loop_iteration(events: list[dict], use_gh: bool = True) -> dict:
+def check_loop_iteration(events: list[dict], use_gh: bool = True, workspace=None, issue_key=None) -> dict:
     del use_gh
     rounds = _lib.events_with(events, "iteration_completed")
     claimed = 0
@@ -399,8 +400,15 @@ def check_loop_iteration(events: list[dict], use_gh: bool = True) -> dict:
             pass
     n = max(len(rounds), claimed)
     if n > MAX_ROUNDS:
+        # The count is the fact; the decision is what it forces. Both belong in
+        # the sentence a runner reads, because "4 rounds exceeds 3" tells
+        # nobody what happens next.
+        route = HARD_GATE_TO_BOUNCE["H5"]
         return {"name": "H5", "passed": False,
-                "evidence": f"{n} iteration rounds exceeds {MAX_ROUNDS}"}
+                "evidence": f"{n} iteration rounds exceeds {MAX_ROUNDS} — "
+                            f"escalate_request now, do not attempt again",
+                "detail": {"bounce_to": route["bounce_to"],
+                           "why": route["why"]}}
     return {"name": "H5", "passed": True, "evidence": f"{n} iteration round(s)"}
 
 
@@ -566,7 +574,7 @@ def layer2_needed(events: list[dict]) -> bool:
     return bool(_lib.has(events, "code_changed") or _lib.has(events, "pr_created"))
 
 
-def layer2_verdict(events: list[dict]) -> dict | None:
+def layer2_verdict(events: list[dict], workspace=None, issue_key=None) -> dict | None:
     """Layer 2's verdict, or None when this run has no AC layer to judge.
 
     A development close-out is graded against its acceptance criteria. The
@@ -579,6 +587,8 @@ def layer2_verdict(events: list[dict]) -> dict | None:
     Not development work — an operation, a pure doc change — has no AC layer
     and is not held to one.
     """
+    if workspace is not None and issue_key is not None:
+        events = _lib.read_events(workspace, issue_key=issue_key)
     if not layer2_needed(events):
         return None
     items: list[dict] = []
@@ -601,8 +611,24 @@ def ac_rollup(items: list[dict]) -> dict:
     need a pass.
 
     Each item: {ac_id, verdict: pass|reject|unclear, reason, evidence_ref}.
+
+    Latest-per-ac_id: a corrected judgement supersedes the earlier one. When
+    the same ac_id appears multiple times (e.g. an initial reject followed by
+    a pass after fixes), only the last entry counts.
     """
     items = [i for i in items if isinstance(i, dict)]
+    # Deduplicate by ac_id, keeping the latest (last) entry for each.
+    # Unlabelled items have nothing to supersede by — keep every one so a
+    # rejected unlabelled item cannot be masked by a later pass.
+    deduped: dict[str, dict] = {}
+    unlabelled: list[dict] = []
+    for i in items:
+        ac = str(i.get("ac_id") or "").strip()
+        if not ac:
+            unlabelled.append(i)
+            continue
+        deduped[ac] = i
+    items = list(deduped.values()) + unlabelled
     if not items:
         return {"passed": False, "verdict": "reject",
                 "reason": "no AC judgement on record",
@@ -646,7 +672,7 @@ CHECKS = (
 )
 
 
-def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
+def run_all(events: list[dict], use_gh: bool = True, workspace=None, issue_key=None) -> list[dict]:
     """Run every hard check and attach the routing to each result.
 
     A failure that carries `bounce_to` and `reject_reason` can be acted on by
@@ -659,7 +685,10 @@ def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
     skip = TASK_TYPE_SKIP.get(_infer_task_type(events), set())
     out = []
     for c in CHECKS:
-        r = c(events, use_gh)
+        if c is check_loop_iteration:
+            r = c(events, use_gh, workspace=workspace, issue_key=issue_key)
+        else:
+            r = c(events, use_gh)
         name = r.get("name", "")
         route = HARD_GATE_TO_BOUNCE.get(name, {})
         if route:
@@ -669,6 +698,10 @@ def run_all(events: list[dict], use_gh: bool = True) -> list[dict]:
             # H2 sends a defect to dev and a missing grade to review. The
             # table is the default, not the last word.
             r["bounce_to"] = (r.get("detail") or {}).get("bounce_to") or route["bounce_to"]
+            # `why` is the sentence that says what the bounce is for. It lived
+            # only in this table, so nothing a runner printed ever carried it —
+            # G15 rendered `name: evidence` and the reasoning went nowhere.
+            r["why"] = (r.get("detail") or {}).get("why") or route.get("why", "")
         if name in skip:
             r["passed"] = True
             r["skipped"] = True
@@ -720,6 +753,7 @@ def live_bypasses(events: list[dict]) -> list[dict]:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="gates/finalize")
     p.add_argument("--workspace")
+    p.add_argument("--issue", help="issue key for this run (or set QUANT_ISSUE_KEY)")
     p.add_argument("--trace")
     p.add_argument("--json", action="store_true")
     p.add_argument("--no-gh", action="store_true",
@@ -730,8 +764,8 @@ def main(argv: list[str] | None = None) -> int:
         print("finalize: need --workspace or --trace", file=sys.stderr)
         return 2
 
-    events = _lib.read_events(a.workspace, a.trace)
-    results = run_all(events, use_gh=not a.no_gh)
+    events, issue_key = _lib.read_events_for_cli(a.workspace, a.trace, a.issue)
+    results = run_all(events, use_gh=not a.no_gh, workspace=a.workspace, issue_key=issue_key)
 
     # A check a human overrode is still a failure the gate found. It is not
     # counted as one to bounce, because there is nobody left to bounce to —
@@ -749,7 +783,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Layer 2 is asked every time it applies. It used to be skipped in
     # silence when no ac_judgements were on record -- see layer2_verdict.
-    ac = layer2_verdict(events)
+    ac = layer2_verdict(events, workspace=a.workspace)
 
     # Layer 2 only counts once Layer 1 is clean. An AC pass cannot rescue a
     # hard-gate failure, and a clean hard-gate run does not excuse missing ACs.

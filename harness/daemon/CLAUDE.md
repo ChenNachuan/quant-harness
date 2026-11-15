@@ -123,7 +123,7 @@ Three commands, three hard rules. These are enforced, not advisory:
    Your job is the judgement layer, and `gates/g17_ctx_coverage.py` fails a run
    that worked and left it empty:
    ```
-   bin/ctx distill  <key> --trace task/execution_trace.jsonl --metadata meta.json
+   bin/ctx distill  <key> --trace .multica/task/execution_trace.jsonl --metadata meta.json
    bin/ctx summary  <key> --agent <you> --text "..."      # capped at 80 chars
    bin/ctx brief    <key>                                 # read this, not the comment history
    ```
@@ -186,7 +186,21 @@ not conclusions about whether the work is good.
 ```
 python3 tools/trace_writer.py emit \
   --workspace . --phase P2 --actor <you> --action test_run \
-  --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":"task/pytest.log","test_count":41,"failed_count":0}'
+  --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":".multica/task/pytest.log","test_count":41,"failed_count":0}'
+```
+
+Export `QUANT_ISSUE_KEY` first, then open with `task_started` and
+`context_read`. One trace holds every issue that ran here, so the writer
+refuses any event that names no issue; `gates/g04` and `gates/g08` want both
+to open a run, and `gates/verdict.py` takes no verdict without
+`task_started`:
+
+```
+export QUANT_ISSUE_KEY=QUANT-34
+python3 tools/trace_writer.py emit --workspace . --phase P0 --actor <you> \
+  --action task_started --data '{"issue_key":"QUANT-34","agent":"<you>","role":"<seat>"}'
+python3 tools/trace_writer.py emit --workspace . --phase P0 --actor <you> \
+  --action context_read --data '{"issue_key":"QUANT-34"}'
 ```
 
 The trace is append-only. Actions are a closed set and every action names its
@@ -199,7 +213,7 @@ and `gates/finalize.py` checks it against outside facts. Saying "tests pass" or
 exists. Before you close out:
 
 ```
-python3 gates/verdict.py  --workspace . --out task/verdict.json
+python3 gates/verdict.py  --workspace . --out .multica/task/verdict.json
 python3 gates/finalize.py --workspace .
 ```
 

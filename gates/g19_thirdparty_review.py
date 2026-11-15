@@ -112,7 +112,7 @@ def _source_of(e: dict) -> str:
     return str(d.get("reviewer") or d.get("source") or e.get("actor") or "")
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # decides from the trace alone
     reviews = _verdict_events(events)
     if not reviews:
@@ -237,12 +237,6 @@ def self_test() -> list[Case]:
         make("ocr-alone-with-no-first-review",
              [clean], True),
     ]
-
-
-# The wrapper calls this so "approved" cannot mean one thing at the door and
-# another in the audit. Imported by path to stay importable from a workdir.
-def load_verdict_for():
-    return verdict_for
 
 
 if __name__ == "__main__":

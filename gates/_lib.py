@@ -31,7 +31,9 @@ from __future__ import annotations
 import argparse
 import importlib
 import importlib.util
+import inspect
 import json
+import os
 import re
 import pkgutil
 import sys
@@ -285,6 +287,18 @@ AUTHORITATIVE_PAIRS: dict = {
     "description_backfill": {("plan", "filled"), ("human", "declined")},
 }
 
+#: Actions that record a human authority decision (approval, bypass).  These
+#: carry no issue identity — a human's go-ahead for a production operation or
+#: a gate waiver is not scoped to one issue — so they can only land in the
+#: shared file.  ``read_events`` merges them into every per-issue read so
+#: G18 and ``apply_bypass`` can always see them.  ``prod_op_executed`` is
+#: deliberately absent: it is an execution fact emitted by an agent, not a
+#: human authority decision (see ``trace_writer.HUMAN_ONLY_ACTIONS``).
+AUTHORITY_ACTIONS = frozenset({
+    "prod_op_approved",
+    "gate_bypass_set", "gate_bypass_cleared",
+})
+
 
 def authored_value(events: list[dict], field: str):
     """The last value written for `field` by whoever is allowed to write it.
@@ -374,6 +388,14 @@ class GateResult:
     evidence: str = ""
     hint: str = ""
     detail: dict = field(default_factory=dict)
+    # A gate that stops work and says only "it failed" is half a gate: the
+    # runner is parked with a verdict and no way out. `repair_hint` is the one
+    # sentence naming what to do about it; `suggestions` are the concrete
+    # candidate actions when there is more than one. Both are advice about the
+    # work, not about the judgement -- `passed` is what the gate decided and
+    # nothing here softens it.
+    repair_hint: str = ""
+    suggestions: list[str] = field(default_factory=list)
 
     def to_json(self) -> dict:
         return {
@@ -382,6 +404,8 @@ class GateResult:
             "evidence": self.evidence,
             "hint": self.hint,
             "detail": self.detail,
+            "repair_hint": self.repair_hint,
+            "suggestions": self.suggestions,
         }
 
 
@@ -416,13 +440,329 @@ def load_writer():
     return trace_writer
 
 
-def read_events(workspace: str | Path | None = None, trace: str | Path | None = None) -> list[dict]:
+def _sweep_shared_for_issue(shared_events: list[dict],
+                            canon: str, raw: str,
+                            workspace=None) -> list[dict]:
+    """Collect shared-trace events belonging to one issue.
+
+    The shared file accumulates events from every issue and from before the
+    per-issue split.  Three kinds belong to a per-issue read:
+
+    * events whose identity (``data.issue_key`` / ``data.issue_id``)
+      canonicalises to this issue;
+    * authority events (human approvals, bypasses) — no issue identity, but
+      every issue's gates need them;
+    * identity-less events (``test_run``, ``code_changed``, …) that fall
+      inside this issue's window boundaries (``task_started`` … next
+      ``task_started``).
+    """
+    aliases = _ctx_alias_map(workspace)
+    targets = {canon, raw}
+
+    def _canon(key: str) -> str:
+        return aliases.get(key, key)
+
+    result: list[dict] = []
+    in_window = False
+
+    for ev in shared_events:
+        d = ev.get("data") or {}
+        action = ev.get("action")
+
+        # task_started opens a window for its issue.
+        if action == "task_started" and d.get("issue_key"):
+            ek = _canon(str(d["issue_key"]))
+            in_window = ek in targets
+            if in_window:
+                result.append(ev)
+            continue
+
+        # Identity-bearing events: match by canonicalised identity.
+        key = d.get("issue_key") or d.get("issue_id")
+        if key is not None:
+            ck = _canon(str(key))
+            if ck in targets:
+                result.append(ev)
+                in_window = True   # identity sets the window too
+            else:
+                in_window = False  # a different issue's window
+            continue
+
+        # Authority events: no identity but always relevant.
+        if action in AUTHORITY_ACTIONS:
+            result.append(ev)
+            continue
+
+        # Identity-less events: include if inside this issue's window.
+        if in_window:
+            result.append(ev)
+
+    return result
+
+
+def read_events(workspace: str | Path | None = None,
+                trace: str | Path | None = None,
+                issue_key: str | None = None) -> list[dict]:
+    """Read the trace for one issue.
+
+    With *issue_key* the per-issue file is read
+    (``.multica/task/execution_traces/<key>.jsonl``); without it the shared legacy
+    file is used.  Each per-issue file holds only that issue's events, so
+    no post-hoc filtering is needed.  The lookup is bridged: one issue has
+    two identity spellings (identifier and UUID) but one file, so either
+    spelling resolves to it.
+
+    Events from the shared file that belong to this issue — by identity,
+    by authority, or by window boundaries — are swept in and merged.  The
+    merged result is stable-sorted by ``ts`` and renumbered so that ``seq``
+    reflects chronological order (the contract G2/G18 rely on).
+    """
     w = load_writer()
     if trace is not None:
         return w.read_trace(Path(trace))
     if workspace is None:
         return []
-    return w.read_trace(w.trace_path(workspace))
+    if issue_key is None:
+        # No issue named: the question is about the workspace, and the
+        # workspace may hold a legacy shared trace, one file per issue, or
+        # both -- a shared trace carrying the workspace's authority decisions
+        # and per-issue files carrying the work. Returning whichever file was
+        # non-empty first meant a gate asked about the workspace ran on the
+        # bypasses and never saw the code.
+        groups: list[list[dict]] = []
+        shared = w.trace_path(workspace)
+        if shared.is_file():
+            groups.append(w.read_trace(shared))
+        traces_dir = Path(workspace) / ".multica" / "task" / "execution_traces"
+        if traces_dir.is_dir():
+            for p in sorted(traces_dir.glob("*.jsonl")):
+                groups.append(w.read_trace(p))
+        return _merge_and_order(*groups)
+    raw = str(issue_key)
+    canon = _ctx_alias_map(workspace).get(raw, raw)
+    per_issue: list[dict] = []
+    for k in dict.fromkeys((canon, raw)):
+        path = w.trace_path(workspace, k)
+        if path.is_file():
+            per_issue.extend(w.read_trace(path))
+    shared = w.trace_path(workspace)
+    if shared.is_file():
+        shared_events = w.read_trace(shared)
+        swept = _sweep_shared_for_issue(shared_events, canon, raw, workspace)
+        if per_issue:
+            return _merge_and_order(per_issue, swept)
+        # No per-issue file yet: swept events are all we have.
+        if swept:
+            swept.sort(key=lambda e: str(e.get("ts") or ""))
+            for i, ev in enumerate(swept, 1):
+                ev["seq"] = i
+            return swept
+        # Nothing matched this issue: there is no evidence for it here.
+        # Returning the whole shared file would grade another issue's events.
+        return []
+    return per_issue
+
+
+def read_events_for_cli(workspace, trace=None, issue=None) -> tuple[list[dict], str | None]:
+    """Read trace events for a CLI invocation and scope to a single issue if unambiguous."""
+    issue_key = issue or os.environ.get("QUANT_ISSUE_KEY") or None
+    events = read_events(workspace, trace, issue_key=issue_key)
+    if issue_key is None and workspace and not trace:
+        aliases = _ctx_alias_map(workspace)
+        claims = {
+            aliases.get(k, k)
+            for e in events
+            if e.get("action") == "task_started"
+            for k in [(e.get("data") or {}).get("issue_key")]
+            if k
+        }
+        if len(claims) == 1:
+            derived = next(iter(claims))
+            per_issue = read_events(workspace, issue_key=derived)
+            if per_issue:
+                events = per_issue
+                issue_key = derived
+    return events, issue_key
+
+
+def _merge_and_order(*groups: list[dict]) -> list[dict]:
+    """One run's events from several sources, in `seq` order.
+
+    Two rules, and the difference between them is the whole point.
+
+    *Within a source, keep everything.* Two writes that happen to be
+    identical are two writes -- `gate_bypass_cleared` twice for the same gate,
+    by the same person, within the same second. Collapsing them left the
+    second clear discarded as a duplicate of the first, so the waiver it
+    revoked stayed live. It only ever looked correct when the pair straddled
+    a second boundary, which is how it survived being green half the time.
+
+    *Across sources, keep one.* A migration that copies rather than moves
+    leaves the same event in two files, renumbered, so `seq` is not the
+    identity to dedupe on -- the content is, and only when it arrives from
+    somewhere else.
+
+    `seq` is the writer's order across the whole workspace and is left alone.
+    """
+    merged: list[dict] = []
+    known: set[str] = set()          # fingerprints taken from earlier sources
+    for group in groups:
+        here: set[str] = set()
+        for ev in group:
+            fp = json.dumps({k: v for k, v in ev.items() if k != "seq"},
+                            sort_keys=True, ensure_ascii=False)
+            if fp in known:
+                continue             # a copy of something already taken
+            merged.append(ev)
+            here.add(fp)
+        known |= here
+    # Chronological, with the writer's `seq` breaking ties inside a second --
+    # ts is second-precision on purpose, and two writes in the same second
+    # still happened in an order the writer knows. Renumber afterwards so the
+    # merged view's `seq` means "chronological", which is what G2 and G18
+    # compare. (`check_trace` reads the file's own seq; each is consistent
+    # within its own view.)
+    merged.sort(key=lambda e: (str(e.get("ts") or ""),
+                               e.get("seq") if isinstance(e.get("seq"), int) else 0))
+    for i, ev in enumerate(merged, 1):
+        ev["seq"] = i
+    return merged
+
+
+def _assembly_roots() -> list[Path]:
+    """Roots that may hold the assembled ``quant-context.env``, best first.
+
+    daemon-harness.sh writes that file next to the assembled ``bin/``, i.e. at
+    the assembly root (HARNESS_ROOT).  ``Path(__file__).parent.parent`` is that
+    root only when the assembled ``gates/`` copy is imported — importing the
+    checkout's copy (tests, ``python3 gates/gNN_*.py`` from the repo) points at
+    the checkout, which never owns the file.  The daemon names the assembly
+    root in the environment, so honour those names before falling back to the
+    running file's own tree.
+    """
+    out: list[Path] = []
+    for name in ("HARNESS_ROOT", "MULTICA_TASK_WORKSPACES_ROOT", "MULTICA_WORKSPACE_DIR"):
+        v = os.environ.get(name)
+        if v:
+            out.append(Path(v).expanduser())
+    out.append(Path(__file__).resolve().parent.parent)
+    return out
+
+
+def _ctx_dir() -> Path:
+    """Resolve the directory holding issue-context files.
+
+    Reuses ``bin/ctx``'s resolution order: ``$QUANT_CONTEXT_DIR``, then
+    ``quant-context.env`` at the assembly root (HARNESS_ROOT — written by
+    daemon-harness.sh next to ``bin/``), then the per-user fallback.  Passing
+    ``workspace`` alone does not reach the real docs — they live at
+    ``HARNESS_ROOT/issue-context/``.
+    """
+    env = os.environ.get("QUANT_CONTEXT_DIR")
+    if env:
+        return Path(env).expanduser()
+    for root in _assembly_roots():
+        envfile = root / "quant-context.env"
+        if not envfile.is_file():
+            continue
+        for line in envfile.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            if k.strip() == "QUANT_CONTEXT_DIR":
+                return Path(v.strip().strip("'\"")).expanduser()
+    return Path.home() / "multica-issue-context"
+
+
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+                      r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _ctx_alias_map(workspace: str | Path | None = None) -> dict[str, str]:
+    """Map every known identity spelling to its issue's canonical key.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``),
+    and one issue may have more than one doc (one per spelling).  Spellings
+    that co-occur name the same issue, so they are grouped; the canonical key
+    is the identifier (non-UUID) spelling when the group has one — that is
+    what gates pass as ``issue_key`` and what ``bin/ctx`` keys the doc by.
+    A spelling with no reachable doc is not in the map; callers keep it as-is.
+    """
+    import json as _json
+    groups: list[set[str]] = []
+    candidates: list[Path] = [_ctx_dir()]
+    if workspace:
+        ws = Path(workspace)
+        candidates.append(ws / "issue-context")
+        candidates.append(ws.parent / "issue-context")
+    candidates.append(Path("issue-context"))
+    candidates.append(Path("../issue-context"))
+    for root in candidates:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.glob("*.json")):
+            if p.name in ("index.json", "roster.json"):
+                continue
+            try:
+                doc = _json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not (isinstance(doc, dict) and "issue" in doc):
+                continue
+            issue = doc.get("issue") or {}
+            if not isinstance(issue, dict):
+                continue
+            members = {str(x) for x in (issue.get("key"), issue.get("id")) if x}
+            if not members:
+                continue
+            merged, rest = set(members), []
+            for g in groups:
+                if g & merged:
+                    merged |= g
+                else:
+                    rest.append(g)
+            rest.append(merged)
+            groups = rest
+    out: dict[str, str] = {}
+    for members in groups:
+        ident = sorted(m for m in members if not _UUID_RE.match(m))
+        canon = ident[0] if ident else sorted(members)[0]
+        for m in members:
+            out[m] = canon
+    return out
+
+
+def _ctx_issue_mapping(current_key: str, workspace: str | Path | None = None) -> set[str]:
+    """Return the alias set from the issue's context document, if reachable.
+
+    The context doc carries both spellings (``issue.key`` and ``issue.id``)
+    so it is the authoritative UUID↔identifier bridge — the same pattern as
+    ``g17._matches``.  Returns an empty set when no doc is found.
+    """
+    aliases = _ctx_alias_map(workspace)
+    canon = aliases.get(current_key)
+    if not canon:
+        return set()
+    return {alias for alias, c in aliases.items() if c == canon}
+
+
+def _issue_key_of(events: list[dict]) -> str | None:
+    """Which issue this run is on, said by the run itself.
+
+    ``task_started.issue_key`` is the authoritative statement (latest wins).
+    When no ``task_started`` exists the latest ``writeback.issue_id`` is the
+    fallback.  Never inferred from filenames or ordering.
+    """
+    key = None
+    wb_key = None
+    for e in events:
+        d = e.get("data") or {}
+        if e.get("action") == "task_started" and d.get("issue_key"):
+            key = str(d["issue_key"])
+        elif e.get("action") == "writeback" and d.get("issue_id"):
+            wb_key = str(d["issue_id"])
+    return key if key is not None else wb_key
 
 
 def events_with(events: list[dict], action: str) -> list[dict]:
@@ -479,12 +819,31 @@ def build(events: list[dict]) -> list[dict]:
 # ── CLI contract ─────────────────────────────────────────────────────────────
 
 
+def _invoke_check(module, events, workspace, **extra):
+    """Call `check` with the shared arguments plus the optional ones it takes.
+
+    Gates agree on `check(events, workspace, issue_key=…)`. A gate may take
+    more -- G14 takes `repo_root` so it can find a checkout that is not the
+    workspace -- and is given it; a gate that does not is called without it.
+    The contract is the shared arguments, not identical arity, and a flag no
+    gate reads is still a flag the operator can set without it exploding.
+    """
+    params = inspect.signature(module.check).parameters
+    if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        extra = {k: v for k, v in extra.items() if k in params}
+    return module.check(events, workspace, **extra)
+
+
 def run_cli(module, argv: list[str] | None = None) -> int:
     gid = getattr(module, "GATE_ID", "?")
 
     p = argparse.ArgumentParser(prog=f"gates/{gid}")
     p.add_argument("--workspace", help="task working directory")
-    p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/task/…)")
+    p.add_argument("--issue", help="issue key for this run (or set QUANT_ISSUE_KEY)")
+    p.add_argument("--trace", help="explicit trace path (otherwise <workspace>/.multica/task/…)")
+    p.add_argument("--repo-root",
+                   help="the checkout the change was made in, when it is not "
+                        "the workspace (read by the gates that resolve files)")
     p.add_argument("--json", action="store_true", help="machine-readable result")
     p.add_argument("--self-test", action="store_true", help="run the built-in fixtures")
     a = p.parse_args(argv)
@@ -497,13 +856,14 @@ def run_cli(module, argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        events = read_events(a.workspace, a.trace)
+        events, issue_key = read_events_for_cli(a.workspace, a.trace, a.issue)
     except Exception as exc:  # noqa: BLE001 - a gate must report, not crash
         print(f"{gid}: cannot read trace: {exc}", file=sys.stderr)
         return 2
 
     try:
-        result = module.check(events, a.workspace)
+        result = _invoke_check(module, events, a.workspace,
+                               issue_key=issue_key, repo_root=a.repo_root)
     except Exception as exc:  # noqa: BLE001
         print(f"{gid}: check raised {exc!r}", file=sys.stderr)
         return 2
@@ -582,13 +942,6 @@ def iter_gate_modules():
         yield importlib.import_module(f"gates.{name}")
 
 
-def iter_all_modules():
-    for info in sorted(pkgutil.iter_modules([str(GATE_DIR)]), key=lambda i: i.name):
-        if info.name.startswith("_"):
-            continue
-        yield importlib.import_module(f"gates.{info.name}")
-
-
 # ── assembled prompts (G11/G12 inspect what the agent actually reads) ────────
 
 
@@ -641,11 +994,12 @@ def assemble_prompt_owner_layers(agent_dir: Path) -> str:
     """The seat's own layers of the prompt: non-core prefixes + its brief.
 
     `assemble_prompt` puts `_prefix.core.md` in front of every agent, and that
-    file's tail lists all 29 gates as copyable `python3 gates/gNN_*.py` lines.
-    Grading that assembled text asked "does this owner wire its gates?" against
-    a document that answers yes for everyone, for every gate -- so G11's
-    `_cited` and G12's `_invoked` returned true for all 29 and both gates were
-    permanently green while nobody wired anything.
+    file's tail used to list every gate as a copyable `python3 gates/gNN_*.py`
+    line. Grading that assembled text asked "does this owner wire its gates?"
+    against a document that answered yes for everyone, for every gate -- so
+    G11's `_cited` and G12's `_invoked` returned true for all of them and both
+    gates were permanently green while nobody wired anything. The tail now
+    runs the set as a glob, which answers yes just as loudly.
 
     The core layer is the runbook for running the whole set. It is not evidence
     that a *seat* wired the gates it owns. What is evidence is the layers that
@@ -659,21 +1013,6 @@ def assemble_prompt_owner_layers(agent_dir: Path) -> str:
 def owner_gate_claim(agent_dir: Path) -> str:
     """Alias kept for the callers; the judge object is the seat's own layers."""
     return assemble_prompt_owner_layers(agent_dir)
-
-
-def owner_brief(agent_dir: Path) -> str:
-    """The role's own instructions, with no shared prefix.
-
-    `assemble_prompt` is prefixes + this file, and the prefixes are shared by
-    every role. G11/G12 grading the assembled result meant the bulk gate list
-    in `_prefix.core.md` cited all 29 gates for everybody, and every owner read
-    as wired. What those two gates own is what *this* role says about the
-    gates -- which is this file and nothing else.
-    """
-    p = agent_dir / "instructions.md"
-    if not p.is_file():
-        return ""
-    return p.read_text(encoding="utf-8")
 
 
 def assemble_prompt(agent_dir: Path) -> str:

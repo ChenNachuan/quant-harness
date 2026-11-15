@@ -103,7 +103,7 @@ def approval_for(events: list[dict], operation: str, before_seq: int | None = No
     return live
 
 
-def check(events: list[dict], workspace=None) -> GateResult:
+def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
     del workspace  # this gate decides from the trace alone
     executed = [e for e in events if e.get("action") == "prod_op_executed"]
     if not executed:
