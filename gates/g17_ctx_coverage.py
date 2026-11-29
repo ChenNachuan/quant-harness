@@ -154,8 +154,15 @@ def check(events: list[dict], workspace=None, issue_key=None) -> GateResult:
 
     doc = _find_ctx(workspace, events, issue_key=issue_key)
     if doc is None:
-        # No context file reachable is not the same as one with no judgement
-        # in it. Say which it was rather than failing on a missing path.
+        from gates.g01_task_type import infer_task_type
+        if infer_task_type(events) == "development":
+            return GateResult(
+                gate=GATE_ID, passed=False,
+                evidence="development run has no issue context file reachable from this workspace",
+                hint="`bin/ctx init <key> --title \"…\"` and write `bin/ctx summary` / `bin/ctx note`",
+                detail={"actors": actors, "ctx_found": False, "bounce_to": actors[0]},
+            )
+        # Non-development runs without a reachable context file are allowed.
         return GateResult(
             gate=GATE_ID, passed=True,
             evidence="no issue context file reachable from this workspace",
@@ -204,6 +211,16 @@ def self_test() -> list[Case]:
                               evidence="worked but left no judgement for: " + ", ".join(missing))
         return GateResult(gate=GATE_ID, passed=True, evidence="judgement present")
 
+    def _check_empty_ws(_events, _ws):
+        import tempfile
+        prev = os.environ.pop("QUANT_CONTEXT_DIR", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                return check(_events, tmp)
+        finally:
+            if prev is not None:
+                os.environ["QUANT_CONTEXT_DIR"] = prev
+
     no_ctx = {"issue": {}, "summary": {"per_agent": {}}, "agents": {}}
     with_summary = {"issue": {}, "summary": {"per_agent": {"dev": "found the root cause"}},
                     "agents": {}}
@@ -224,6 +241,12 @@ def self_test() -> list[Case]:
         make("human-actor-is-not-judged",
              [e("test_run", actor="human", cmd="pytest", exit_code=0, log_path="t",
                 test_count=1, failed_count=0)], True, doc=no_ctx),
+        Case("development-missing-ctx",
+             [e("code_changed", files=["a.py"], diff_stat="x")],
+             False, check_fn=_check_empty_ws),
+        Case("non-development-missing-ctx",
+             [e("escalate_request", reason_code="x", evidence_path="p")],
+             True, check_fn=_check_empty_ws),
     ]
 
 
