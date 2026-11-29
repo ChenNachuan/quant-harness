@@ -11,7 +11,7 @@ fact is an event that happened, not a conclusion about the work.
 
 ```
 python3 tools/trace_writer.py emit \
-  --workspace . --phase P2 --actor <you> --action test_run \
+  --workspace . --phase P3 --actor <you> --action test_run \
   --data '{"cmd":"uv run pytest tests/ -q","exit_code":0,"log_path":".multica/task/pytest.log","test_count":41,"failed_count":0}'
 ```
 
