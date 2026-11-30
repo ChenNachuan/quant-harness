@@ -245,6 +245,8 @@ def _value_of(entry: dict, events: list[dict], meta: dict, ctx: dict | None,
 
     if kind == "trace_field":
         act, _, field = key.partition(".")
+        eq = entry.get("equals")
+        first_v, first_e = None, None
         for e in reversed(events):
             if e.get("action") != act:
                 continue
@@ -252,8 +254,17 @@ def _value_of(entry: dict, events: list[dict], meta: dict, ctx: dict | None,
                 continue
             v = (e.get("data") or {}).get(field)
             if v not in (None, ""):
-                return v, e
-        return None, None
+                if first_e is None:
+                    first_v, first_e = v, e
+                # `writeback` is a multiplexed key-value channel (field=...),
+                # so a later comment writeback must not shadow an earlier
+                # named writeback such as `ac_judgements`.
+                if act == "writeback" and eq is not None:
+                    if str(v) == str(eq):
+                        return v, e
+                else:
+                    return v, e
+        return first_v, first_e
 
     if kind == "metadata":
         return meta.get(key), None
