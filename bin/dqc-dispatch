@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Stateless DQC issue dispatcher (cron-driven, outside Multica agent sandbox).
+# Thin trampoline: see dqc/dispatcher.py.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec python3 -I "$HERE/../dqc/dispatcher.py" "$@"

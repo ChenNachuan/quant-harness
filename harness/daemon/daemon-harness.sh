@@ -65,6 +65,8 @@ RULES_DST="${WORKSPACES_DIR}/rules"
 # does not stop, it invents.
 TEMPLATES_SRC="${HARNESS_ROOT}/templates"
 TEMPLATES_DST="${WORKSPACES_DIR}/templates"
+DQC_SRC="${HARNESS_ROOT}/dqc"
+DQC_DST="${WORKSPACES_DIR}/dqc"
 QUANT_ENV_DST="${WORKSPACES_DIR}/quant-context.env"
 
 # How many older version directories to keep per component, in addition to the
@@ -352,7 +354,8 @@ if [[ -d "$BIN_SRC" ]]; then
   # the post-copy check in verify.sh (which runs in CI, not in production)
   # would have noticed.
   for _t in ctx mention post-comment orch-reconcile plan-intake \
-            gate-bypass prod-approve third-party-review mc; do
+            gate-bypass prod-approve third-party-review mc \
+            dqc-dispatch dqc-refetch; do
     if [[ ! -f "${BIN_DST}/${_t}" ]]; then
       echo "daemon-harness: bin trampoline missing: ${_t}" >&2
       exit 1
@@ -429,6 +432,7 @@ copy_tree "$TOOLS_SRC" "$TOOLS_DST"
 copy_tree "$GATES_SRC" "$GATES_DST"
 copy_tree "$RULES_SRC" "$RULES_DST"
 copy_tree "$TEMPLATES_SRC" "$TEMPLATES_DST"
+copy_tree "$DQC_SRC" "$DQC_DST"
 
 # The template reader. `gates/contract.py` and the four prompt-wiring gates
 # (G11, G12, G21, G22) load `scripts/sync-agents.py` at runtime by path, and

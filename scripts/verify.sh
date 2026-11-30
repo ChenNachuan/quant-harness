@@ -6021,6 +6021,15 @@ else
   bad "assembled bin/plan-intake cannot run --self-test"
 fi
 
+if bin/dqc-dispatch --self-test >/dev/null 2>&1 \
+   && [ -x "$WS/bin/dqc-dispatch" ] \
+   && "$WS/bin/dqc-dispatch" --self-test >/dev/null 2>&1 \
+   && [ -x "$WS/bin/dqc-refetch" ]; then
+  ok "dqc-dispatch self-test and assembled dqc/ binaries pass"
+else
+  bad "dqc-dispatch self-test or assembled bin/dqc-* failed"
+fi
+
 # The harness is a thing with claims of its own -- a ladder table, a count of
 # gates, a set of links, contracts, commands, definitions -- and nothing graded
 # them. `verify.sh` grades the work agents do; this grades the harness against
